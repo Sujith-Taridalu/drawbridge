@@ -16,7 +16,8 @@ import (
 // A finding is hidden only if it is on an image named by digest whose
 // latest scan is older than the cut-off. Other assets, and images known only
 // by name, are always current: nothing about them says "superseded".
-// %d is the cut-off's parameter number.
+// %d is the cut-off's parameter number. Summary writes the same condition
+// out with $2; TestCurrentImageFilter checks that the two agree.
 const currentImageCondition = `(f.asset_type <> 'image' OR strpos(f.asset, '@') = 0 OR EXISTS (
 		SELECT 1 FROM scan_assets sa JOIN scans s ON s.id = sa.scan_id
 		WHERE sa.asset_type = f.asset_type AND sa.asset = f.asset AND s.received_at >= $%d))`
@@ -37,8 +38,9 @@ func (p *Postgres) staleImageAssets(ctx context.Context, cutoff time.Time) (int,
 	return n, nil
 }
 
-const policyFindingColumns = `f.id, f.kind, f.asset, f.vuln_id, f.component, f.severity, f.risk_score, f.kev, f.enriched_at`
-
+// scanPolicyFindings reads the columns that OpenFindings and ImageEvidence
+// select, in that order. Each query is written out in full: SQL built by
+// joining strings, even constant ones, has to be read twice to be trusted.
 func scanPolicyFindings(rows *sql.Rows) ([]policy.Finding, error) {
 	defer rows.Close()
 	out := []policy.Finding{}
@@ -61,7 +63,9 @@ func scanPolicyFindings(rows *sql.Rows) ([]policy.Finding, error) {
 // OpenFindings returns every open finding, for the CI gate. CI's database
 // holds one run, so this is small there.
 func (p *Postgres) OpenFindings(ctx context.Context) ([]policy.Finding, error) {
-	rows, err := p.db.QueryContext(ctx, `SELECT `+policyFindingColumns+` FROM findings f WHERE f.status = 'open' ORDER BY f.id`)
+	rows, err := p.db.QueryContext(ctx, `
+		SELECT f.id, f.kind, f.asset, f.vuln_id, f.component, f.severity, f.risk_score, f.kev, f.enriched_at
+		FROM findings f WHERE f.status = 'open' ORDER BY f.id`)
 	if err != nil {
 		return nil, fmt.Errorf("open findings: %w", err)
 	}
@@ -113,7 +117,9 @@ func (p *Postgres) ImageEvidence(ctx context.Context, digests []string) (map[str
 		return out, nil
 	}
 
-	rows, err = p.db.QueryContext(ctx, `SELECT `+policyFindingColumns+` FROM findings f
+	rows, err = p.db.QueryContext(ctx, `
+		SELECT f.id, f.kind, f.asset, f.vuln_id, f.component, f.severity, f.risk_score, f.kev, f.enriched_at
+		FROM findings f
 		WHERE f.asset_type = 'image' AND f.status = 'open' AND f.asset = ANY($1) ORDER BY f.id`, pq.Array(assets))
 	if err != nil {
 		return nil, fmt.Errorf("image findings: %w", err)
@@ -131,9 +137,9 @@ func (p *Postgres) ImageEvidence(ctx context.Context, digests []string) (map[str
 	return out, nil
 }
 
-const waiverColumns = `id, COALESCE(file_key, ''), repository, kind, vuln_id, component, owner, reason,
-	granted_at, expires_at, created_at, revoked_at`
-
+// scanWaiver reads the waiver columns every waiver query selects or
+// returns, in this order: id, file key, repository, kind, vuln ID,
+// component, owner, reason, granted, expires, created, revoked.
 func scanWaiver(row rowScanner, now time.Time) (StoredWaiver, error) {
 	var (
 		w       StoredWaiver
@@ -169,8 +175,10 @@ func (p *Postgres) ActiveWaivers(ctx context.Context, now time.Time) ([]policy.W
 
 // ListWaivers returns active waivers, or every waiver ever recorded.
 func (p *Postgres) ListWaivers(ctx context.Context, all bool, now time.Time) ([]StoredWaiver, error) {
-	query := `SELECT ` + waiverColumns + ` FROM waivers WHERE $1 OR (revoked_at IS NULL AND expires_at > $2) ORDER BY id`
-	rows, err := p.db.QueryContext(ctx, query, all, now)
+	rows, err := p.db.QueryContext(ctx, `
+		SELECT id, COALESCE(file_key, ''), repository, kind, vuln_id, component, owner, reason,
+			granted_at, expires_at, created_at, revoked_at
+		FROM waivers WHERE $1 OR (revoked_at IS NULL AND expires_at > $2) ORDER BY id`, all, now)
 	if err != nil {
 		return nil, fmt.Errorf("list waivers: %w", err)
 	}
@@ -194,7 +202,8 @@ func (p *Postgres) CreateWaiver(ctx context.Context, in WaiverInput, now time.Ti
 	return scanWaiver(p.db.QueryRowContext(ctx, `
 		INSERT INTO waivers (repository, kind, vuln_id, component, owner, reason, granted_at, expires_at, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-		RETURNING `+waiverColumns,
+		RETURNING id, COALESCE(file_key, ''), repository, kind, vuln_id, component, owner, reason,
+			granted_at, expires_at, created_at, revoked_at`,
 		in.Repository, in.Kind, in.VulnID, in.Component, in.Owner, in.Reason, in.Granted, in.Expires, now), now)
 }
 
@@ -202,7 +211,8 @@ func (p *Postgres) CreateWaiver(ctx context.Context, in WaiverInput, now time.Ti
 func (p *Postgres) RevokeWaiver(ctx context.Context, id int64, now time.Time) (StoredWaiver, error) {
 	w, err := scanWaiver(p.db.QueryRowContext(ctx, `
 		UPDATE waivers SET revoked_at = COALESCE(revoked_at, $2) WHERE id = $1
-		RETURNING `+waiverColumns, id, now), now)
+		RETURNING id, COALESCE(file_key, ''), repository, kind, vuln_id, component, owner, reason,
+			granted_at, expires_at, created_at, revoked_at`, id, now), now)
 	if errors.Is(err, sql.ErrNoRows) {
 		return StoredWaiver{}, ErrNotFound
 	}
@@ -235,8 +245,10 @@ func (p *Postgres) SyncWaiverFile(ctx context.Context, entries []WaiverInput, no
 			return WaiverSync{}, errors.New("waiver file entries need a key")
 		}
 		keys = append(keys, in.Key)
-		old, err := scanWaiver(tx.QueryRowContext(ctx,
-			`SELECT `+waiverColumns+` FROM waivers WHERE file_key = $1`, in.Key), now)
+		old, err := scanWaiver(tx.QueryRowContext(ctx, `
+			SELECT id, COALESCE(file_key, ''), repository, kind, vuln_id, component, owner, reason,
+				granted_at, expires_at, created_at, revoked_at
+			FROM waivers WHERE file_key = $1`, in.Key), now)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			if _, err := tx.ExecContext(ctx, `

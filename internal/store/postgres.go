@@ -444,7 +444,9 @@ func (p *Postgres) Summary(ctx context.Context, now time.Time, currentSince *tim
 			count(*) FILTER (WHERE status = 'open' AND enriched_at IS NULL),
 			count(DISTINCT (asset_type, asset)) FILTER (WHERE status = 'open')
 		FROM findings f
-		WHERE $2::timestamptz IS NULL OR `+fmt.Sprintf(currentImageCondition, 2), now, currentSince,
+		WHERE $2::timestamptz IS NULL OR (f.asset_type <> 'image' OR strpos(f.asset, '@') = 0 OR EXISTS (
+			SELECT 1 FROM scan_assets sa JOIN scans s ON s.id = sa.scan_id
+			WHERE sa.asset_type = f.asset_type AND sa.asset = f.asset AND s.received_at >= $2))`, now, currentSince,
 	).Scan(&s.Open, &s.Resolved, &crit, &high, &med, &low, &info, &s.OpenKEV, &s.Overdue, &s.Unenriched, &s.AffectedAssets)
 	if err != nil {
 		return Summary{}, fmt.Errorf("summary: %w", err)
