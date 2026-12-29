@@ -33,7 +33,7 @@ type trivyReport struct {
 			Severity         string
 			Title            string
 			Description      string
-			CVSS             map[string]struct{ V3Score float64 }
+			CVSS             map[string]trivyScores
 		}
 		Misconfigurations []struct {
 			ID          string
@@ -56,7 +56,13 @@ type trivyReport struct {
 }
 
 // ParseTrivy reads a Trivy JSON report for an image, filesystem or repository.
-func ParseTrivy(r io.Reader, _ Options) (finding.ScanResult, error) {
+func ParseTrivy(r io.Reader, opts Options) (finding.ScanResult, error) {
+	// Checked before the body is read: without coverage the report cannot
+	// be ingested, so there is no point decoding it.
+	covered, err := trivyCoverage(opts.Scanners)
+	if err != nil {
+		return finding.ScanResult{}, err
+	}
 	var rep trivyReport
 	if err := json.NewDecoder(r).Decode(&rep); err != nil {
 		return finding.ScanResult{}, fmt.Errorf("trivy: invalid JSON: %w", err)
@@ -69,6 +75,20 @@ func ParseTrivy(r io.Reader, _ Options) (finding.ScanResult, error) {
 	}
 
 	asset := finding.Asset{Type: trivyAssetType(rep.ArtifactType), Name: rep.ArtifactName}
+	// The uploader's name wins when given: it is how a CI job says "this
+	// checkout is github.com/acme/web" when Trivy only saw a path.
+	//
+	// Without one, a filesystem scan must name something stable. For
+	// `trivy fs .` the ArtifactName is ".", the same for every project. As
+	// an asset name it would let a clean scan of one project resolve another
+	// project's findings, so refuse rather than guess.
+	if opts.DeclaredAsset != "" {
+		asset.Name = opts.DeclaredAsset
+	} else if asset.Type != finding.AssetImage && isRelativePath(asset.Name) {
+		return finding.ScanResult{}, fmt.Errorf(
+			"trivy: the report names the scanned path %q, which does not identify a project; "+
+				"pass ?asset=<name> (drawbridge upload --asset) to name it", asset.Name)
+	}
 	// Prefer the registry digest (repo@sha256:...) over the local image ID:
 	// the registry digest is what a deploy references.
 	if len(rep.Metadata.RepoDigests) > 0 {
@@ -79,7 +99,7 @@ func ParseTrivy(r io.Reader, _ Options) (finding.ScanResult, error) {
 		asset.Digest = rep.Metadata.ImageID
 	}
 
-	out := finding.ScanResult{Assets: []finding.Asset{asset}}
+	out := finding.ScanResult{Assets: []finding.Asset{asset}, Covered: covered}
 	for _, res := range rep.Results {
 		for _, v := range res.Vulnerabilities {
 			f := finding.Finding{
@@ -115,7 +135,11 @@ func ParseTrivy(r io.Reader, _ Options) (finding.ScanResult, error) {
 			if m.Status != "FAIL" {
 				continue // PASS and EXCEPTION entries are not problems
 			}
-			id := m.AVDID
+			// Trivy 0.77 names a check "DS-0002" in ID and has no AVDID.
+			// Older versions wrote ID "DS002" and AVDID "AVD-DS-0002".
+			// Dropping "AVD-" gives the same name either way, so upgrading
+			// Trivy does not change a finding's identity.
+			id := strings.TrimPrefix(m.AVDID, "AVD-")
 			if id == "" {
 				id = m.ID
 			}
@@ -147,6 +171,52 @@ func ParseTrivy(r io.Reader, _ Options) (finding.ScanResult, error) {
 	return out, nil
 }
 
+// trivyScannerKinds maps the names of trivy's --scanners flag to the kind
+// of finding each one produces. "license" is accepted and ignored: license
+// findings are not stored, so there is nothing for it to resolve.
+var trivyScannerKinds = map[string]finding.Kind{
+	"vuln":      finding.KindVulnerability,
+	"misconfig": finding.KindMisconfig,
+	"secret":    finding.KindSecret,
+}
+
+// trivyCoverage turns the declared scanner names into the kinds the scan
+// covered. Trivy's JSON report does not record which scanners ran, and a
+// secret scan that finds nothing leaves no trace in it, so the uploader
+// must say. Guessing wrong would resolve findings that are still there.
+func trivyCoverage(scanners []string) ([]finding.Kind, error) {
+	if len(scanners) == 0 {
+		return nil, errors.New("trivy: the report does not record which scanners ran; " +
+			"pass ?scanners= with the value of trivy's --scanners flag (drawbridge upload --scanners vuln,secret)")
+	}
+	seen := make(map[finding.Kind]bool)
+	var covered []finding.Kind
+	for _, name := range scanners {
+		if name == "license" {
+			continue
+		}
+		kind, ok := trivyScannerKinds[name]
+		if !ok {
+			return nil, fmt.Errorf("trivy: unknown scanner %q in ?scanners=; known: vuln, misconfig, secret, license", name)
+		}
+		if !seen[kind] {
+			seen[kind] = true
+			covered = append(covered, kind)
+		}
+	}
+	if len(covered) == 0 {
+		return nil, errors.New("trivy: ?scanners= names no scanner whose findings are stored (vuln, misconfig, secret)")
+	}
+	return covered, nil
+}
+
+// isRelativePath reports whether a filesystem artifact name is a path
+// relative to wherever Trivy ran. Absolute paths and repository URLs are
+// stable enough to identify a project; "." and "src/app" are not.
+func isRelativePath(name string) bool {
+	return !strings.HasPrefix(name, "/") && !strings.Contains(name, "://")
+}
+
 func trivyAssetType(t string) finding.AssetType {
 	switch t {
 	case "container_image":
@@ -175,16 +245,40 @@ func trivySeverity(s string) finding.Severity {
 	}
 }
 
-// trivyCVSS picks one score from the per-vendor map: NVD's if present,
-// otherwise the highest any vendor gives. Returns nil when there is none.
-func trivyCVSS(scores map[string]struct{ V3Score float64 }) *float64 {
-	if nvd, ok := scores["nvd"]; ok && nvd.V3Score > 0 {
-		return &nvd.V3Score
+// trivyScores is one vendor's entry in Trivy's per-vendor CVSS map. Trivy
+// omits a version the vendor did not score, which decodes as zero.
+type trivyScores struct {
+	V2Score float64
+	V3Score float64
+}
+
+// trivyCVSS picks one score from the per-vendor map. CVSS v3 is preferred.
+// v2 is the fallback because CVEs from before v3 existed (2015) often have
+// only a v2 score, and a real score beats guessing from severity. The
+// Nessus parser makes the same choice. Returns nil when there is no score.
+func trivyCVSS(scores map[string]trivyScores) *float64 {
+	v3 := make(map[string]float64, len(scores))
+	v2 := make(map[string]float64, len(scores))
+	for vendor, s := range scores {
+		v3[vendor] = s.V3Score
+		v2[vendor] = s.V2Score
+	}
+	if best := nvdOrHighest(v3); best != nil {
+		return best
+	}
+	return nvdOrHighest(v2)
+}
+
+// nvdOrHighest returns NVD's score if it has one, otherwise the highest any
+// vendor gives, or nil if no vendor gives one.
+func nvdOrHighest(byVendor map[string]float64) *float64 {
+	if nvd := byVendor["nvd"]; nvd > 0 {
+		return &nvd
 	}
 	var best float64
-	for _, s := range scores {
-		if s.V3Score > best {
-			best = s.V3Score
+	for _, s := range byVendor {
+		if s > best {
+			best = s
 		}
 	}
 	if best == 0 {

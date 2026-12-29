@@ -23,6 +23,7 @@ type ScanInput struct {
 	ReceivedAt     time.Time
 	Assets         []finding.Asset
 	Findings       []finding.Finding // normalized, validated, one per fingerprint
+	Covered        []finding.Kind    // kinds the scan looked for; only these are resolved
 }
 
 // ScanSummary reports what ingesting a scan changed.
@@ -32,6 +33,7 @@ type ScanSummary struct {
 	ReceivedAt time.Time `json:"received_at"`
 	Assets     int       `json:"assets"`
 	Findings   int       `json:"findings"`
+	Covered    []string  `json:"covered"`   // kinds of finding the scan looked for
 	New        int       `json:"new"`       // never seen before
 	Reopened   int       `json:"reopened"`  // was resolved, is back
 	Resolved   int       `json:"resolved"`  // no scanner reports it any more

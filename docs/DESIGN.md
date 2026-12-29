@@ -63,7 +63,7 @@ short scripts that glue feeds to an API, which suits Python.
 ## 3. Data model
 
 ```
-scans ──< scan_assets          one row per upload; every asset it covered
+scans ──< scan_assets          one row per upload, with the kinds it covered; every asset it covered
 findings                       one row per problem per asset
 sightings (finding, source)    which scanner currently reports which finding
 ```
@@ -95,21 +95,23 @@ transaction.
 2. **Parse and normalize.** The parser streams the body while a SHA-256 is
    computed over the same bytes. Every string is forced to valid UTF-8,
    stripped of NUL bytes and truncated. Findings are validated and
-   deduplicated by fingerprint.
+   deduplicated by fingerprint. The parser also says which kinds of
+   finding the report covers, and a finding of any other kind is refused.
 3. **Record the scan.** If the idempotency key was used before, stop and
    return the original result.
 4. **Lock each asset** the scan covers, in sorted order.
 5. **Load prior state** for all fingerprints in one query.
 6. **Upsert each finding** and record a sighting for this scanner.
 7. **Resolve.** For each covered asset, delete this scanner's sightings
-   that this scan did not refresh, then mark findings with no sightings
-   left as resolved.
+   of the covered kinds that this scan did not refresh, then mark findings
+   of those kinds with no sightings left as resolved.
 8. **Commit.**
 
 The rule in step 7 is: *a finding is open while at least one scanner still
 reports it.* It follows that a scan must list every asset it covered, even
 assets with nothing wrong, or a fully patched host would keep its old
-findings forever.
+findings forever. It also follows that a scan's silence counts only for
+what it looked for (see coverage, below).
 
 ## 5. Decisions and trade-offs
 
@@ -148,6 +150,90 @@ loudly is better than silently closing real findings.
 The same hazard exists for filtered scans (`trivy --severity HIGH`), which
 the service cannot detect. It is documented as a known limit.
 
+### Coverage: a scan resolves only what it looked for
+
+A scan's silence about something it did not look for is not evidence that
+it was fixed. Uploaded for the same checkout, `trivy config` (which looks
+only for misconfigurations) used to resolve the leaked secrets found by
+`trivy fs`, and the next `trivy fs` resolved the misconfigurations.
+
+Every parser now returns the kinds of finding its report covers. SonarQube
+issues exports cover code and Nessus host scans cover vulnerabilities, by
+the nature of the format. Trivy's JSON does not record which scanners ran
+(checked against real 0.77 output and the `Report` type of that version),
+so a Trivy upload must declare them with `?scanners=`, using the names of
+trivy's own `--scanners` flag. Unknown names are refused; `license` is
+accepted and ignored, as license findings are not stored. A report that
+holds a kind outside its declaration is refused, because the declaration
+is then provably wrong. The store resolves only findings of covered kinds
+and knows nothing about scanner names. Each scan row records its coverage,
+so an audit can say why a finding was or was not resolved.
+
+*Alternatives rejected:*
+
+- **Infer coverage from the report.** Trivy writes a result per lockfile or
+  config file it read, but a secret scan that finds nothing writes nothing.
+  The case that most needs resolving, a secret removed, would look like a
+  scan that never ran.
+- **Default to trivy's defaults (vuln,secret) when nothing is declared.**
+  Convenient, and wrong for every `trivy config` upload, silently. A
+  missing declaration costs one flag; a wrong guess costs a leaked secret
+  shown as fixed.
+- **A separate source name per scan type** (`trivy-config`). It isolates
+  the two scans through the existing per-source sightings, but it puts a
+  Trivy special case into the API's vocabulary, breaks for any other mix of
+  scanners, and records nothing a reviewer could audit.
+- **Resolve only the kinds present in this report.** A scan that finds no
+  secrets would never resolve one.
+
+*Limit:* the declaration is trusted. Declaring `secret` for a scan that did
+not look for secrets resolves that asset's secrets. The refusal above
+catches the opposite mistake only.
+
+### Misconfiguration IDs survive Trivy upgrades
+
+Trivy 0.77 names a check `DS-0002` in `ID` and writes no `AVDID`, which
+upstream marks deprecated. Older versions wrote `ID: DS002` and
+`AVDID: AVD-DS-0002`. The ID is part of the fingerprint, so the parser
+drops the `AVD-` prefix and both forms give `DS-0002`. Otherwise
+upgrading the scanner would resolve every misconfiguration and open it
+again under a new name, losing its history and deadline.
+
+*Alternative rejected:* map `DS002` to `DS-0002` by reformatting digits.
+Older reports always carried `AVDID` alongside, so the prefix rule covers
+them without guessing at a naming scheme.
+
+### Asset names for filesystem scans: the uploader names them
+
+`trivy fs .` and `trivy config .` write the path they were given as the
+`ArtifactName`, so every project scanned from its own directory is called
+`.`. Used as the asset name, that makes all of them one asset, and a clean
+scan of one project resolves the findings of another. The Trivy parser
+therefore refuses a filesystem or repository report whose name is a
+relative path, unless the uploader names the asset with `?asset=`. The
+error says so. An absolute path or a repository URL is accepted as is.
+
+*Alternatives rejected:* derive a name from the git metadata Trivy adds to
+repository scans. It holds the branch and commit, and a remote URL only
+when the checkout has one, which is the case that most needs help. Or use
+the absolute path of the checkout: on CI it changes with the runner, so the
+same repository would become a new asset on every machine. An explicit
+name costs one flag and cannot be wrong in a way nobody notices.
+
+### Parser tests use real scanner output
+
+The files in `samples/` were written by hand for the demo. Checked against
+a real Trivy 0.77 scan, the parser silently dropped CVSS v2 scores (old CVEs
+have nothing else) and accepted `.` as an asset name. Neither showed up in
+tests, because the hand-written files encoded the same assumptions as the
+parser. Trimmed real output now lives in `internal/parser/testdata/`, each
+file with a note on how it was made, and each bug found that way has a test
+that fails without its fix.
+
+*Alternative rejected:* commit full, untrimmed reports. A Trivy image report
+is about 5 MB, mostly package lists the parser ignores, and a reviewer
+cannot see which part a test depends on.
+
 ### Risk score
 
 ```
@@ -156,7 +242,8 @@ score = 100 x (CVSS / 10) x (0.3 + 0.7 x likelihood),  at least 90 if on KEV
 
 - **Impact times likelihood** is the standard definition of risk. CVSS
   measures impact; EPSS estimates the probability of exploitation in the
-  next 30 days.
+  next 30 days. Parsers take the CVSS v3 base score and fall back to v2
+  when that is all there is, as it is for many CVEs from before 2015.
 - **The 0.3 floor** keeps a critical flaw with no known exploitation above
   trivial ones. Likelihood predictions can be wrong, and impact is certain.
 - **Square root of EPSS.** EPSS is heavily skewed: most CVEs score close
@@ -219,7 +306,7 @@ is authenticated. (3) API to database. (4) Prioritizer to external feeds.
 | Token theft at rest | Token comes from the environment, never a flag (process lists, shell history); never logged | Still a long-lived secret. Phase 4 removes it. |
 | Malicious report: resource exhaustion | Body size cap; streaming parsers; cap on findings per scan; field length limits; server timeouts | No per-client rate limit. Phase 5. |
 | Malicious report: injection | All SQL is parameterized; XML parser does not resolve external entities; strings forced to valid UTF-8 without NUL | Report text is returned as JSON. A future web UI must escape it. |
-| Malicious report: false resolution | Partial exports refused; resolution scoped to assets the scan names | Any authenticated uploader can resolve any asset's findings by uploading a clean scan. Phase 4: per-identity authorization. Phase 5: audit log. |
+| Malicious report: false resolution | Partial exports refused; resolution scoped to the assets the scan names and the kinds of finding it covers; Trivy uploads must declare their scanners, and a report holding an undeclared kind is refused; Trivy reports that name only a relative path (`.`) are refused unless the uploader names the asset; coverage recorded per scan | Any authenticated uploader can resolve any asset's findings by uploading a clean scan, or by over-declaring `?scanners=`. Phase 4: per-identity authorization. Phase 5: audit log. |
 | Secret leakage through the tool itself | Trivy's matched secret text is never decoded or stored; request bodies and headers are never logged | |
 | Information leak in errors | Internal errors are logged with a request ID and returned as a generic message | |
 | Log forging | Caller-supplied request IDs are accepted only if short and plain | |

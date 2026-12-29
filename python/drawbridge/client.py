@@ -99,12 +99,17 @@ class Client:
         *,
         idempotency_key: str | None = None,
         asset: str | None = None,
+        scanners: str | None = None,
     ) -> dict:
         headers = {"Content-Type": "application/octet-stream"}
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
         return self._request(
-            "POST", "/v1/scans", params={"source": source, "asset": asset}, data=report, headers=headers
+            "POST",
+            "/v1/scans",
+            params={"source": source, "asset": asset, "scanners": scanners},
+            data=report,
+            headers=headers,
         )
 
     def findings_page(self, *, limit: int = 50, offset: int = 0, **filters: Any) -> dict:

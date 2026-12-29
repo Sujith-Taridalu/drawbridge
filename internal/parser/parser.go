@@ -7,6 +7,7 @@ package parser
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"sort"
 
@@ -20,6 +21,12 @@ type Options struct {
 	// not say which project it covers, and without that we could not mark
 	// the project's old findings as resolved.
 	DeclaredAsset string
+
+	// Scanners lists the Trivy scanners that produced the report, as given
+	// to trivy's --scanners flag (vuln, misconfig, secret, license). Trivy's
+	// JSON does not record them, so the uploader has to. Other formats
+	// always cover the same kinds and refuse this option.
+	Scanners []string
 }
 
 // Func parses one report. It reads from an io.Reader rather than a byte
@@ -35,6 +42,15 @@ var registry = map[string]Func{
 	"trivy":     ParseTrivy,
 	"sonarqube": ParseSonarQube,
 	"nessus":    ParseNessus,
+}
+
+// refuseScanners rejects the Scanners option for formats whose coverage is
+// fixed. Ignoring it would let a caller believe it had changed something.
+func refuseScanners(format string, opts Options) error {
+	if len(opts.Scanners) > 0 {
+		return fmt.Errorf("%s: ?scanners= applies only to trivy reports", format)
+	}
+	return nil
 }
 
 // For returns the parser for a scanner name.

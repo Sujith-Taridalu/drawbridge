@@ -37,9 +37,13 @@ type nessusHost struct {
 // token by token and decodes one host at a time instead of loading the whole
 // document. Go's encoding/xml never fetches external entities or DTDs, so
 // the classic XXE attack against XML parsers does not apply here.
-func ParseNessus(r io.Reader, _ Options) (finding.ScanResult, error) {
+func ParseNessus(r io.Reader, opts Options) (finding.ScanResult, error) {
+	if err := refuseScanners("nessus", opts); err != nil {
+		return finding.ScanResult{}, err
+	}
 	var (
-		out      finding.ScanResult
+		// A host scan reports vulnerabilities and nothing else.
+		out      = finding.ScanResult{Covered: []finding.Kind{finding.KindVulnerability}}
 		sawRoot  bool
 		seenHost = make(map[string]bool)
 	)

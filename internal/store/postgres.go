@@ -52,6 +52,16 @@ func (p *Postgres) Ping(ctx context.Context) error { return p.db.PingContext(ctx
 // assets it covered. It all happens in one transaction: either the scan is
 // fully applied or the database is untouched.
 func (p *Postgres) IngestScan(ctx context.Context, in ScanInput) (ScanSummary, error) {
+	// Coverage limits what the scan may resolve. A scan that covers nothing
+	// would resolve nothing and record a meaningless row: a caller bug.
+	if len(in.Covered) == 0 {
+		return ScanSummary{}, errors.New("scan input has no coverage")
+	}
+	covered := make([]string, len(in.Covered))
+	for i, k := range in.Covered {
+		covered[i] = string(k)
+	}
+
 	tx, err := p.db.BeginTx(ctx, nil)
 	if err != nil {
 		return ScanSummary{}, err
@@ -62,17 +72,18 @@ func (p *Postgres) IngestScan(ctx context.Context, in ScanInput) (ScanSummary, e
 
 	sum := ScanSummary{
 		Source: in.Source, ReceivedAt: in.ReceivedAt,
-		Assets: len(in.Assets), Findings: len(in.Findings),
+		Assets: len(in.Assets), Findings: len(in.Findings), Covered: covered,
 	}
 
 	// 1. Record the scan. If the idempotency key was used before, the insert
 	//    does nothing and returns no row: report the original result.
 	err = tx.QueryRowContext(ctx, `
-		INSERT INTO scans (source, idempotency_key, payload_sha256, received_at, asset_count, finding_count)
-		VALUES ($1, NULLIF($2, ''), $3, $4, $5, $6)
+		INSERT INTO scans (source, idempotency_key, payload_sha256, received_at, asset_count, finding_count, covered)
+		VALUES ($1, NULLIF($2, ''), $3, $4, $5, $6, $7)
 		ON CONFLICT (idempotency_key) DO NOTHING
 		RETURNING id`,
 		in.Source, in.IdempotencyKey, in.PayloadSHA256, in.ReceivedAt, len(in.Assets), len(in.Findings),
+		pq.Array(covered),
 	).Scan(&sum.ScanID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return p.scanByKey(ctx, in.IdempotencyKey)
@@ -192,20 +203,24 @@ func (p *Postgres) IngestScan(ctx context.Context, in ScanInput) (ScanSummary, e
 	// 5. For each covered asset: this scanner no longer vouches for anything
 	//    it did not report this time, and a finding nobody vouches for is
 	//    resolved. A finding that another scanner still reports stays open.
+	//    Only kinds the scan looked for count: a config scan's silence about
+	//    secrets is not evidence that a secret was removed.
 	for _, a := range in.Assets {
 		if _, err := tx.ExecContext(ctx, `
 			DELETE FROM sightings s USING findings f
 			WHERE s.finding_id = f.id
 			  AND f.asset_type = $1 AND f.asset = $2
-			  AND s.source = $3 AND s.scan_id <> $4`,
-			a.Type, a.Name, in.Source, sum.ScanID); err != nil {
+			  AND s.source = $3 AND s.scan_id <> $4
+			  AND f.kind = ANY($5)`,
+			a.Type, a.Name, in.Source, sum.ScanID, pq.Array(covered)); err != nil {
 			return ScanSummary{}, fmt.Errorf("drop stale sightings: %w", err)
 		}
 		res, err := tx.ExecContext(ctx, `
 			UPDATE findings f SET status = 'resolved', resolved_at = $3
 			WHERE f.asset_type = $1 AND f.asset = $2 AND f.status = 'open'
+			  AND f.kind = ANY($4)
 			  AND NOT EXISTS (SELECT 1 FROM sightings s WHERE s.finding_id = f.id)`,
-			a.Type, a.Name, in.ReceivedAt)
+			a.Type, a.Name, in.ReceivedAt, pq.Array(covered))
 		if err != nil {
 			return ScanSummary{}, fmt.Errorf("resolve findings: %w", err)
 		}
@@ -227,13 +242,15 @@ func (p *Postgres) IngestScan(ctx context.Context, in ScanInput) (ScanSummary, e
 // scanByKey returns the summary of the scan that already used a key.
 func (p *Postgres) scanByKey(ctx context.Context, key string) (ScanSummary, error) {
 	sum := ScanSummary{Duplicate: true}
+	var covered pq.StringArray
 	err := p.db.QueryRowContext(ctx, `
-		SELECT id, source, received_at, asset_count, finding_count, new_count, reopened_count, resolved_count
+		SELECT id, source, received_at, asset_count, finding_count, new_count, reopened_count, resolved_count, covered
 		FROM scans WHERE idempotency_key = $1`, key,
-	).Scan(&sum.ScanID, &sum.Source, &sum.ReceivedAt, &sum.Assets, &sum.Findings, &sum.New, &sum.Reopened, &sum.Resolved)
+	).Scan(&sum.ScanID, &sum.Source, &sum.ReceivedAt, &sum.Assets, &sum.Findings, &sum.New, &sum.Reopened, &sum.Resolved, &covered)
 	if err != nil {
 		return ScanSummary{}, fmt.Errorf("load scan for idempotency key: %w", err)
 	}
+	sum.Covered = append([]string{}, covered...)
 	return sum, nil
 }
 

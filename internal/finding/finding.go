@@ -47,6 +47,15 @@ const (
 	KindCode          Kind = "code"             // a flaw in first-party source (SAST)
 )
 
+// Valid reports whether k is one of the four known kinds.
+func (k Kind) Valid() bool {
+	switch k {
+	case KindVulnerability, KindMisconfig, KindSecret, KindCode:
+		return true
+	}
+	return false
+}
+
 // AssetType says what sort of thing was scanned.
 type AssetType string
 
@@ -81,7 +90,7 @@ type Finding struct {
 	Kind             Kind      `json:"kind"`
 	AssetType        AssetType `json:"asset_type"`
 	Asset            string    `json:"asset"`
-	VulnID           string    `json:"vuln_id"`            // CVE-2023-4911, AVD-DS-0002, python:S5145, NESSUS-12345
+	VulnID           string    `json:"vuln_id"`            // CVE-2023-4911, DS-0002, python:S5145, NESSUS-12345
 	CVEs             []string  `json:"cves"`               // every CVE this finding maps to; drives enrichment
 	Component        string    `json:"component"`          // package, file path, or port/protocol
 	Location         string    `json:"location,omitempty"` // extra disambiguator when component alone is not unique
@@ -171,6 +180,10 @@ func (f Finding) Fingerprint() string {
 type ScanResult struct {
 	Assets   []Asset
 	Findings []Finding
+	// Covered lists the kinds of finding the scan looked for. Only those
+	// kinds are resolved: a scan that did not look for secrets says nothing
+	// about whether an old secret is still there.
+	Covered []Kind
 }
 
 // clean makes s safe to store: valid UTF-8, no NUL bytes, trimmed, and at

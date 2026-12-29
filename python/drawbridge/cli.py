@@ -1,6 +1,6 @@
 """The ``drawbridge`` command.
 
-    drawbridge upload --source trivy report.json
+    drawbridge upload --source trivy --scanners vuln,secret report.json
     drawbridge enrich
     drawbridge findings --min-risk 80
     drawbridge summary
@@ -35,13 +35,14 @@ def _client(args: argparse.Namespace) -> Client:
 def cmd_upload(args: argparse.Namespace) -> int:
     report = Path(args.file).read_bytes()
     result = _client(args).upload_scan(
-        args.source, report, idempotency_key=args.idempotency_key, asset=args.asset
+        args.source, report, idempotency_key=args.idempotency_key, asset=args.asset, scanners=args.scanners
     )
     if result["duplicate"]:
         print(f"scan {result['scan_id']} was already ingested with this idempotency key; nothing changed")
     else:
         print(
-            f"scan {result['scan_id']}: {result['findings']} findings on {result['assets']} asset(s): "
+            f"scan {result['scan_id']}: {result['findings']} findings on {result['assets']} asset(s), "
+            f"covering {', '.join(result['covered']) or 'nothing recorded'}: "
             f"{result['new']} new, {result['reopened']} reopened, {result['resolved']} resolved"
         )
     return 0
@@ -153,7 +154,16 @@ def build_parser() -> argparse.ArgumentParser:
     upload.add_argument("file", help="report file as the scanner wrote it")
     upload.add_argument("--source", required=True, choices=["trivy", "sonarqube", "nessus"])
     upload.add_argument("--idempotency-key", help="unique ID for this upload, such as a CI run ID; makes retries safe")
-    upload.add_argument("--asset", help="name of the scanned asset, for reports that do not include it")
+    upload.add_argument(
+        "--asset",
+        help="name of the scanned asset, for reports that do not name it usefully "
+        "(a clean SonarQube export, or trivy fs/config of a relative path such as .)",
+    )
+    upload.add_argument(
+        "--scanners",
+        help="for trivy, required: the value of trivy's --scanners flag for this report, "
+        "such as vuln,secret (trivy image and fs) or misconfig (trivy config)",
+    )
     upload.set_defaults(func=cmd_upload)
 
     enrich = sub.add_parser("enrich", help="score open findings with EPSS and CISA KEV data")

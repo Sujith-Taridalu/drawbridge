@@ -2,6 +2,7 @@ package parser
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -10,9 +11,23 @@ import (
 )
 
 // parseSample runs a parser over a file in the repository's samples folder.
+// Those files are hand-written to show the format.
 func parseSample(t *testing.T, source, file string, opts Options) finding.ScanResult {
 	t.Helper()
-	f, err := os.Open("../../samples/" + file)
+	return parseFile(t, source, "../../samples/"+file, opts)
+}
+
+// parseTestdata runs a parser over a file in testdata/. Those files are
+// trimmed output from real scanner runs; testdata/README.md says how each
+// was made.
+func parseTestdata(t *testing.T, source, file string, opts Options) finding.ScanResult {
+	t.Helper()
+	return parseFile(t, source, "testdata/"+file, opts)
+}
+
+func parseFile(t *testing.T, source, path string, opts Options) finding.ScanResult {
+	t.Helper()
+	f, err := os.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -23,7 +38,7 @@ func parseSample(t *testing.T, source, file string, opts Options) finding.ScanRe
 	}
 	res, err := parse(f, opts)
 	if err != nil {
-		t.Fatalf("parse %s: %v", file, err)
+		t.Fatalf("parse %s: %v", path, err)
 	}
 	return res
 }
@@ -38,7 +53,7 @@ func byVulnID(fs []finding.Finding) map[string]finding.Finding {
 }
 
 func TestTrivy(t *testing.T) {
-	res := parseSample(t, "trivy", "trivy-nginx.json", Options{})
+	res := parseSample(t, "trivy", "trivy-nginx.json", Options{Scanners: []string{"vuln", "misconfig", "secret"}})
 
 	if len(res.Assets) != 1 {
 		t.Fatalf("assets = %d, want 1", len(res.Assets))
@@ -80,7 +95,7 @@ func TestTrivy(t *testing.T) {
 		t.Error("OS packages should have no location")
 	}
 
-	mis := got["AVD-DS-0002"]
+	mis := got["DS-0002"]
 	if mis.Kind != finding.KindMisconfig || mis.Component != "Dockerfile" || len(mis.CVEs) != 0 {
 		t.Errorf("misconfiguration = %+v", mis)
 	}
@@ -94,6 +109,139 @@ func TestTrivy(t *testing.T) {
 	}
 }
 
+// TestTrivyRealImageReport parses trimmed output of a real Trivy 0.77 scan
+// of nginx:1.25. Each kept finding covers a case the hand-written sample
+// got wrong or left out.
+func TestTrivyRealImageReport(t *testing.T) {
+	res := parseTestdata(t, "trivy", "trivy-image-nginx-1.25.json", Options{Scanners: []string{"vuln", "secret"}})
+
+	if len(res.Assets) != 1 {
+		t.Fatalf("assets = %d, want 1", len(res.Assets))
+	}
+	a := res.Assets[0]
+	if a.Type != finding.AssetImage || a.Name != "nginx:1.25" {
+		t.Errorf("asset = %+v", a)
+	}
+	if a.Digest != "sha256:a484819eb60211f5299034ac80f6a681b06f89e65866ce91f356ed7c72af059c" {
+		t.Errorf("digest = %q, want the registry digest", a.Digest)
+	}
+	if len(res.Findings) != 6 {
+		t.Fatalf("findings = %d, want 6", len(res.Findings))
+	}
+	got := byVulnID(res.Findings)
+
+	cvss := func(id string, want float64) {
+		t.Helper()
+		if c := got[id].CVSS; c == nil || *c != want {
+			t.Errorf("%s CVSS = %v, want %v", id, c, want)
+		}
+	}
+	cvss("CVE-2025-0838", 9.8) // NVD v3
+	cvss("CVE-2011-3374", 3.7) // NVD v3
+	// Old CVEs have only CVSS v2 scores. Dropping them would leave the
+	// risk score to guess from severity when the report has a real number.
+	cvss("CVE-2011-3389", 4.3)
+	cvss("CVE-2010-4756", 4.0) // NVD says 4.0, Red Hat 5.0: NVD wins
+
+	// Debian advisories and temporary IDs carry no CVE, and Trivy has no
+	// rating for this one: UNKNOWN lands in the middle until it is rated.
+	dla := got["DLA-4726-1"]
+	if dla.Severity != finding.Medium || len(dla.CVEs) != 0 || dla.CVSS != nil {
+		t.Errorf("DLA finding = %+v", dla)
+	}
+	if tmp := got["TEMP-0841856-B18BAF"]; tmp.Component != "bash" || len(tmp.CVEs) != 0 {
+		t.Errorf("TEMP finding = %+v", tmp)
+	}
+}
+
+// A filesystem or config scan of "." names the scanned path ".", which is
+// the same for every directory. Used as the asset name, a clean scan of one
+// project would resolve another project's findings. The uploader must name
+// the asset instead.
+func TestTrivyRelativePathNeedsDeclaredAsset(t *testing.T) {
+	for _, file := range []string{"trivy-fs-secrets.json", "trivy-config.json"} {
+		f, err := os.Open("testdata/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = ParseTrivy(f, Options{Scanners: []string{"vuln", "misconfig", "secret"}})
+		f.Close()
+		if err == nil || !strings.Contains(err.Error(), "?asset=") {
+			t.Errorf("%s: err = %v, want a request to name the asset", file, err)
+		}
+	}
+}
+
+// TestTrivyRealSecretScan parses trimmed output of a real `trivy fs .` over
+// a throwaway directory holding a fake AWS key.
+func TestTrivyRealSecretScan(t *testing.T) {
+	res := parseTestdata(t, "trivy", "trivy-fs-secrets.json", Options{DeclaredAsset: "github.com/acme/web", Scanners: []string{"vuln", "secret"}})
+
+	if len(res.Assets) != 1 || res.Assets[0] != (finding.Asset{Type: finding.AssetFilesystem, Name: "github.com/acme/web"}) {
+		t.Fatalf("assets = %+v, want the declared name", res.Assets)
+	}
+	if len(res.Findings) != 2 {
+		t.Fatalf("findings = %d, want 2", len(res.Findings))
+	}
+	got := byVulnID(res.Findings)
+	id := got["SECRET-aws-access-key-id"]
+	if id.Kind != finding.KindSecret || id.Severity != finding.Critical ||
+		id.Component != "app/settings.py" || id.Location != "line 3" || id.Asset != "github.com/acme/web" {
+		t.Errorf("access key finding = %+v", id)
+	}
+	if got["SECRET-aws-secret-access-key"].Location != "line 4" {
+		t.Errorf("secret key finding = %+v", got["SECRET-aws-secret-access-key"])
+	}
+	for _, f := range res.Findings {
+		if strings.Contains(f.Title+f.Description, "*") {
+			t.Errorf("%s: the matched secret text must never reach a finding", f.VulnID)
+		}
+	}
+}
+
+// TestTrivyRealConfigScan parses trimmed output of a real `trivy config .`.
+// Trivy 0.77 writes IDs such as DS-0002 and no AVDID field.
+func TestTrivyRealConfigScan(t *testing.T) {
+	res := parseTestdata(t, "trivy", "trivy-config.json", Options{DeclaredAsset: "github.com/acme/web", Scanners: []string{"misconfig"}})
+
+	if len(res.Findings) != 3 {
+		t.Fatalf("findings = %d, want 3", len(res.Findings))
+	}
+	got := byVulnID(res.Findings)
+	root := got["DS-0002"]
+	if root.Kind != finding.KindMisconfig || root.Component != "Dockerfile" || root.Severity != finding.High ||
+		root.Title != "Image user should not be 'root'" {
+		t.Errorf("DS-0002 = %+v", root)
+	}
+	if priv := got["KSV-0017"]; priv.Component != "k8s/deploy.yaml" || priv.Severity != finding.High {
+		t.Errorf("KSV-0017 = %+v", priv)
+	}
+}
+
+// Trivy 0.77 writes a check as ID "DS-0002" with no AVDID. Older versions
+// wrote ID "DS002" and AVDID "AVD-DS-0002". Both must give the same
+// finding, or upgrading Trivy would resolve every misconfiguration and
+// open it again under a new name.
+func TestTrivyMisconfigIDsAreCanonical(t *testing.T) {
+	report := func(check string) string {
+		return `{"SchemaVersion": 2, "ArtifactName": "/src/web", "ArtifactType": "filesystem", "Results": [
+			{"Target": "Dockerfile", "Class": "config", "Misconfigurations": [
+				{` + check + `, "Title": "Image user should not be 'root'", "Severity": "HIGH", "Status": "FAIL"}]}]}`
+	}
+	for name, check := range map[string]string{
+		"trivy 0.77": `"ID": "DS-0002"`,
+		"older":      `"ID": "DS002", "AVDID": "AVD-DS-0002"`,
+	} {
+		res, err := ParseTrivy(strings.NewReader(report(check)), Options{Scanners: []string{"misconfig"}})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := res.Findings[0].VulnID; got != "DS-0002" {
+			t.Errorf("%s: vuln_id = %q, want DS-0002", name, got)
+		}
+	}
+}
+
 func TestTrivyRejectsBadInput(t *testing.T) {
 	cases := map[string]string{
 		"not json":       `<html>`,
@@ -102,7 +250,7 @@ func TestTrivyRejectsBadInput(t *testing.T) {
 		"wrong document": `{"issues": []}`,
 	}
 	for name, body := range cases {
-		if _, err := ParseTrivy(strings.NewReader(body), Options{}); err == nil {
+		if _, err := ParseTrivy(strings.NewReader(body), Options{Scanners: []string{"vuln"}}); err == nil {
 			t.Errorf("%s: expected an error", name)
 		}
 	}
@@ -230,6 +378,55 @@ func TestNessusDoesNotResolveExternalEntities(t *testing.T) {
 			}
 		}
 		t.Fatal("expected the unknown entity to be rejected")
+	}
+}
+
+// Every parser says which kinds of finding its report covers, because the
+// store resolves only those kinds.
+func TestCoverage(t *testing.T) {
+	kinds := func(res finding.ScanResult) string { return fmt.Sprint(res.Covered) }
+
+	if got := kinds(parseSample(t, "sonarqube", "sonarqube-issues.json", Options{})); got != "[code]" {
+		t.Errorf("sonarqube covers %s, want [code]", got)
+	}
+	if got := kinds(parseSample(t, "nessus", "lab-scan.nessus", Options{})); got != "[vulnerability]" {
+		t.Errorf("nessus covers %s, want [vulnerability]", got)
+	}
+	// Trivy's names map to kinds; license findings are not stored, so
+	// license adds nothing. Order and repeats do not matter.
+	res := parseTestdata(t, "trivy", "trivy-fs-secrets.json",
+		Options{DeclaredAsset: "x", Scanners: []string{"secret", "license", "vuln", "secret"}})
+	if got := kinds(res); got != "[secret vulnerability]" {
+		t.Errorf("trivy covers %s, want [secret vulnerability]", got)
+	}
+}
+
+func TestTrivyScannersAreRequiredAndChecked(t *testing.T) {
+	cases := map[string][]string{
+		"missing":      nil,
+		"unknown":      {"vuln", "sast"},
+		"license only": {"license"},
+		"empty name":   {""},
+	}
+	for name, scanners := range cases {
+		f, err := os.Open("testdata/trivy-image-nginx-1.25.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = ParseTrivy(f, Options{Scanners: scanners})
+		f.Close()
+		if err == nil || !strings.Contains(err.Error(), "scanners") {
+			t.Errorf("%s: err = %v, want an error about scanners", name, err)
+		}
+	}
+}
+
+func TestOtherFormatsRefuseScanners(t *testing.T) {
+	if _, err := ParseNessus(strings.NewReader("<NessusClientData_v2/>"), Options{Scanners: []string{"vuln"}}); err == nil {
+		t.Error("nessus: expected an error for ?scanners=")
+	}
+	if _, err := ParseSonarQube(strings.NewReader(`{"total": 0, "issues": []}`), Options{Scanners: []string{"vuln"}}); err == nil {
+		t.Error("sonarqube: expected an error for ?scanners=")
 	}
 }
 

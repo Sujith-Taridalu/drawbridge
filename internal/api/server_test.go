@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -163,9 +164,12 @@ func TestIngestTrivy(t *testing.T) {
 	h := newTestServer(t, st, 0)
 	body := sample(t, "trivy-nginx.json")
 
-	rec := do(h, "POST", "/v1/scans?source=trivy", bytes.NewReader(body), "Idempotency-Key", "ci-run-1")
+	rec := do(h, "POST", "/v1/scans?source=trivy&scanners=vuln,misconfig,secret", bytes.NewReader(body), "Idempotency-Key", "ci-run-1")
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
+	}
+	if got := fmt.Sprint(st.scan.Covered); got != "[misconfiguration secret vulnerability]" {
+		t.Errorf("covered = %s", got)
 	}
 	if st.scan.Source != "trivy" || st.scan.IdempotencyKey != "ci-run-1" {
 		t.Errorf("scan = %+v", st.scan)
@@ -196,9 +200,10 @@ func TestIngestOtherScanners(t *testing.T) {
 	cases := []struct {
 		source, file     string
 		assets, findings int
+		covered          string
 	}{
-		{"sonarqube", "sonarqube-issues.json", 1, 2},
-		{"nessus", "lab-scan.nessus", 3, 4},
+		{"sonarqube", "sonarqube-issues.json", 1, 2, "[code]"},
+		{"nessus", "lab-scan.nessus", 3, 4, "[vulnerability]"},
 	}
 	for _, c := range cases {
 		st := &fakeStore{}
@@ -210,12 +215,15 @@ func TestIngestOtherScanners(t *testing.T) {
 			t.Errorf("%s: assets = %d, findings = %d; want %d and %d",
 				c.source, len(st.scan.Assets), len(st.scan.Findings), c.assets, c.findings)
 		}
+		if got := fmt.Sprint(st.scan.Covered); got != c.covered {
+			t.Errorf("%s: covered = %s, want %s", c.source, got, c.covered)
+		}
 	}
 }
 
 func TestIngestDuplicateReturns200(t *testing.T) {
 	h := newTestServer(t, &fakeStore{duplicate: true}, 0)
-	rec := do(h, "POST", "/v1/scans?source=trivy", bytes.NewReader(sample(t, "trivy-nginx.json")), "Idempotency-Key", "k")
+	rec := do(h, "POST", "/v1/scans?source=trivy&scanners=vuln,misconfig,secret", bytes.NewReader(sample(t, "trivy-nginx.json")), "Idempotency-Key", "k")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200 for a replayed upload", rec.Code)
 	}
@@ -246,6 +254,46 @@ func TestIngestRejections(t *testing.T) {
 	}
 }
 
+// Trivy's report does not say which scanners ran, so the uploader must,
+// and the API holds the report to what was declared.
+func TestIngestTrivyScanners(t *testing.T) {
+	report := string(sample(t, "trivy-nginx.json")) // vulnerabilities, a misconfiguration and a secret
+	cases := map[string]struct {
+		query string
+		want  int
+	}{
+		"missing":           {"", http.StatusBadRequest},
+		"empty":             {"&scanners=", http.StatusBadRequest},
+		"unknown name":      {"&scanners=vuln,sast", http.StatusBadRequest},
+		"wrong case":        {"&scanners=VULN", http.StatusBadRequest},
+		"license only":      {"&scanners=license", http.StatusBadRequest},
+		"secret undeclared": {"&scanners=vuln,misconfig", http.StatusUnprocessableEntity},
+		"vuln only":         {"&scanners=vuln", http.StatusUnprocessableEntity},
+		"all, with license": {"&scanners=vuln,misconfig,secret,license", http.StatusCreated},
+		"spaces tolerated":  {"&scanners=vuln,%20misconfig,%20secret", http.StatusCreated},
+	}
+	for name, c := range cases {
+		st := &fakeStore{}
+		rec := do(newTestServer(t, st, 0), "POST", "/v1/scans?source=trivy"+c.query, strings.NewReader(report))
+		if rec.Code != c.want {
+			t.Errorf("%s: status = %d, want %d (body %s)", name, rec.Code, c.want, rec.Body)
+		}
+		if c.want != http.StatusCreated && st.scan.Source != "" {
+			t.Errorf("%s: a rejected report reached the store", name)
+		}
+	}
+}
+
+// Other formats always cover the same kinds, so a scanners option there is
+// a mistake to point out, not to ignore.
+func TestIngestScannersOnlyForTrivy(t *testing.T) {
+	st := &fakeStore{}
+	rec := do(newTestServer(t, st, 0), "POST", "/v1/scans?source=nessus&scanners=vuln", bytes.NewReader(sample(t, "lab-scan.nessus")))
+	if rec.Code != http.StatusBadRequest || st.scan.Source != "" {
+		t.Errorf("status = %d, want 400 (body %s)", rec.Code, rec.Body)
+	}
+}
+
 func TestIngestCleanSonarExportWithDeclaredAsset(t *testing.T) {
 	st := &fakeStore{}
 	rec := do(newTestServer(t, st, 0), "POST", "/v1/scans?source=sonarqube&asset=drawbridge-demo",
@@ -260,7 +308,7 @@ func TestIngestCleanSonarExportWithDeclaredAsset(t *testing.T) {
 
 func TestIngestBodyLimit(t *testing.T) {
 	for _, c := range []struct{ source, file string }{
-		{"trivy", "trivy-nginx.json"},
+		{"trivy&scanners=vuln,misconfig,secret", "trivy-nginx.json"},
 		{"nessus", "lab-scan.nessus"},
 		{"sonarqube", "sonarqube-issues.json"},
 	} {
@@ -282,7 +330,7 @@ func TestIngestDeduplicatesWithinOneReport(t *testing.T) {
 			{"VulnerabilityID": "CVE-2023-4911", "PkgName": "libc6", "Severity": "HIGH", "Title": "t"},
 			{"VulnerabilityID": "CVE-2023-4911", "PkgName": "libc6", "Severity": "HIGH", "Title": "t"}]}]}`
 	st := &fakeStore{}
-	rec := do(newTestServer(t, st, 0), "POST", "/v1/scans?source=trivy", strings.NewReader(body))
+	rec := do(newTestServer(t, st, 0), "POST", "/v1/scans?source=trivy&scanners=vuln", strings.NewReader(body))
 	if rec.Code != http.StatusCreated || len(st.scan.Findings) != 1 {
 		t.Fatalf("status = %d, findings = %d; want 201 and 1", rec.Code, len(st.scan.Findings))
 	}
