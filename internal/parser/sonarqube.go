@@ -42,6 +42,9 @@ type sonarImpact struct {
 // ParseSonarQube reads a SonarQube issues export and keeps the open security
 // issues. Bugs and code smells are a code-quality concern, not ours.
 func ParseSonarQube(r io.Reader, opts Options) (finding.ScanResult, error) {
+	if err := refuseScanners("sonarqube", opts); err != nil {
+		return finding.ScanResult{}, err
+	}
 	var exp sonarExport
 	if err := json.NewDecoder(r).Decode(&exp); err != nil {
 		return finding.ScanResult{}, fmt.Errorf("sonarqube: invalid JSON: %w", err)
@@ -61,7 +64,8 @@ func ParseSonarQube(r io.Reader, opts Options) (finding.ScanResult, error) {
 			ErrPartial, len(exp.Issues), total)
 	}
 
-	var out finding.ScanResult
+	// An issues export lists code findings and nothing else.
+	out := finding.ScanResult{Covered: []finding.Kind{finding.KindCode}}
 	seenAsset := make(map[string]bool)
 	addAsset := func(name string) {
 		if name != "" && !seenAsset[name] {

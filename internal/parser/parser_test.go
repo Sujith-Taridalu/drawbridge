@@ -2,6 +2,7 @@ package parser
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -52,7 +53,7 @@ func byVulnID(fs []finding.Finding) map[string]finding.Finding {
 }
 
 func TestTrivy(t *testing.T) {
-	res := parseSample(t, "trivy", "trivy-nginx.json", Options{})
+	res := parseSample(t, "trivy", "trivy-nginx.json", Options{Scanners: []string{"vuln", "misconfig", "secret"}})
 
 	if len(res.Assets) != 1 {
 		t.Fatalf("assets = %d, want 1", len(res.Assets))
@@ -112,7 +113,7 @@ func TestTrivy(t *testing.T) {
 // of nginx:1.25. Each kept finding covers a case the hand-written sample
 // got wrong or left out.
 func TestTrivyRealImageReport(t *testing.T) {
-	res := parseTestdata(t, "trivy", "trivy-image-nginx-1.25.json", Options{})
+	res := parseTestdata(t, "trivy", "trivy-image-nginx-1.25.json", Options{Scanners: []string{"vuln", "secret"}})
 
 	if len(res.Assets) != 1 {
 		t.Fatalf("assets = %d, want 1", len(res.Assets))
@@ -163,7 +164,7 @@ func TestTrivyRelativePathNeedsDeclaredAsset(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = ParseTrivy(f, Options{})
+		_, err = ParseTrivy(f, Options{Scanners: []string{"vuln", "misconfig", "secret"}})
 		f.Close()
 		if err == nil || !strings.Contains(err.Error(), "?asset=") {
 			t.Errorf("%s: err = %v, want a request to name the asset", file, err)
@@ -174,7 +175,7 @@ func TestTrivyRelativePathNeedsDeclaredAsset(t *testing.T) {
 // TestTrivyRealSecretScan parses trimmed output of a real `trivy fs .` over
 // a throwaway directory holding a fake AWS key.
 func TestTrivyRealSecretScan(t *testing.T) {
-	res := parseTestdata(t, "trivy", "trivy-fs-secrets.json", Options{DeclaredAsset: "github.com/acme/web"})
+	res := parseTestdata(t, "trivy", "trivy-fs-secrets.json", Options{DeclaredAsset: "github.com/acme/web", Scanners: []string{"vuln", "secret"}})
 
 	if len(res.Assets) != 1 || res.Assets[0] != (finding.Asset{Type: finding.AssetFilesystem, Name: "github.com/acme/web"}) {
 		t.Fatalf("assets = %+v, want the declared name", res.Assets)
@@ -201,7 +202,7 @@ func TestTrivyRealSecretScan(t *testing.T) {
 // TestTrivyRealConfigScan parses trimmed output of a real `trivy config .`.
 // Trivy 0.77 writes IDs such as DS-0002 and no AVDID field.
 func TestTrivyRealConfigScan(t *testing.T) {
-	res := parseTestdata(t, "trivy", "trivy-config.json", Options{DeclaredAsset: "github.com/acme/web"})
+	res := parseTestdata(t, "trivy", "trivy-config.json", Options{DeclaredAsset: "github.com/acme/web", Scanners: []string{"misconfig"}})
 
 	if len(res.Findings) != 3 {
 		t.Fatalf("findings = %d, want 3", len(res.Findings))
@@ -231,7 +232,7 @@ func TestTrivyMisconfigIDsAreCanonical(t *testing.T) {
 		"trivy 0.77": `"ID": "DS-0002"`,
 		"older":      `"ID": "DS002", "AVDID": "AVD-DS-0002"`,
 	} {
-		res, err := ParseTrivy(strings.NewReader(report(check)), Options{})
+		res, err := ParseTrivy(strings.NewReader(report(check)), Options{Scanners: []string{"misconfig"}})
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
@@ -249,7 +250,7 @@ func TestTrivyRejectsBadInput(t *testing.T) {
 		"wrong document": `{"issues": []}`,
 	}
 	for name, body := range cases {
-		if _, err := ParseTrivy(strings.NewReader(body), Options{}); err == nil {
+		if _, err := ParseTrivy(strings.NewReader(body), Options{Scanners: []string{"vuln"}}); err == nil {
 			t.Errorf("%s: expected an error", name)
 		}
 	}
@@ -377,6 +378,55 @@ func TestNessusDoesNotResolveExternalEntities(t *testing.T) {
 			}
 		}
 		t.Fatal("expected the unknown entity to be rejected")
+	}
+}
+
+// Every parser says which kinds of finding its report covers, because the
+// store resolves only those kinds.
+func TestCoverage(t *testing.T) {
+	kinds := func(res finding.ScanResult) string { return fmt.Sprint(res.Covered) }
+
+	if got := kinds(parseSample(t, "sonarqube", "sonarqube-issues.json", Options{})); got != "[code]" {
+		t.Errorf("sonarqube covers %s, want [code]", got)
+	}
+	if got := kinds(parseSample(t, "nessus", "lab-scan.nessus", Options{})); got != "[vulnerability]" {
+		t.Errorf("nessus covers %s, want [vulnerability]", got)
+	}
+	// Trivy's names map to kinds; license findings are not stored, so
+	// license adds nothing. Order and repeats do not matter.
+	res := parseTestdata(t, "trivy", "trivy-fs-secrets.json",
+		Options{DeclaredAsset: "x", Scanners: []string{"secret", "license", "vuln", "secret"}})
+	if got := kinds(res); got != "[secret vulnerability]" {
+		t.Errorf("trivy covers %s, want [secret vulnerability]", got)
+	}
+}
+
+func TestTrivyScannersAreRequiredAndChecked(t *testing.T) {
+	cases := map[string][]string{
+		"missing":      nil,
+		"unknown":      {"vuln", "sast"},
+		"license only": {"license"},
+		"empty name":   {""},
+	}
+	for name, scanners := range cases {
+		f, err := os.Open("testdata/trivy-image-nginx-1.25.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = ParseTrivy(f, Options{Scanners: scanners})
+		f.Close()
+		if err == nil || !strings.Contains(err.Error(), "scanners") {
+			t.Errorf("%s: err = %v, want an error about scanners", name, err)
+		}
+	}
+}
+
+func TestOtherFormatsRefuseScanners(t *testing.T) {
+	if _, err := ParseNessus(strings.NewReader("<NessusClientData_v2/>"), Options{Scanners: []string{"vuln"}}); err == nil {
+		t.Error("nessus: expected an error for ?scanners=")
+	}
+	if _, err := ParseSonarQube(strings.NewReader(`{"total": 0, "issues": []}`), Options{Scanners: []string{"vuln"}}); err == nil {
+		t.Error("sonarqube: expected an error for ?scanners=")
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -71,7 +72,8 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	// TeeReader hashes the bytes as the parser consumes them, so the report
 	// is read once and never held in memory as a whole.
 	hasher := sha256.New()
-	res, err := parse(io.TeeReader(body, hasher), parser.Options{DeclaredAsset: q.Get("asset")})
+	opts := parser.Options{DeclaredAsset: q.Get("asset"), Scanners: splitList(q.Get("scanners"))}
+	res, err := parse(io.TeeReader(body, hasher), opts)
 	if err == nil {
 		// The parser may stop before the end of the body (trailing
 		// whitespace, for example); hash whatever is left.
@@ -112,9 +114,41 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, status, sum)
 }
 
+// splitList turns "a, b,c" into [a b c]. An empty value gives nil, so a
+// missing parameter and an empty one are treated the same.
+func splitList(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	for i := range parts {
+		parts[i] = strings.TrimSpace(parts[i])
+	}
+	return parts
+}
+
 // prepareScan cleans and checks a parsed report before it reaches the
 // database. Parsers are trusted to understand formats, not to be perfect.
 func prepareScan(res finding.ScanResult) (store.ScanInput, error) {
+	// Coverage decides what the scan may resolve, so it must be known and
+	// make sense before anything is written.
+	covered := make(map[finding.Kind]bool, len(res.Covered))
+	for _, k := range res.Covered {
+		if !k.Valid() {
+			return store.ScanInput{}, fmt.Errorf("report covers unknown kind %q", k)
+		}
+		covered[k] = true
+	}
+	if len(covered) == 0 {
+		return store.ScanInput{}, errors.New("report does not say which kinds of finding it covers")
+	}
+	coveredList := make([]finding.Kind, 0, len(covered))
+	for k := range covered {
+		coveredList = append(coveredList, k)
+	}
+	// Sorted so the stored list does not depend on map iteration order.
+	sort.Slice(coveredList, func(i, j int) bool { return coveredList[i] < coveredList[j] })
+
 	if len(res.Assets) == 0 {
 		return store.ScanInput{}, errors.New(
 			"report does not say what was scanned; pass ?asset=<name> so resolved findings can be detected")
@@ -149,12 +183,20 @@ func prepareScan(res finding.ScanResult) (store.ScanInput, error) {
 		if !known[string(f.AssetType)+":"+f.Asset] {
 			return store.ScanInput{}, fmt.Errorf("finding %d refers to asset %q, which the report does not list", i+1, f.Asset)
 		}
+		// A finding of a kind the scan says it did not look for means the
+		// declared coverage is wrong. Ingesting anyway could resolve
+		// findings of kinds the scan did look for, or leave them open.
+		if !covered[f.Kind] {
+			return store.ScanInput{}, fmt.Errorf(
+				"finding %d is a %s finding, but the scan declares it covers only %v; check ?scanners=",
+				i+1, f.Kind, coveredList)
+		}
 		if fp := f.Fingerprint(); !seen[fp] {
 			seen[fp] = true
 			findings = append(findings, f)
 		}
 	}
-	return store.ScanInput{Assets: assets, Findings: findings}, nil
+	return store.ScanInput{Assets: assets, Findings: findings, Covered: coveredList}, nil
 }
 
 // handleListFindings serves GET /v1/findings with optional filters:

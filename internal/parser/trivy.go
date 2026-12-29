@@ -57,6 +57,12 @@ type trivyReport struct {
 
 // ParseTrivy reads a Trivy JSON report for an image, filesystem or repository.
 func ParseTrivy(r io.Reader, opts Options) (finding.ScanResult, error) {
+	// Checked before the body is read: without coverage the report cannot
+	// be ingested, so there is no point decoding it.
+	covered, err := trivyCoverage(opts.Scanners)
+	if err != nil {
+		return finding.ScanResult{}, err
+	}
 	var rep trivyReport
 	if err := json.NewDecoder(r).Decode(&rep); err != nil {
 		return finding.ScanResult{}, fmt.Errorf("trivy: invalid JSON: %w", err)
@@ -93,7 +99,7 @@ func ParseTrivy(r io.Reader, opts Options) (finding.ScanResult, error) {
 		asset.Digest = rep.Metadata.ImageID
 	}
 
-	out := finding.ScanResult{Assets: []finding.Asset{asset}}
+	out := finding.ScanResult{Assets: []finding.Asset{asset}, Covered: covered}
 	for _, res := range rep.Results {
 		for _, v := range res.Vulnerabilities {
 			f := finding.Finding{
@@ -163,6 +169,45 @@ func ParseTrivy(r io.Reader, opts Options) (finding.ScanResult, error) {
 		}
 	}
 	return out, nil
+}
+
+// trivyScannerKinds maps the names of trivy's --scanners flag to the kind
+// of finding each one produces. "license" is accepted and ignored: license
+// findings are not stored, so there is nothing for it to resolve.
+var trivyScannerKinds = map[string]finding.Kind{
+	"vuln":      finding.KindVulnerability,
+	"misconfig": finding.KindMisconfig,
+	"secret":    finding.KindSecret,
+}
+
+// trivyCoverage turns the declared scanner names into the kinds the scan
+// covered. Trivy's JSON report does not record which scanners ran, and a
+// secret scan that finds nothing leaves no trace in it, so the uploader
+// must say. Guessing wrong would resolve findings that are still there.
+func trivyCoverage(scanners []string) ([]finding.Kind, error) {
+	if len(scanners) == 0 {
+		return nil, errors.New("trivy: the report does not record which scanners ran; " +
+			"pass ?scanners= with the value of trivy's --scanners flag (drawbridge upload --scanners vuln,secret)")
+	}
+	seen := make(map[finding.Kind]bool)
+	var covered []finding.Kind
+	for _, name := range scanners {
+		if name == "license" {
+			continue
+		}
+		kind, ok := trivyScannerKinds[name]
+		if !ok {
+			return nil, fmt.Errorf("trivy: unknown scanner %q in ?scanners=; known: vuln, misconfig, secret, license", name)
+		}
+		if !seen[kind] {
+			seen[kind] = true
+			covered = append(covered, kind)
+		}
+	}
+	if len(covered) == 0 {
+		return nil, errors.New("trivy: ?scanners= names no scanner whose findings are stored (vuln, misconfig, secret)")
+	}
+	return covered, nil
 }
 
 // isRelativePath reports whether a filesystem artifact name is a path

@@ -35,13 +35,14 @@ def _client(args: argparse.Namespace) -> Client:
 def cmd_upload(args: argparse.Namespace) -> int:
     report = Path(args.file).read_bytes()
     result = _client(args).upload_scan(
-        args.source, report, idempotency_key=args.idempotency_key, asset=args.asset
+        args.source, report, idempotency_key=args.idempotency_key, asset=args.asset, scanners=args.scanners
     )
     if result["duplicate"]:
         print(f"scan {result['scan_id']} was already ingested with this idempotency key; nothing changed")
     else:
         print(
-            f"scan {result['scan_id']}: {result['findings']} findings on {result['assets']} asset(s): "
+            f"scan {result['scan_id']}: {result['findings']} findings on {result['assets']} asset(s), "
+            f"covering {', '.join(result['covered']) or 'nothing recorded'}: "
             f"{result['new']} new, {result['reopened']} reopened, {result['resolved']} resolved"
         )
     return 0
@@ -157,6 +158,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--asset",
         help="name of the scanned asset, for reports that do not name it usefully "
         "(a clean SonarQube export, or trivy fs/config of a relative path such as .)",
+    )
+    upload.add_argument(
+        "--scanners",
+        help="for trivy, required: the value of trivy's --scanners flag for this report, "
+        "such as vuln,secret (trivy image and fs) or misconfig (trivy config)",
     )
     upload.set_defaults(func=cmd_upload)
 

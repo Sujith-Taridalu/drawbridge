@@ -1,5 +1,6 @@
 import json
 import threading
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
@@ -56,6 +57,11 @@ class _FakeAPI(BaseHTTPRequestHandler):
         else:
             self._send(404, {"error": "no such thing"})
 
+    def do_POST(self):
+        type(self).seen.append((self.path, self.headers.get("Authorization")))
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self._send(201, {"scan_id": 1})
+
 
 @pytest.fixture
 def api():
@@ -77,6 +83,20 @@ def test_api_errors_carry_the_servers_message(api):
     with pytest.raises(APIError) as caught:
         api._request("GET", "/v1/nope")
     assert caught.value.status == 404 and caught.value.message == "no such thing"
+
+
+def test_upload_declares_trivy_scanners(api):
+    api.upload_scan("trivy", b"{}", scanners="vuln,secret", asset="github.com/acme/web")
+    path, _ = _FakeAPI.seen[-1]
+    assert path.startswith("/v1/scans?")
+    query = dict(urllib.parse.parse_qsl(path.split("?", 1)[1]))
+    assert query == {"source": "trivy", "scanners": "vuln,secret", "asset": "github.com/acme/web"}
+
+
+def test_upload_omits_unset_scanners(api):
+    api.upload_scan("nessus", b"<x/>")
+    path, _ = _FakeAPI.seen[-1]
+    assert "scanners" not in path
 
 
 def test_redirects_are_not_followed(api):

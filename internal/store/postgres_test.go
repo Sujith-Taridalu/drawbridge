@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lib/pq"
+
 	"github.com/Sujith-Taridalu/drawbridge/internal/finding"
 )
 
@@ -53,12 +55,39 @@ func vuln(asset finding.Asset, cve, pkg string, sev finding.Severity) finding.Fi
 	return f
 }
 
-// ingest is a shorthand that fails the test on error.
+func secret(asset finding.Asset, rule, file string, line string) finding.Finding {
+	f := finding.Finding{
+		Kind: finding.KindSecret, AssetType: asset.Type, Asset: asset.Name,
+		VulnID: "SECRET-" + rule, Component: file, Location: "line " + line, Title: rule, Severity: finding.Critical,
+	}
+	f.Normalize()
+	return f
+}
+
+func misconfig(asset finding.Asset, id, file string) finding.Finding {
+	f := finding.Finding{
+		Kind: finding.KindMisconfig, AssetType: asset.Type, Asset: asset.Name,
+		VulnID: id, Component: file, Title: id, Severity: finding.High,
+	}
+	f.Normalize()
+	return f
+}
+
+var vulnsOnly = []finding.Kind{finding.KindVulnerability}
+
+// ingest is a shorthand for a scan that looked for vulnerabilities only.
 func ingest(t *testing.T, p *Postgres, source string, at time.Time, asset finding.Asset, fs ...finding.Finding) ScanSummary {
+	t.Helper()
+	return ingestCovering(t, p, source, at, asset, vulnsOnly, fs...)
+}
+
+// ingestCovering is ingest for a scan that looked for the given kinds.
+func ingestCovering(t *testing.T, p *Postgres, source string, at time.Time, asset finding.Asset,
+	covered []finding.Kind, fs ...finding.Finding) ScanSummary {
 	t.Helper()
 	sum, err := p.IngestScan(context.Background(), ScanInput{
 		Source: source, PayloadSHA256: "test", ReceivedAt: at,
-		Assets: []finding.Asset{asset}, Findings: fs,
+		Assets: []finding.Asset{asset}, Findings: fs, Covered: covered,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -189,12 +218,101 @@ func TestFindingStaysOpenWhileAnyScannerReportsIt(t *testing.T) {
 	}
 }
 
+// trivy fs (vulnerabilities and secrets) and trivy config (misconfigurations)
+// of one checkout are both source "trivy" for one asset. A config scan did
+// not look for secrets, so it must not resolve one.
+func TestResolutionIsLimitedToCoveredKinds(t *testing.T) {
+	p := testStore(t)
+	ctx := context.Background()
+	repo := finding.Asset{Type: finding.AssetFilesystem, Name: "github.com/acme/web"}
+	lib := vuln(repo, "CVE-2023-32681", "requests", finding.Medium)
+	key := secret(repo, "aws-access-key-id", "app/settings.py", "3")
+	root := misconfig(repo, "DS-0002", "Dockerfile")
+	fsScan := []finding.Kind{finding.KindVulnerability, finding.KindSecret}
+	configScan := []finding.Kind{finding.KindMisconfig}
+
+	first := ingestCovering(t, p, "trivy", t0, repo, fsScan, lib, key)
+
+	// The config scan finds a misconfiguration and, not having looked,
+	// no secret and no vulnerability. Nothing may be resolved.
+	sum := ingestCovering(t, p, "trivy", t0.Add(time.Minute), repo, configScan, root)
+	if sum.New != 1 || sum.Resolved != 0 {
+		t.Fatalf("config scan: %+v, want 1 new and 0 resolved", sum)
+	}
+	if n := openCount(t, p); n != 3 {
+		t.Fatalf("open = %d, want 3", n)
+	}
+	// The sightings of kinds it did not cover still point at the fs scan.
+	rows, err := p.DB().QueryContext(ctx, `
+		SELECT f.vuln_id, s.scan_id FROM sightings s JOIN findings f ON f.id = s.finding_id
+		WHERE f.kind <> 'misconfiguration' ORDER BY f.vuln_id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	seen := 0
+	for rows.Next() {
+		var id string
+		var scanID int64
+		if err := rows.Scan(&id, &scanID); err != nil {
+			t.Fatal(err)
+		}
+		seen++
+		if scanID != first.ScanID {
+			t.Errorf("%s sighting moved to scan %d, want %d", id, scanID, first.ScanID)
+		}
+	}
+	if seen != 2 {
+		t.Errorf("sightings for uncovered kinds = %d, want 2", seen)
+	}
+
+	// The key is removed and the fs scan runs again: it looked for secrets
+	// and found none, so the secret is resolved. The misconfiguration,
+	// which this scan did not look for, stays open.
+	sum = ingestCovering(t, p, "trivy", t0.Add(time.Hour), repo, fsScan, lib)
+	if sum.Resolved != 1 {
+		t.Fatalf("clean fs scan: %+v, want 1 resolved", sum)
+	}
+	open, _, _ := p.ListFindings(ctx, Filter{Status: "open", Limit: 10})
+	if len(open) != 2 {
+		t.Fatalf("open = %+v, want the library and the misconfiguration", open)
+	}
+	for _, f := range open {
+		if f.Kind == finding.KindSecret {
+			t.Errorf("secret still open: %+v", f)
+		}
+	}
+
+	// Coverage is recorded on the scan for audit, and returned.
+	var covered pq.StringArray
+	if err := p.DB().QueryRowContext(ctx, `SELECT covered FROM scans WHERE id = $1`, first.ScanID+1).Scan(&covered); err != nil {
+		t.Fatal(err)
+	}
+	if len(covered) != 1 || covered[0] != "misconfiguration" {
+		t.Errorf("config scan covered = %v, want [misconfiguration]", covered)
+	}
+	if len(sum.Covered) != 2 || sum.Covered[0] != "vulnerability" || sum.Covered[1] != "secret" {
+		t.Errorf("summary covered = %v, want [vulnerability secret]", sum.Covered)
+	}
+}
+
+// A scan that covers nothing cannot resolve anything; it is a caller bug.
+func TestIngestRequiresCoverage(t *testing.T) {
+	p := testStore(t)
+	_, err := p.IngestScan(context.Background(), ScanInput{
+		Source: "trivy", PayloadSHA256: "x", ReceivedAt: t0, Assets: []finding.Asset{image},
+	})
+	if err == nil {
+		t.Fatal("a scan with no coverage must be refused")
+	}
+}
+
 func TestIdempotencyKey(t *testing.T) {
 	p := testStore(t)
 	ctx := context.Background()
 	in := ScanInput{
 		Source: "trivy", IdempotencyKey: "ci-run-4711", PayloadSHA256: "abc", ReceivedAt: t0,
-		Assets:   []finding.Asset{image},
+		Assets: []finding.Asset{image}, Covered: vulnsOnly,
 		Findings: []finding.Finding{vuln(image, "CVE-2023-4911", "libc6", finding.High)},
 	}
 	first, err := p.IngestScan(ctx, in)
@@ -245,7 +363,7 @@ func TestConcurrentScansOfOneAsset(t *testing.T) {
 			defer wg.Done()
 			sum, err := p.IngestScan(context.Background(), ScanInput{
 				Source: "trivy", PayloadSHA256: "x", ReceivedAt: t0,
-				Assets: []finding.Asset{image}, Findings: fs,
+				Assets: []finding.Asset{image}, Findings: fs, Covered: vulnsOnly,
 			})
 			mu.Lock()
 			defer mu.Unlock()
