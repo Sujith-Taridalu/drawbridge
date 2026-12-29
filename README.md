@@ -252,7 +252,10 @@ sonar-project.properties  SonarQube Cloud analysis settings
 3. **Deploy gate**: a Kubernetes admission webhook that blocks images that
    are unsigned, unscanned or over policy.
 4. **Zero Trust**: SPIFFE/SPIRE workload identities and mutual TLS between
-   every component; the bearer token goes away.
+   every component; the bearer token goes away. Revisit the accepted
+   SonarQube finding `go:S5332` (plain-HTTP health check): the health
+   check moves to TLS and the acceptance is removed (DESIGN.md, "Accepted
+   risks").
 5. **Hardening**: short-lived database credentials, tamper-evident audit
    log, metrics, load tests.
 6. **Stretch**: attestation checks before secrets are released (simulated).

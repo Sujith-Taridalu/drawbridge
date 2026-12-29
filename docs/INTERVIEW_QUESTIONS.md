@@ -75,3 +75,21 @@ unchanged.
    is a secret, and could a crafted report hide one from the rule?
 5. A secret was committed and then removed in the next commit. Does the
    gate still fail on it, and what is the real fix?
+
+## Task: first CI run, accepted SonarQube finding
+
+The first run failed SonarQube's quality gate on one finding, go:S5332
+(plain HTTP in the health check). The owner accepted it in SonarQube Cloud;
+DESIGN.md records it under "Accepted risks" with a phase 4 revisit.
+
+1. Why is plain HTTP acceptable in `healthcheck()` today, and what exactly
+   changes in phase 4 that makes it unacceptable?
+2. Why accept the finding in SonarQube instead of adding `// NOSONAR` or
+   building the URL so the rule stops matching?
+3. One minor finding turned the security rating from A to B and failed
+   the gate. Is a gate that strict useful, or does it train people to
+   click "Accept"?
+4. Who can accept a finding in SonarQube Cloud, and how does that compare
+   with the waiver design in DESIGN.md?
+5. The acceptance was made on the pull request. What do you check after
+   the merge to know it still applies on main?

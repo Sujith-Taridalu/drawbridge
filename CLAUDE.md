@@ -82,6 +82,8 @@ make test-integration   # everything, including SQL against real Postgres
 3. Deploy gate: Kubernetes admission webhook that blocks images that are
    unsigned, unscanned or over policy.
 4. Zero Trust: SPIFFE/SPIRE identities and mutual TLS; remove the token.
+   Revisit the accepted SonarQube finding go:S5332 (plain-HTTP health
+   check): move the health check to TLS and remove the acceptance.
 5. Hardening: short-lived database credentials, hash-chained audit log,
    metrics, rate limits, load test.
 6. Stretch: simulated attestation check before secrets are released.

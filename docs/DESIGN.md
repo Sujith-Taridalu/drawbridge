@@ -453,6 +453,22 @@ block main with no fix available; this is how it will be handled.
   *Rejected:* waivers as comments in scanner config (`.trivyignore`). They
   never expire, apply to every asset, and bypass Drawbridge's record.
 
+### Accepted risks
+
+Findings the owner has reviewed and accepted rather than fixed. Each has
+a reason and a point at which it is looked at again. An accepted finding
+is recorded in the tool that raised it (so the tool's history shows who
+accepted it and when) and here (so the reason survives the tool).
+
+| Finding | Where | Accepted | Reason | Revisit |
+|---|---|---|---|---|
+| SonarQube `go:S5332`, "Using HTTP protocol is insecure" (minor vulnerability) | `cmd/drawbridge-api/main.go`, `healthcheck()` | 2026-12-29, by the owner in SonarQube Cloud on pull request #1 | The health check calls the server's own address (loopback when it listens on every interface), sends no token or other credential, and reads only the status code. The server has no TLS yet, so HTTPS would fail. | Phase 4, when the server gets TLS: the health check must then use it, and this acceptance is removed. |
+
+*Rejected:* suppressing it in code (`// NOSONAR`), for the same reason as
+`.trivyignore` waivers: anyone who can open a pull request can suppress
+their own finding. *Rejected:* rewriting the URL so the rule no longer
+matches. That hides the finding without changing the risk.
+
 ### Integration tests against real Postgres
 
 The upsert, resolution and locking logic is SQL. A mocked database would
