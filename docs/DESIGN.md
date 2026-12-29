@@ -360,14 +360,24 @@ nothing, so a feed outage does not block a clean build.
 failure, but the log says which: "blocked by policy" needs a fix or a
 waiver, "could not decide" needs a retry.
 
-**The gate's policy.** `gate --max-risk 80 --fail-on-kev` fails on any open
-finding scored above 80, on KEV, or not scored at all. Under the current
-scoring, findings without EPSS data (code, misconfigurations) can score at
-most 61.75 (critical impact 0.95 × likelihood factor 0.65), so they never
-trip this gate; SonarQube's own quality gate blocks those. A critical
-leaked secret scores 95 and blocks; a high one scores exactly 80.0 and,
-because the comparison is strict, passes. That boundary is a policy choice
-recorded here, not an accident.
+**The gate's policy.** `gate --max-risk 80 --fail-on-kev --fail-on-secret`
+fails on any open finding scored above 80, on KEV, on any leaked secret, or
+on any finding not scored at all. Under the current scoring, findings
+without EPSS data (code, misconfigurations) can score at most 61.75
+(critical impact 0.95 × likelihood factor 0.65), so they never trip the
+score limit; SonarQube's own quality gate blocks those.
+
+**Secrets fail the gate by rule, not by score.** A critical leaked secret
+scores 95, but a high one scores exactly 80.0 and, because the comparison
+is strict, passes `--max-risk 80`. A leaked credential needs no exploit:
+anyone who can read the image or the repository can use it, so its score
+says little about the risk. `--fail-on-secret` fails on any open secret
+finding whatever its score, the same way `--fail-on-kev` overrides the
+score for known exploitation. *Rejected:* changing the comparison to
+`>=`. That would also block every other finding at exactly 80 and change
+what `--max-risk` means everywhere. *Rejected:* raising the secret score.
+The score drives fix deadlines too, and the problem is the gate's policy,
+not the ranking.
 
 **A per-run API token.** The gate job generates a random token, masks it
 with `::add-mask::` before anything can print it, and starts the API with

@@ -305,7 +305,7 @@ jobs:
         run: python3 -m drawbridge enrich
 
       - name: Gate
-        run: python3 -m drawbridge gate --max-risk "$MAX_RISK" --fail-on-kev
+        run: python3 -m drawbridge gate --max-risk "$MAX_RISK" --fail-on-kev --fail-on-secret
 
       - name: API log on failure
         if: failure()

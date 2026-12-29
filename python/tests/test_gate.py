@@ -10,7 +10,7 @@ TOKEN = "t" * 40
 
 
 def finding(id, risk, kev=False, **extra):
-    return {"id": id, "risk_score": risk, "kev": kev, "severity": "high", "status": "open",
+    return {"id": id, "risk_score": risk, "kev": kev, "severity": "high", "status": "open", "kind": "vulnerability",
             "vuln_id": f"CVE-2026-{id:04d}", "component": "pkg", "asset": "ghcr.io/acme/web", **extra}
 
 
@@ -63,6 +63,19 @@ def test_known_exploited_fails_only_when_asked(api):
     _Findings.findings = [finding(1, 50.0, kev=True)]
     assert gate(api, "--max-risk", "80") == 0
     assert gate(api, "--max-risk", "80", "--fail-on-kev") == 1
+
+
+def test_a_secret_fails_only_when_asked_whatever_its_score(api, capsys):
+    # A high-severity secret scores exactly 80.0, which passes --max-risk 80.
+    # A leaked credential needs no exploit, so CI fails on any secret.
+    _Findings.findings = [finding(1, 80.0, kind="secret"), finding(2, 12.0, kind="secret"), finding(3, 80.0)]
+    assert gate(api, "--max-risk", "80") == 0
+    capsys.readouterr()
+    assert gate(api, "--max-risk", "80", "--fail-on-secret") == 1
+    out = capsys.readouterr().out
+    assert "CVE-2026-0001" in out and "CVE-2026-0002" in out and "CVE-2026-0003" not in out
+    assert "leaked secret" in out
+    assert "fail on secrets" in out
 
 
 def test_an_unscored_finding_fails_closed(api, capsys):

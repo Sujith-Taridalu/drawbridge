@@ -59,3 +59,19 @@ feed retries; errors exit 2.
    steal or control instead, and what does `--certificate-identity` check?
 5. Under the current scoring, a SonarQube critical finding can never fail
    `--max-risk 80`. Why, and is that a bug or a policy choice?
+
+## Task: gate fails on any leaked secret
+
+Added: `drawbridge gate --fail-on-secret`, used in CI. Any open secret
+finding fails the gate, whatever its score; scoring and the comparison are
+unchanged.
+
+1. A high-severity secret scores exactly 80.0. Walk through the formula
+   that gives that number, and explain why it passed `--max-risk 80`.
+2. Why is a rule better than changing the comparison to `>=`? What else
+   would `>=` have started blocking?
+3. Why not raise the score of secrets instead? What else uses the score?
+4. Trivy masks the secret in its report. How does the gate know a finding
+   is a secret, and could a crafted report hide one from the rule?
+5. A secret was committed and then removed in the next commit. Does the
+   gate still fail on it, and what is the real fix?

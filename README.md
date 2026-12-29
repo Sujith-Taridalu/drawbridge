@@ -55,7 +55,7 @@ Every push and pull request to main runs `.github/workflows/ci.yml`:
   and Trivy scans of the image and the repository.
 - **gate**: starts Drawbridge from the image just built, uploads this run's
   results, scores them live with EPSS and KEV, and runs
-  `drawbridge gate --max-risk 80 --fail-on-kev`.
+  `drawbridge gate --max-risk 80 --fail-on-kev --fail-on-secret`.
 - **sign**: pushes the exact digest the gate judged to
   `ghcr.io/sujith-taridalu/drawbridge`, signs it with keyless cosign and
   attests the SBOM.
@@ -234,11 +234,10 @@ sonar-project.properties  SonarQube Cloud analysis settings
   one, because the report cannot show what was not looked for.
 - The gate has no waivers yet (designed in DESIGN.md). A finding with no
   fix that scores above 80, or any KEV finding, blocks publishing until it
-  is fixed.
+  is fixed. So does any leaked secret, whatever its score.
 - Under the current scoring, code and misconfiguration findings score at
-  most 61.75, so they never trip the CI gate; SonarQube's quality gate
-  covers code. A high-severity leaked secret scores exactly 80.0 and
-  passes `--max-risk 80`.
+  most 61.75, so they never trip the CI gate's score limit; SonarQube's
+  quality gate covers code.
 - If EPSS or KEV is unreachable from CI after retries, the gate fails
   (exit 2) and the run has to be retried.
 - A Windows path such as `C:\src\app` in a Trivy filesystem report is

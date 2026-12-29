@@ -4,7 +4,7 @@
     drawbridge enrich
     drawbridge findings --min-risk 80
     drawbridge summary
-    drawbridge gate --max-risk 80 --fail-on-kev
+    drawbridge gate --max-risk 80 --fail-on-kev --fail-on-secret
     drawbridge sonar-export --organization ORG --project KEY --output sonar.json
     drawbridge image-digest image.tar
 
@@ -142,7 +142,7 @@ def _print_table(rows: list[tuple[str, ...]]) -> None:
         print("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())
 
 
-def _gate_reasons(finding: dict, max_risk: float, fail_on_kev: bool) -> list[str]:
+def _gate_reasons(finding: dict, max_risk: float, fail_on_kev: bool, fail_on_secret: bool) -> list[str]:
     """Why one open finding breaks the policy; empty if it does not."""
     reasons = []
     risk = finding.get("risk_score")
@@ -154,13 +154,23 @@ def _gate_reasons(finding: dict, max_risk: float, fail_on_kev: bool) -> list[str
         reasons.append(f"risk {risk:.1f} > {max_risk:g}")
     if fail_on_kev and finding.get("kev"):
         reasons.append("known exploited")
+    # A leaked credential needs no exploit, so its score is beside the point:
+    # a high-severity secret scores exactly 80 and would pass --max-risk 80.
+    if fail_on_secret and finding.get("kind") == "secret":
+        reasons.append("leaked secret")
     return reasons
 
 
 def cmd_gate(args: argparse.Namespace) -> int:
     findings = list(_client(args).iter_findings(status="open"))
-    broken = [(f, r) for f in findings if (r := _gate_reasons(f, args.max_risk, args.fail_on_kev))]
-    policy = f"max risk {args.max_risk:g}" + (", fail on KEV" if args.fail_on_kev else "")
+    broken = [
+        (f, r) for f in findings if (r := _gate_reasons(f, args.max_risk, args.fail_on_kev, args.fail_on_secret))
+    ]
+    policy = f"max risk {args.max_risk:g}"
+    if args.fail_on_kev:
+        policy += ", fail on KEV"
+    if args.fail_on_secret:
+        policy += ", fail on secrets"
     if broken:
         rows = [("ID", "RISK", "SEV", "VULNERABILITY", "COMPONENT", "ASSET", "WHY")]
         for f, reasons in broken:
@@ -289,6 +299,7 @@ def build_parser() -> argparse.ArgumentParser:
     gate = sub.add_parser("gate", help="fail when an open finding breaks policy")
     gate.add_argument("--max-risk", type=_score, required=True, help="fail on any open finding scored above this")
     gate.add_argument("--fail-on-kev", action="store_true", help="also fail on any known exploited vulnerability")
+    gate.add_argument("--fail-on-secret", action="store_true", help="also fail on any leaked secret, whatever its score")
     gate.set_defaults(func=cmd_gate)
 
     export = sub.add_parser("sonar-export", help="write every SonarQube issue of a project to one file")

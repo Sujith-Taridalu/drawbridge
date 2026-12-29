@@ -255,6 +255,8 @@ open beside it.
 ### 12. `cli.py` `gate` and `sonar-export`, `sonar.py`, retries in `feeds.py`
 
 - Why is an unscored finding a gate violation?
+- A high-severity secret scores exactly 80.0. Why add `--fail-on-secret`
+  instead of changing the comparison to `>=` or raising the score?
 - Why exit 2 for errors instead of 1?
 - Why does `sonar-export` refuse at 10,000 issues, and why check that the
   total does not change between pages?
