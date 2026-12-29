@@ -267,11 +267,22 @@ jobs:
           echo "DRAWBRIDGE_API_TOKEN=$token" >> "$GITHUB_ENV"
 
       # The image built above, not a fresh build: the gate tests what ships.
+      # The runner's Docker uses the classic image store, whose docker load
+      # cannot read an OCI tarball, so skopeo copies the verified tarball
+      # into the daemon. The classic store keeps no manifest, so the check
+      # is that the loaded image is the config the gated manifest names.
       # Host networking keeps the image's loopback default; the API is
       # reachable only from this runner.
       - name: Start Drawbridge from the built image
         run: |
-          docker load --input "$RUNNER_TEMP/build/image.tar"
+          tarball="$RUNNER_TEMP/build/image.tar"
+          skopeo copy "oci-archive:$tarball" docker-daemon:drawbridge-api:ci
+          config="$(skopeo inspect --raw "oci-archive:$tarball" | jq -r .config.digest)"
+          loaded="$(docker image inspect --format '{{.Id}}' drawbridge-api:ci)"
+          if [ "$loaded" != "$config" ] && [ "$loaded" != "$DIGEST" ]; then
+            echo "::error::loaded image $loaded is not config $config of manifest $DIGEST"
+            exit 1
+          fi
           docker run --detach --name drawbridge --network host \
             --read-only --cap-drop ALL --security-opt no-new-privileges \
             --env DRAWBRIDGE_API_TOKEN \

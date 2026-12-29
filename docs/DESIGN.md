@@ -385,8 +385,11 @@ it. It lives only as long as the runner. *Rejected:* a repository secret.
 That would be long-lived, shared across runs, and readable by every
 workflow in the repository, to protect an API that exists for ten minutes.
 
-**The gate runs the built image.** It `docker load`s the tarball and runs it
-with `--network host`, `--read-only`, `--cap-drop ALL` and
+**The gate runs the built image.** It loads the verified tarball into
+Docker with `skopeo copy oci-archive:… docker-daemon:…` (the runner's Docker
+uses the classic image store, whose `docker load` cannot read an OCI
+tarball), checks that the loaded image is the config the gated manifest
+names, and runs it with `--network host`, `--read-only`, `--cap-drop ALL` and
 `no-new-privileges`. Host networking keeps the image's loopback default:
 the API is reachable only from inside the runner. *Rejected:* `go run` in
 the gate. It would test the source, not the artifact that ships.
