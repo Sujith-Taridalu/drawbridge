@@ -1,0 +1,21 @@
+# sigstore policy-controller, Helm chart 0.10.8. It checks image
+# signatures; Drawbridge checks scans. See docs/DESIGN.md.
+cosign:
+  webhookTimeoutSeconds:
+    mutating: 10
+    validating: 10
+webhook:
+  image:
+    # v0.15.1, pinned by digest: the first release built on cosign v3,
+    # which reads signatures in the bundle format our CI writes. The chart
+    # ships v0.13.1. Its release signature was verified with cosign.
+    version: sha256:0492bb264fb1d9bdc8e3f343ef542cc85b7dd7c7fd8d9524b453c2bd31a1d128
+  namespaceSelector:
+    matchExpressions:
+      - key: kubernetes.io/metadata.name
+        operator: NotIn
+        values: [kube-system, kube-public, kube-node-lease, local-path-storage, cosign-system, drawbridge-system]
+leasescleanup:
+  image:
+    # The chart's default is the moving tag latest-dev.
+    version: sha256:a4a932d72f33e86c0331202203b96d8fdf0c72f2aa96c2bf927dfd01d502a34b

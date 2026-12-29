@@ -1,0 +1,30 @@
+# Every image must carry two attestations from this repository's CI
+# workflow on main, logged in Rekor: cosign's signature and the CycloneDX
+# SBOM. Attestations, not plain signatures: policy-controller v0.15.1
+# verifies bundle-format attestations but not bundle-format signatures,
+# and the signature predicate binds the image digest the same way.
+apiVersion: policy.sigstore.dev/v1beta1
+kind: ClusterImagePolicy
+metadata:
+  name: drawbridge-ci-main
+spec:
+  # scripts/gate-mode.sh sets warn in audit mode. Even then,
+  # policy-controller refuses images referenced by tag.
+  mode: enforce
+  images:
+    - glob: "**"
+  authorities:
+    - name: ci-main
+      signatureFormat: bundle
+      keyless:
+        url: https://fulcio.sigstore.dev
+        identities:
+          - issuer: https://token.actions.githubusercontent.com
+            subject: https://github.com/Sujith-Taridalu/drawbridge/.github/workflows/ci.yml@refs/heads/main
+      ctlog:
+        url: https://rekor.sigstore.dev
+      attestations:
+        - name: signature
+          predicateType: https://sigstore.dev/cosign/sign/v1
+        - name: sbom
+          predicateType: https://cyclonedx.org/bom

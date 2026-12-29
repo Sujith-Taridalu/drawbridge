@@ -1,0 +1,40 @@
+# Sends every pod create and update, and every kubectl debug container,
+# to the Drawbridge webhook. scripts/gate-up.sh replaces CA_BUNDLE with
+# the CA that signed the webhook's serving certificate.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: drawbridge-gate
+  annotations:
+    drawbridge.dev/mode: enforce
+    drawbridge.dev/mode-reason: initial install
+webhooks:
+  - name: gate.drawbridge.dev
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    # Fail closed: a pod nobody could judge does not run. gate-mode.sh
+    # sets Ignore in audit mode, so a broken gate can be stepped around.
+    failurePolicy: Fail
+    # The webhook gives the API 3 seconds, so it answers first.
+    timeoutSeconds: 5
+    matchPolicy: Equivalent
+    clientConfig:
+      service:
+        namespace: drawbridge-system
+        name: drawbridge-webhook
+        path: /validate
+        port: 443
+      caBundle: CA_BUNDLE
+    rules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+        scope: Namespaced
+    # Not the control plane, not the gate's own namespaces (or it could
+    # never restart), and not the signature checker's.
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: [kube-system, kube-public, kube-node-lease, local-path-storage, cosign-system, drawbridge-system]

@@ -1,0 +1,32 @@
+# policy-controller skips any namespace labelled
+# webhooks.knative.dev/exclude, so anyone who can label a namespace could
+# turn signature checks off there. This built-in policy (CEL, no webhook)
+# refuses the label. Removing it takes cluster-admin, which can remove
+# every other control too.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: drawbridge-no-webhook-exclude
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [namespaces]
+  validations:
+    - expression: >-
+        !has(object.metadata.labels) ||
+        !('webhooks.knative.dev/exclude' in object.metadata.labels)
+      message: >-
+        the webhooks.knative.dev/exclude label turns off image signature
+        checks in this namespace; it is not allowed
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: drawbridge-no-webhook-exclude
+spec:
+  policyName: drawbridge-no-webhook-exclude
+  validationActions: [Deny]

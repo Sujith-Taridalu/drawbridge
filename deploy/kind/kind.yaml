@@ -1,0 +1,34 @@
+# A one-node kind cluster for the deploy gate. Run kind from the repository
+# root (scripts/gate-up.sh does): extraMounts paths are relative to it.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+    extraMounts:
+      - hostPath: deploy/kind/audit-policy.yaml
+        containerPath: /etc/kubernetes/audit/policy.yaml
+        readOnly: true
+# API server audit logging is the record of every break-glass: who switched
+# the gate to audit mode, and every pod admitted while it was off.
+kubeadmConfigPatches:
+  - |
+    kind: ClusterConfiguration
+    apiServer:
+      extraArgs:
+        - name: audit-policy-file
+          value: /etc/kubernetes/audit/policy.yaml
+        - name: audit-log-path
+          value: /var/log/kubernetes/audit/audit.log
+        - name: audit-log-maxage
+          value: "30"
+      extraVolumes:
+        - name: audit-policy
+          hostPath: /etc/kubernetes/audit/policy.yaml
+          mountPath: /etc/kubernetes/audit/policy.yaml
+          readOnly: true
+          pathType: File
+        - name: audit-log
+          hostPath: /var/log/kubernetes/audit
+          mountPath: /var/log/kubernetes/audit
+          pathType: DirectoryOrCreate

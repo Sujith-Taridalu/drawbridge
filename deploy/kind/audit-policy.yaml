@@ -1,0 +1,39 @@
+# What the API server records. The first matching rule wins.
+apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages: [RequestReceived]
+rules:
+  # Reads are noise for this purpose.
+  - level: None
+    verbs: [get, list, watch]
+  # Never record Secret contents, only who touched which Secret.
+  - level: Metadata
+    resources:
+      - group: ""
+        resources: [secrets, configmaps]
+  # Changes to the gate itself, in full: switching modes, editing or
+  # deleting a webhook, a policy or the signature policy.
+  - level: RequestResponse
+    resources:
+      - group: admissionregistration.k8s.io
+        resources:
+          - validatingwebhookconfigurations
+          - mutatingwebhookconfigurations
+          - validatingadmissionpolicies
+          - validatingadmissionpolicybindings
+      - group: policy.sigstore.dev
+        resources: [clusterimagepolicies]
+      - group: ""
+        resources: [namespaces]
+  - level: RequestResponse
+    namespaces: [drawbridge-system, cosign-system]
+    resources:
+      - group: apps
+        resources: [deployments]
+  # Every pod admission, with the webhooks' audit annotations
+  # (gate.drawbridge.dev/decision: allow, deny or would-deny).
+  - level: Metadata
+    resources:
+      - group: ""
+        resources: [pods, pods/ephemeralcontainers]
+  - level: None

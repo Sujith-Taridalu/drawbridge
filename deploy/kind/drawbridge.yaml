@@ -1,0 +1,307 @@
+# Drawbridge in the cluster: Postgres, the API and the admission webhook,
+# in drawbridge-system. The namespace is exempt from both admission
+# webhooks, or the gate could not start (or restart) itself.
+#
+# scripts/gate-up.sh creates the Secrets (drawbridge-db, drawbridge-api,
+# drawbridge-webhook-tls) and replaces DRAWBRIDGE_IMAGE before applying.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: drawbridge-system
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+# Nothing reaches a pod here unless a policy below allows it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: drawbridge-system
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: dns
+  namespace: drawbridge-system
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+---
+# Postgres takes connections only from the API.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: db
+  namespace: drawbridge-system
+spec:
+  podSelector:
+    matchLabels: {app: drawbridge-db}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app: drawbridge-api}
+      ports:
+        - {protocol: TCP, port: 5432}
+---
+# The API takes connections only from the webhook (operators reach it with
+# kubectl port-forward, which NetworkPolicy does not see) and talks only
+# to Postgres. It needs no internet: the CLI fetches the threat feeds.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api
+  namespace: drawbridge-system
+spec:
+  podSelector:
+    matchLabels: {app: drawbridge-api}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app: drawbridge-webhook}
+      ports:
+        - {protocol: TCP, port: 8080}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: drawbridge-db}
+      ports:
+        - {protocol: TCP, port: 5432}
+---
+# The webhook is called by the kube-apiserver, whose address a pod
+# selector cannot name, so its port is open to the cluster network. It
+# talks only to the API.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: webhook
+  namespace: drawbridge-system
+spec:
+  podSelector:
+    matchLabels: {app: drawbridge-webhook}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports:
+        - {protocol: TCP, port: 8443}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: drawbridge-api}
+      ports:
+        - {protocol: TCP, port: 8080}
+---
+# One service account per component, none with any RBAC role and none
+# with a mounted token: nothing here calls the Kubernetes API.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: drawbridge-db, namespace: drawbridge-system}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: drawbridge-api, namespace: drawbridge-system}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: drawbridge-webhook, namespace: drawbridge-system}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Service
+metadata: {name: drawbridge-db, namespace: drawbridge-system}
+spec:
+  selector: {app: drawbridge-db}
+  ports:
+    - {name: postgres, port: 5432, targetPort: 5432}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: drawbridge-db, namespace: drawbridge-system}
+spec:
+  serviceName: drawbridge-db
+  replicas: 1
+  selector:
+    matchLabels: {app: drawbridge-db}
+  template:
+    metadata:
+      labels: {app: drawbridge-db}
+    spec:
+      serviceAccountName: drawbridge-db
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999 # the image's postgres user
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: postgres
+          # The same image CI uses, pinned by digest.
+          image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
+          env:
+            - {name: POSTGRES_USER, value: drawbridge}
+            - {name: POSTGRES_DB, value: drawbridge}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: drawbridge-db, key: password}
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec:
+              command: [pg_isready, -U, drawbridge, -h, 127.0.0.1]
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+            - {name: run, mountPath: /var/run/postgresql}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - {name: run, emptyDir: {}}
+        - {name: tmp, emptyDir: {}}
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: {storage: 1Gi}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: drawbridge-api, namespace: drawbridge-system}
+spec:
+  selector: {app: drawbridge-api}
+  ports:
+    - {name: http, port: 8080, targetPort: 8080}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: drawbridge-api, namespace: drawbridge-system}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: drawbridge-api}
+  template:
+    metadata:
+      labels: {app: drawbridge-api}
+    spec:
+      serviceAccountName: drawbridge-api
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532 # distroless nonroot
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: api
+          image: DRAWBRIDGE_IMAGE
+          imagePullPolicy: IfNotPresent
+          env:
+            # Inside a pod the API must listen beyond loopback; the
+            # NetworkPolicy above decides who may connect.
+            - {name: DRAWBRIDGE_ADDR, value: "0.0.0.0:8080"}
+            - name: DRAWBRIDGE_DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: drawbridge-db, key: url}
+            - name: DRAWBRIDGE_API_TOKEN
+              valueFrom:
+                secretKeyRef: {name: drawbridge-api, key: token}
+            - {name: DRAWBRIDGE_MAX_RISK, value: "80"}
+            - {name: DRAWBRIDGE_MAX_SCAN_AGE, value: 168h}
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8080}
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: drawbridge-webhook, namespace: drawbridge-system}
+spec:
+  selector: {app: drawbridge-webhook}
+  ports:
+    - {name: https, port: 443, targetPort: 8443}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: drawbridge-webhook, namespace: drawbridge-system}
+spec:
+  # Two replicas and a disruption budget: with failurePolicy Fail, no
+  # webhook means no pods anywhere the gate covers.
+  replicas: 2
+  selector:
+    matchLabels: {app: drawbridge-webhook}
+  template:
+    metadata:
+      labels: {app: drawbridge-webhook}
+    spec:
+      serviceAccountName: drawbridge-webhook
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: webhook
+          image: DRAWBRIDGE_IMAGE
+          imagePullPolicy: IfNotPresent
+          command: [/drawbridge-webhook]
+          env:
+            - {name: DRAWBRIDGE_API_URL, value: "http://drawbridge-api.drawbridge-system.svc:8080"}
+            - name: DRAWBRIDGE_API_TOKEN
+              valueFrom:
+                secretKeyRef: {name: drawbridge-api, key: token}
+            # scripts/gate-mode.sh changes this, with a reason.
+            - {name: DRAWBRIDGE_WEBHOOK_MODE, value: enforce}
+          ports:
+            - containerPort: 8443
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8443, scheme: HTTPS}
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {memory: 128Mi}
+          volumeMounts:
+            - {name: tls, mountPath: /tls, readOnly: true}
+      volumes:
+        - name: tls
+          secret: {secretName: drawbridge-webhook-tls}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: drawbridge-webhook, namespace: drawbridge-system}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {app: drawbridge-webhook}
