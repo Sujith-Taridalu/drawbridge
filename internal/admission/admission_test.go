@@ -130,6 +130,32 @@ func TestAnEphemeralContainerIsChecked(t *testing.T) {
 	}
 }
 
+func TestAnUpdateJudgesOnlyNewImages(t *testing.T) {
+	// The ephemeral fixture's old pod already runs d1; only the debug
+	// container is new, so only it is judged.
+	src := &fakeVerdicts{verdicts: map[string]Verdict{}}
+	req := fixture(t, "pod-ephemeral.json")
+	d := Decide(context.Background(), req, src, Enforce)
+	if d.Checked != 1 || len(src.asked) != 0 {
+		t.Errorf("checked %d images and asked %v; want only the new, tagged one", d.Checked, src.asked)
+	}
+
+	// A label change or a finalizer removal leaves the images alone: it
+	// is admitted without a question, even with Drawbridge unreachable.
+	req.Object = req.OldObject
+	down := &fakeVerdicts{err: errors.New("Drawbridge API unreachable")}
+	if d := Decide(context.Background(), req, down, Enforce); !d.Response.Allowed || len(down.asked) != 0 {
+		t.Errorf("an update with no new image: %+v, asked %v", d.Response, down.asked)
+	}
+
+	// Changing a container's image is judged.
+	req = fixture(t, "pod-ephemeral.json")
+	req.Object = json.RawMessage(strings.Replace(string(req.OldObject), "drawbridge@"+d1, "drawbridge@"+d2, 1))
+	if d := Decide(context.Background(), req, &fakeVerdicts{verdicts: map[string]Verdict{}}, Enforce); d.Response.Allowed {
+		t.Error("an image swapped by an update was not judged")
+	}
+}
+
 func TestTheAPIsReasonsReachTheDeployer(t *testing.T) {
 	src := allow(d2)
 	src.verdicts[d1] = Verdict{Digest: d1, Reasons: []string{"never scanned by Drawbridge"}}

@@ -35,6 +35,7 @@ type Request struct {
 	Operation   string          `json:"operation"`
 	DryRun      *bool           `json:"dryRun,omitempty"`
 	Object      json.RawMessage `json:"object"`
+	OldObject   json.RawMessage `json:"oldObject,omitempty"`
 }
 
 // GroupKind is the request's kind (group "" and kind "Pod" for pods).
@@ -170,7 +171,7 @@ func Decide(ctx context.Context, req *Request, src Verdicts, mode Mode) Decision
 		return d
 	}
 
-	reasons, checked := podReasons(ctx, req.Object, src)
+	reasons, checked := podReasons(ctx, req.Object, alreadyAdmitted(req), src)
 	d.Reasons, d.Checked = reasons, checked
 	switch {
 	case len(reasons) == 0:
@@ -194,11 +195,37 @@ func Decide(ctx context.Context, req *Request, src Verdicts, mode Mode) Decision
 	return d
 }
 
+// alreadyAdmitted lists the images an UPDATE leaves as they were. They were
+// judged when the pod was created; judging them again would let a stale
+// scan block a label change or a controller removing a finalizer, which
+// can leave a pod stuck terminating. A pod's running images are not
+// re-evaluated after admission (see the threat model).
+func alreadyAdmitted(req *Request) map[string]bool {
+	if req.Operation != "UPDATE" || len(req.OldObject) == 0 {
+		return nil
+	}
+	old, err := Images(req.OldObject)
+	if err != nil {
+		return nil // judge every image
+	}
+	known := make(map[string]bool, len(old))
+	for _, img := range old {
+		known[img.Ref] = true
+	}
+	return known
+}
+
 // podReasons says why the pod may not run, if it may not.
-func podReasons(ctx context.Context, object json.RawMessage, src Verdicts) (reasons []string, checked int) {
-	images, err := Images(object)
+func podReasons(ctx context.Context, object json.RawMessage, known map[string]bool, src Verdicts) (reasons []string, checked int) {
+	all, err := Images(object)
 	if err != nil {
 		return []string{"could not decide: " + err.Error()}, 0
+	}
+	var images []Image
+	for _, img := range all {
+		if !known[img.Ref] {
+			images = append(images, img)
+		}
 	}
 	// Tags first: they need no lookup, and a tag is wrong whatever the
 	// image is. A tag can be moved to other content after it was checked.

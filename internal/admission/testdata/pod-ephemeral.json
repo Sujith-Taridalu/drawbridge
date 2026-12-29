@@ -64,7 +64,29 @@
       },
       "status": {}
     },
-    "oldObject": null,
+    "oldObject": {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "name": "web",
+        "namespace": "apps"
+      },
+      "spec": {
+        "containers": [
+          {
+            "name": "c0",
+            "image": "ghcr.io/sujith-taridalu/drawbridge@sha256:93b4f29a83bd24e319bb44a1c4a1fd7819a9dd14e419cf27e6ed4ddf5f70da4f",
+            "resources": {},
+            "terminationMessagePolicy": "File",
+            "imagePullPolicy": "IfNotPresent"
+          }
+        ],
+        "restartPolicy": "Always",
+        "dnsPolicy": "ClusterFirst",
+        "serviceAccountName": "default"
+      },
+      "status": {}
+    },
     "dryRun": false,
     "options": {
       "apiVersion": "meta.k8s.io/v1",
