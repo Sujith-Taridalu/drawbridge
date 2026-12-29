@@ -233,6 +233,9 @@ Read `trivyDigest` and `TestTrivyImageDigest`, then `manifest_digest` and
 - `manifest_digest` reads the tarball without extracting it. What attack
   does that avoid?
 - Why refuse an image index, rather than pick the first manifest in it?
+- `label_sbom` names the image in the SBOM by repository and digest. The
+  attestation's subject already carries the digest. What does putting it
+  in the document itself add, and why is the purl's name only `drawbridge`?
 - Walk the digest from the build job to the signature. At which points is
   it recomputed from bytes, and why not just pass it along?
 

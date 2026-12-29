@@ -323,6 +323,18 @@ The buildx provenance and SBOM attestations are off: they wrap the manifest
 in an image index, and then "the image's digest" has two answers. The SBOM
 is attached with cosign instead, after the gate.
 
+Trivy names the image in its SBOM after the directory it read, which in CI
+is a temporary path on the runner. Before the SBOM is attested,
+`drawbridge sbom-label` sets the top-level component's name to the
+repository, its version to the manifest digest, and its package URL to
+`pkg:oci/drawbridge@sha256%3A…?repository_url=ghcr.io%2Fsujith-taridalu%2Fdrawbridge`
+(the purl spec's `oci` type: no namespace, the registry in
+`repository_url`). Nothing else in the SBOM changes, and it is changed
+before signing, so the signature covers the result. *Rejected:* running
+Trivy from a directory named like the image, so the path reads as a
+name. That works by accident, and there is still no digest in the
+document.
+
 **Record the manifest digest, never Trivy's config digest.** A Trivy scan of
 a local image or OCI layout has no `RepoDigests`; its `ImageID` is the
 config digest, which nothing downstream uses. The parser used to store it.

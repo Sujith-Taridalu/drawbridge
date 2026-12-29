@@ -93,3 +93,22 @@ DESIGN.md records it under "Accepted risks" with a phase 4 revisit.
    with the waiver design in DESIGN.md?
 5. The acceptance was made on the pull request. What do you check after
    the merge to know it still applies on main?
+
+## Task: name the image in the SBOM; GHCR visibility note
+
+Added: `drawbridge sbom-label`, which CI runs before the SBOM is attested,
+so the SBOM names the image by repository and manifest digest (with an
+`oci` package URL) instead of the runner's temporary directory. The README
+no longer claims how GHCR package visibility is set; it says how to check.
+
+1. Trivy named the image `/home/runner/work/_temp/oci`. Why does that
+   matter in an attested SBOM, given the attestation's subject has the
+   right digest?
+2. Why is the purl `pkg:oci/drawbridge@sha256%3A…?repository_url=…` and not
+   `pkg:oci/sujith-taridalu/drawbridge`? Where did you check?
+3. The SBOM is changed after Trivy wrote it and before it is signed. Is
+   that tampering? What makes it acceptable, and what would not be?
+4. Why does `sbom-label` refuse a reference with a tag?
+5. GitHub's docs say a linked package inherits permissions but not
+   visibility, yet the package was public. How did you find out, and why
+   does the README tell people to check instead of stating a rule?

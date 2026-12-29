@@ -7,6 +7,7 @@
     drawbridge gate --max-risk 80 --fail-on-kev --fail-on-secret
     drawbridge sonar-export --organization ORG --project KEY --output sonar.json
     drawbridge image-digest image.tar
+    drawbridge sbom-label sbom.cdx.json --image ghcr.io/acme/web --digest sha256:...
 
 Exit codes: 0 success, 1 the gate or a digest check failed, 2 something
 went wrong (bad input, an API or feed error). CI can then tell "blocked by
@@ -31,7 +32,7 @@ from . import __version__
 from .client import APIError, Client
 from .enrich import build_enrichment, collect_cves
 from .feeds import FeedError, load_epss, load_kev
-from .oci import OCIError, manifest_digest
+from .oci import OCIError, label_sbom, manifest_digest
 from .sonar import SONARCLOUD_URL, SonarError, export_issues
 
 ENRICH_BATCH_SIZE = 1000
@@ -217,6 +218,22 @@ def cmd_image_digest(args: argparse.Namespace) -> int:
     return 0
 
 
+_MAX_SBOM_BYTES = 64 * 1024 * 1024
+
+
+def cmd_sbom_label(args: argparse.Namespace) -> int:
+    path = Path(args.file)
+    if path.stat().st_size > _MAX_SBOM_BYTES:
+        raise ValueError(f"{path} is larger than {_MAX_SBOM_BYTES} bytes")
+    sbom = label_sbom(json.loads(path.read_text()), args.image, args.digest)
+    # Rewritten whole or not at all, like sonar-export.
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(sbom))
+    os.replace(tmp, path)
+    print(f"{path}: describes {args.image}@{args.digest}")
+    return 0
+
+
 def _score(text: str) -> float:
     try:
         value = float(text)
@@ -316,6 +333,12 @@ def build_parser() -> argparse.ArgumentParser:
     digest.add_argument("file")
     digest.add_argument("--expect", help="exit 1 unless the digest is exactly this")
     digest.set_defaults(func=cmd_image_digest)
+
+    sbom = sub.add_parser("sbom-label", help="name the image a CycloneDX SBOM describes (rewrites the file)")
+    sbom.add_argument("file")
+    sbom.add_argument("--image", required=True, help="repository without tag or digest, e.g. ghcr.io/acme/web")
+    sbom.add_argument("--digest", required=True, help="the image's manifest digest (sha256:...)")
+    sbom.set_defaults(func=cmd_sbom_label)
     return parser
 
 

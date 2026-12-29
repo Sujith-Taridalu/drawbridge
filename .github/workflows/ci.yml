@@ -202,6 +202,12 @@ jobs:
             --format json --output "$OUT/trivy-image.json"
           trivy image --input "$RUNNER_TEMP/oci" --format cyclonedx --output "$OUT/sbom.cdx.json"
           trivy fs --scanners vuln,secret,misconfig --format json --output "$OUT/trivy-repo.json" .
+      # Trivy names the image after the directory it read. Name it by its
+      # repository and manifest digest instead, before it is attested.
+      - name: Name the image in the SBOM
+        env:
+          DIGEST: ${{ steps.digest.outputs.digest }}
+        run: python3 -m drawbridge sbom-label "$RUNNER_TEMP/build/sbom.cdx.json" --image "$IMAGE" --digest "$DIGEST"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build

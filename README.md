@@ -86,8 +86,12 @@ cosign verify-attestation --type cyclonedx --certificate-identity "$ID" \
 2. Create a SonarQube Cloud token and save it as the repository secret
    `SONAR_TOKEN`.
 3. After the first push to main, the image appears under the repository's
-   Packages. Packages start private; make it public if you want anyone to
-   pull and verify it.
+   Packages. GitHub's documentation says a package linked to a repository
+   inherits the repository's access permissions but not its visibility, so
+   check rather than assume: the `cosign verify` commands above work
+   without logging in only if the package is public. For this repository
+   they did after the first push (2026-12-29). To change it: the package
+   page → Package settings → Change visibility.
 4. Once a run on main is green, make the `gate` job a required status check
    for main.
 
