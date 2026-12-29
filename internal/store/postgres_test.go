@@ -35,7 +35,7 @@ func testStore(t *testing.T) *Postgres {
 		t.Fatal(err)
 	}
 	// Every test starts from empty tables.
-	if _, err := p.DB().ExecContext(ctx, `TRUNCATE scans, findings RESTART IDENTITY CASCADE`); err != nil {
+	if _, err := p.DB().ExecContext(ctx, `TRUNCATE scans, findings, waivers RESTART IDENTITY CASCADE`); err != nil {
 		t.Fatal(err)
 	}
 	return p
@@ -456,7 +456,7 @@ func TestEnrichmentListingAndSummary(t *testing.T) {
 		t.Errorf("page 2: %d rows of %d", len(page), total)
 	}
 
-	s, err := p.Summary(ctx, now)
+	s, err := p.Summary(ctx, now, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

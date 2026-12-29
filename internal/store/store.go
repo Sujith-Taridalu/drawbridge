@@ -7,13 +7,20 @@ package store
 import (
 	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Sujith-Taridalu/drawbridge/internal/finding"
 )
 
 // ErrNotFound is returned when a requested row does not exist.
 var ErrNotFound = errors.New("not found")
+
+// ErrConflict is returned when a request contradicts what is stored. The
+// wrapped message says what, and is safe to show the caller.
+var ErrConflict = errors.New("conflict")
 
 // ScanInput is one parsed report, ready to be written.
 type ScanInput struct {
@@ -72,6 +79,10 @@ type Filter struct {
 	MinRisk    *float64
 	Limit      int
 	Offset     int
+	// CurrentSince, when set, hides findings on image digests whose latest
+	// scan is older than this. Nothing rescans a release that no longer
+	// runs, so without it every old release's findings stay open forever.
+	CurrentSince *time.Time
 }
 
 // Enrichment is the threat context the prioritizer attaches to one finding.
@@ -119,4 +130,89 @@ type Summary struct {
 	Overdue        int            `json:"overdue"`
 	Unenriched     int            `json:"unenriched"`
 	AffectedAssets int            `json:"affected_assets"`
+	// Image digests not scanned since the cut-off, whose findings the other
+	// counts leave out. Reported so they are never silently invisible.
+	StaleImageAssets int `json:"stale_image_assets"`
+}
+
+// WaiverInput is a waiver as a caller asks for it.
+type WaiverInput struct {
+	Key        string    `json:"key,omitempty"` // only for entries of the waiver file
+	Repository string    `json:"repository"`
+	Kind       string    `json:"kind"`
+	VulnID     string    `json:"vuln_id"`
+	Component  string    `json:"component"`
+	Owner      string    `json:"owner"`
+	Reason     string    `json:"reason"`
+	Granted    time.Time `json:"granted"`
+	Expires    time.Time `json:"expires"`
+}
+
+// MaxWaiverDays is the longest a waiver may run. The database enforces it
+// too; checking here turns a violation into a clear message.
+const MaxWaiverDays = 90
+
+var waiverKey = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+// Validate checks a waiver before it is written. now bounds the grant date:
+// a waiver cannot claim to have been granted in the future.
+func (w WaiverInput) Validate(now time.Time) error {
+	text := func(name, v string, min, max int) error {
+		switch {
+		case !utf8.ValidString(v) || strings.ContainsRune(v, 0):
+			return fmt.Errorf("%s is not valid text", name)
+		case utf8.RuneCountInString(v) < min:
+			return fmt.Errorf("%s is required", name)
+		case utf8.RuneCountInString(v) > max:
+			return fmt.Errorf("%s is longer than %d characters", name, max)
+		}
+		return nil
+	}
+	for _, check := range []error{
+		text("repository", w.Repository, 1, 512),
+		text("vuln_id", w.VulnID, 1, 512),
+		text("component", w.Component, 0, 512),
+		text("owner", w.Owner, 1, 200),
+		text("reason", w.Reason, 1, 2000),
+	} {
+		if check != nil {
+			return check
+		}
+	}
+	switch {
+	case strings.ContainsAny(w.Repository, "@ \t\n"):
+		return errors.New("repository must be a name without a digest, such as ghcr.io/acme/web")
+	case w.Kind == string(finding.KindSecret):
+		return errors.New("secret findings cannot be waived: rotate the secret")
+	case w.Kind != string(finding.KindVulnerability) && w.Kind != string(finding.KindMisconfig) && w.Kind != string(finding.KindCode):
+		return errors.New("kind must be vulnerability, misconfiguration or code")
+	case w.Key != "" && !waiverKey.MatchString(w.Key):
+		return errors.New("key must be 1-64 letters, digits, dots, dashes or underscores")
+	case w.Granted.IsZero() || w.Expires.IsZero():
+		return errors.New("granted and expires are required")
+	case w.Granted.After(now.Add(5 * time.Minute)):
+		return errors.New("granted is in the future")
+	case !w.Expires.After(w.Granted):
+		return errors.New("expires must be after granted")
+	case w.Expires.Sub(w.Granted) > MaxWaiverDays*24*time.Hour:
+		return fmt.Errorf("a waiver may run for at most %d days", MaxWaiverDays)
+	}
+	return nil
+}
+
+// StoredWaiver is a waiver as the database holds it.
+type StoredWaiver struct {
+	ID int64 `json:"id"`
+	WaiverInput
+	Source    string     `json:"source"` // "file" (policy/waivers.json) or "api" (drawbridge waive)
+	CreatedAt time.Time  `json:"created_at"`
+	RevokedAt *time.Time `json:"revoked_at,omitempty"`
+	Active    bool       `json:"active"`
+}
+
+// WaiverSync reports what loading the waiver file changed.
+type WaiverSync struct {
+	Created   int `json:"created"`
+	Unchanged int `json:"unchanged"`
+	Revoked   int `json:"revoked"` // file waivers no longer in the file
 }

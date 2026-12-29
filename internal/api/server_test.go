@@ -62,7 +62,7 @@ func (f *fakeStore) ApplyEnrichment(_ context.Context, items []store.Enrichment,
 	return len(items), f.err
 }
 
-func (f *fakeStore) Summary(context.Context, time.Time) (store.Summary, error) {
+func (f *fakeStore) Summary(context.Context, time.Time, *time.Time) (store.Summary, error) {
 	return store.Summary{Open: 3}, f.err
 }
 

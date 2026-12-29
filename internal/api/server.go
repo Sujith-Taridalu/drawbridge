@@ -23,7 +23,7 @@ type Store interface {
 	ListFindings(ctx context.Context, f store.Filter) ([]store.StoredFinding, int, error)
 	GetFinding(ctx context.Context, id int64) (store.StoredFinding, error)
 	ApplyEnrichment(ctx context.Context, items []store.Enrichment, at time.Time) (int, error)
-	Summary(ctx context.Context, now time.Time) (store.Summary, error)
+	Summary(ctx context.Context, now time.Time, currentSince *time.Time) (store.Summary, error)
 }
 
 // Config holds everything the server needs besides the store.

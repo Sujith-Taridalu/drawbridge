@@ -340,7 +340,7 @@ func (s *Server) handleEnrich(w http.ResponseWriter, r *http.Request) {
 
 // handleSummary serves GET /v1/summary.
 func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
-	sum, err := s.store.Summary(r.Context(), s.now().UTC())
+	sum, err := s.store.Summary(r.Context(), s.now().UTC(), nil)
 	if err != nil {
 		s.internalError(w, r, err)
 		return
