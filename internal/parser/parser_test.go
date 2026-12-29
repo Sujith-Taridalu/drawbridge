@@ -59,7 +59,7 @@ func TestTrivy(t *testing.T) {
 		t.Fatalf("assets = %d, want 1", len(res.Assets))
 	}
 	a := res.Assets[0]
-	if a.Type != finding.AssetImage || a.Name != "registry.example.com/web/nginx:stable" {
+	if a.Type != finding.AssetImage || a.Name != "registry.example.com/web/nginx@sha256:"+strings.Repeat("a", 64) {
 		t.Errorf("asset = %+v", a)
 	}
 	if a.Digest != "sha256:"+strings.Repeat("a", 64) {
@@ -119,8 +119,8 @@ func TestTrivyRealImageReport(t *testing.T) {
 		t.Fatalf("assets = %d, want 1", len(res.Assets))
 	}
 	a := res.Assets[0]
-	if a.Type != finding.AssetImage || a.Name != "nginx:1.25" {
-		t.Errorf("asset = %+v", a)
+	if a.Type != finding.AssetImage || a.Name != "nginx@sha256:a484819eb60211f5299034ac80f6a681b06f89e65866ce91f356ed7c72af059c" {
+		t.Errorf("asset = %+v, want the repository named by its digest", a)
 	}
 	if a.Digest != "sha256:a484819eb60211f5299034ac80f6a681b06f89e65866ce91f356ed7c72af059c" {
 		t.Errorf("digest = %q, want the registry digest", a.Digest)
@@ -266,6 +266,53 @@ func TestTrivyImageDigest(t *testing.T) {
 	res = parseTestdata(t, "trivy", "trivy-image-nginx-1.25.json", Options{Scanners: vuln, Digest: nginx})
 	if res.Assets[0].Digest != nginx {
 		t.Errorf("digest = %q", res.Assets[0].Digest)
+	}
+}
+
+// Findings belong to an asset name. If every release of a repository shared
+// one name, scanning release B would resolve release A's findings, and the
+// deploy gate would then admit A as clean. So an image whose digest is known
+// is named repository@digest, whatever reference the scanner or uploader used.
+func TestTrivyImageAssetIsNamedByDigest(t *testing.T) {
+	const manifest = "sha256:bab19375fc908d47ff66076750ea7ee1621c55edddb65c350e479806f03f9004"
+	vuln := []string{"vuln", "secret"}
+	cases := map[string]struct {
+		declared, digest, want string
+	}{
+		"declared repository": {"ghcr.io/acme/web", manifest, "ghcr.io/acme/web@" + manifest},
+		"declared with a tag": {"ghcr.io/acme/web:1.2", manifest, "ghcr.io/acme/web@" + manifest},
+		"registry with port":  {"localhost:5000/web:1", manifest, "localhost:5000/web@" + manifest},
+		"already by digest":   {"ghcr.io/acme/web@" + manifest, manifest, "ghcr.io/acme/web@" + manifest},
+		"no digest known":     {"ghcr.io/acme/web", "", "ghcr.io/acme/web"},
+	}
+	for name, c := range cases {
+		res := parseTestdata(t, "trivy", "trivy-image-oci-layout.json",
+			Options{DeclaredAsset: c.declared, Scanners: vuln, Digest: c.digest})
+		if got := res.Assets[0].Name; got != c.want {
+			t.Errorf("%s: asset = %q, want %q", name, got, c.want)
+		}
+		for _, f := range res.Findings {
+			if f.Asset != c.want {
+				t.Errorf("%s: finding %s is on %q, want %q", name, f.VulnID, f.Asset, c.want)
+			}
+		}
+	}
+
+	// Two releases of one repository are two assets, so their findings
+	// have different fingerprints and neither scan can resolve the other's.
+	const report = `{"SchemaVersion": 2, "ArtifactName": "ghcr.io/acme/web", "ArtifactType": "container_image",
+		"Results": [{"Class": "os-pkgs", "Vulnerabilities": [
+			{"VulnerabilityID": "CVE-2023-4911", "PkgName": "libc6", "Severity": "HIGH", "Title": "t"}]}]}`
+	fingerprint := func(digest string) string {
+		t.Helper()
+		res, err := ParseTrivy(strings.NewReader(report), Options{Scanners: vuln, Digest: digest})
+		if err != nil || len(res.Findings) != 1 {
+			t.Fatalf("parse: %v, %d findings", err, len(res.Findings))
+		}
+		return res.Findings[0].Fingerprint()
+	}
+	if fingerprint(manifest) == fingerprint("sha256:"+strings.Repeat("c", 64)) {
+		t.Error("the same finding on two digests must have two fingerprints")
 	}
 }
 
