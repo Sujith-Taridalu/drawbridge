@@ -129,7 +129,11 @@ func ParseTrivy(r io.Reader, opts Options) (finding.ScanResult, error) {
 			if m.Status != "FAIL" {
 				continue // PASS and EXCEPTION entries are not problems
 			}
-			id := m.AVDID
+			// Trivy 0.77 names a check "DS-0002" in ID and has no AVDID.
+			// Older versions wrote ID "DS002" and AVDID "AVD-DS-0002".
+			// Dropping "AVD-" gives the same name either way, so upgrading
+			// Trivy does not change a finding's identity.
+			id := strings.TrimPrefix(m.AVDID, "AVD-")
 			if id == "" {
 				id = m.ID
 			}

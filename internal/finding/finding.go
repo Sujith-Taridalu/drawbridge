@@ -81,7 +81,7 @@ type Finding struct {
 	Kind             Kind      `json:"kind"`
 	AssetType        AssetType `json:"asset_type"`
 	Asset            string    `json:"asset"`
-	VulnID           string    `json:"vuln_id"`            // CVE-2023-4911, AVD-DS-0002, python:S5145, NESSUS-12345
+	VulnID           string    `json:"vuln_id"`            // CVE-2023-4911, DS-0002, python:S5145, NESSUS-12345
 	CVEs             []string  `json:"cves"`               // every CVE this finding maps to; drives enrichment
 	Component        string    `json:"component"`          // package, file path, or port/protocol
 	Location         string    `json:"location,omitempty"` // extra disambiguator when component alone is not unique

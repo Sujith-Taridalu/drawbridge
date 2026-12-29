@@ -94,7 +94,7 @@ func TestTrivy(t *testing.T) {
 		t.Error("OS packages should have no location")
 	}
 
-	mis := got["AVD-DS-0002"]
+	mis := got["DS-0002"]
 	if mis.Kind != finding.KindMisconfig || mis.Component != "Dockerfile" || len(mis.CVEs) != 0 {
 		t.Errorf("misconfiguration = %+v", mis)
 	}
@@ -214,6 +214,30 @@ func TestTrivyRealConfigScan(t *testing.T) {
 	}
 	if priv := got["KSV-0017"]; priv.Component != "k8s/deploy.yaml" || priv.Severity != finding.High {
 		t.Errorf("KSV-0017 = %+v", priv)
+	}
+}
+
+// Trivy 0.77 writes a check as ID "DS-0002" with no AVDID. Older versions
+// wrote ID "DS002" and AVDID "AVD-DS-0002". Both must give the same
+// finding, or upgrading Trivy would resolve every misconfiguration and
+// open it again under a new name.
+func TestTrivyMisconfigIDsAreCanonical(t *testing.T) {
+	report := func(check string) string {
+		return `{"SchemaVersion": 2, "ArtifactName": "/src/web", "ArtifactType": "filesystem", "Results": [
+			{"Target": "Dockerfile", "Class": "config", "Misconfigurations": [
+				{` + check + `, "Title": "Image user should not be 'root'", "Severity": "HIGH", "Status": "FAIL"}]}]}`
+	}
+	for name, check := range map[string]string{
+		"trivy 0.77": `"ID": "DS-0002"`,
+		"older":      `"ID": "DS002", "AVDID": "AVD-DS-0002"`,
+	} {
+		res, err := ParseTrivy(strings.NewReader(report(check)), Options{})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := res.Findings[0].VulnID; got != "DS-0002" {
+			t.Errorf("%s: vuln_id = %q, want DS-0002", name, got)
+		}
 	}
 }
 
