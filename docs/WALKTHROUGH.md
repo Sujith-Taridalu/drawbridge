@@ -134,8 +134,11 @@ statements, `sql.NullFloat64` for nullable columns, small interfaces
 - What goes wrong without the advisory lock? Why are locks taken in sorted
   order?
 - Why not deduplicate uploads on the SHA-256 of the body?
-- In `ListFindings`, where does user input enter the query? Why can it not
-  cause SQL injection even though the `WHERE` clause is built from strings?
+- `ListFindings` builds its `WHERE` clause from fixed fragments; `Summary`
+  and the queries in `gate.go` are single literals, with `$2 IS NULL OR …`
+  for an optional filter. Where does user input enter each? Why can
+  neither form cause SQL injection, and why does the listing keep the
+  assembled form? (DESIGN.md, "Optional filters in SQL")
 - `ON CONFLICT ... DO UPDATE` sets `status = 'open'`. What scenario is that
   for?
 - The demo prints "scan 1" and then "scan 3". Where did 2 go?

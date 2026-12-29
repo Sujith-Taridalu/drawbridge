@@ -300,6 +300,52 @@ walks the skipped rows) and can skip or repeat rows if the data changes
 between requests. Keyset pagination fixes both and is the planned change
 if listings grow large.
 
+### Optional filters in SQL: two forms, chosen per query
+
+User input only ever reaches SQL as a numbered parameter; the question is
+how a query says "apply this condition only if the caller asked".
+
+- **The findings listing assembles its WHERE clause** (`ListFindings`):
+  each filter the caller set adds one fixed fragment such as
+  `f.status = $1`, numbered in order. Unset filters leave no trace in the
+  SQL, so the planner sees only real conditions and can pick the index
+  that fits that combination (`findings_open_risk_idx` for the default
+  "open, riskiest first").
+- **Queries with one fixed shape are single literals**, including their
+  optional parts: `Summary` uses `$2::timestamptz IS NULL OR (…)` for the
+  current-image filter, and `ListWaivers` uses `$1 OR (…)` for "all".
+  The text a reviewer reads is exactly the text that runs. (SonarQube's
+  go:S2077 flagged the first versions, which joined constant pieces; they
+  were safe, but needed a second reading to prove it.)
+
+*The trade-off.* `$n IS NULL OR cond` costs nothing when the plan is made
+with the parameter values: lib/pq sends each query as an unnamed
+statement, which Postgres plans at bind time, and it folds `NULL IS NULL`
+away (measured below: the custom plan's filter has no `$2` in it). Under
+a reused generic plan, which a driver with a statement cache can trigger,
+the condition stays in the plan and its `OR` can rule out an index. That
+is harmless for `Summary`, a full pass over the table by design, and
+would be costly for the listing, so the listing keeps the assembled form.
+*Rejected:* one literal listing query with a `$n IS NULL OR` per filter.
+Eight optional conditions in one plan is exactly the case where generic
+plans go wrong.
+
+*Measured* (50,000 open findings on 200 digests of one repository, 180 of
+them last scanned 30 days ago; `EXPLAIN ANALYZE` with the API's own SQL
+and values):
+
+| Query | Plan | Time |
+|---|---|---|
+| Listing page (`status=open`, current images, 25 rows) | Index Scan on `findings_open_risk_idx`, the current-image test as a filter (854 rows read for 25) | 0.6 ms |
+| Listing total (`count(*)`, same filters) | Seq Scan on findings | 160 ms |
+| Listing total, `stale=include` (the phase 2 query) | Index Only Scan on `findings_open_risk_idx` | 12 ms |
+| Summary, current images | Seq Scan, as before phase 3 | 165–205 ms |
+| Summary, generic plan | Same Seq Scan, filter keeps `$2 IS NULL OR` | 194 ms |
+
+The page still uses its index. The total does not: the current-image test
+is an `OR` over columns the partial index does not hold, so counting reads
+the whole table. See section 7.
+
 ### The build pipeline
 
 `.github/workflows/ci.yml` runs five jobs:
@@ -760,7 +806,12 @@ webhooks and the API behind them on the other.
 2. **Long transactions holding asset locks.** Follows from the first; the
    same fix applies.
 3. **Listing.** Offset pagination and a correlated subquery for sources.
-   Fix: keyset pagination and a join.
+   The default listing's total (`count(*)` with the current-image filter)
+   reads the whole findings table: 160 ms at 50,000 findings, against
+   12 ms without the filter. Fix: count current findings by joining the
+   current image assets (which `findings_asset_idx` serves) instead of
+   testing every row, or drop the exact total for "more pages: yes/no";
+   then keyset pagination and a join for sources.
 4. **Enrichment.** Every open finding is re-scored each run. Fix: score
    per distinct CVE, then update findings in bulk.
 5. **A single Postgres.** The API is stateless and scales horizontally;
