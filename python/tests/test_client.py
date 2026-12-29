@@ -93,6 +93,13 @@ def test_upload_declares_trivy_scanners(api):
     assert query == {"source": "trivy", "scanners": "vuln,secret", "asset": "github.com/acme/web"}
 
 
+def test_upload_declares_the_manifest_digest(api):
+    digest = "sha256:" + "ab" * 32
+    api.upload_scan("trivy", b"{}", scanners="vuln", asset="ghcr.io/acme/web", digest=digest)
+    query = dict(urllib.parse.parse_qsl(_FakeAPI.seen[-1][0].split("?", 1)[1]))
+    assert query["digest"] == digest
+
+
 def test_upload_omits_unset_scanners(api):
     api.upload_scan("nessus", b"<x/>")
     path, _ = _FakeAPI.seen[-1]

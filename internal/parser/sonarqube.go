@@ -42,7 +42,7 @@ type sonarImpact struct {
 // ParseSonarQube reads a SonarQube issues export and keeps the open security
 // issues. Bugs and code smells are a code-quality concern, not ours.
 func ParseSonarQube(r io.Reader, opts Options) (finding.ScanResult, error) {
-	if err := refuseScanners("sonarqube", opts); err != nil {
+	if err := refuseTrivyOptions("sonarqube", opts); err != nil {
 		return finding.ScanResult{}, err
 	}
 	var exp sonarExport

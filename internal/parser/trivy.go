@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -18,7 +20,8 @@ type trivyReport struct {
 	ArtifactName  string
 	ArtifactType  string
 	Metadata      struct {
-		ImageID     string
+		// ImageID is deliberately not decoded: it is the config digest,
+		// which nothing downstream should mistake for the image's digest.
 		RepoDigests []string
 	}
 	Results []struct {
@@ -89,14 +92,9 @@ func ParseTrivy(r io.Reader, opts Options) (finding.ScanResult, error) {
 			"trivy: the report names the scanned path %q, which does not identify a project; "+
 				"pass ?asset=<name> (drawbridge upload --asset) to name it", asset.Name)
 	}
-	// Prefer the registry digest (repo@sha256:...) over the local image ID:
-	// the registry digest is what a deploy references.
-	if len(rep.Metadata.RepoDigests) > 0 {
-		if _, digest, ok := strings.Cut(rep.Metadata.RepoDigests[0], "@"); ok {
-			asset.Digest = digest
-		}
-	} else {
-		asset.Digest = rep.Metadata.ImageID
+	asset.Digest, err = trivyDigest(asset.Type, rep.Metadata.RepoDigests, opts.Digest)
+	if err != nil {
+		return finding.ScanResult{}, err
 	}
 
 	out := finding.ScanResult{Assets: []finding.Asset{asset}, Covered: covered}
@@ -208,6 +206,42 @@ func trivyCoverage(scanners []string) ([]finding.Kind, error) {
 		return nil, errors.New("trivy: ?scanners= names no scanner whose findings are stored (vuln, misconfig, secret)")
 	}
 	return covered, nil
+}
+
+// manifestDigest is the form of an OCI manifest digest. Lower-case hex only:
+// digests are compared as strings, so "ABC" and "abc" must not both pass.
+var manifestDigest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
+// trivyDigest decides an image's manifest digest: the hash a registry
+// serves, a deploy references and cosign signs. Trivy's ImageID is the
+// config digest, a different hash that none of those use, so it is never
+// recorded. A report of a pulled image carries the manifest digest in
+// RepoDigests; a scan of a local image or OCI layout does not, and the
+// uploader declares it. A declaration that contradicts the report is
+// refused, because one of the two is describing a different image.
+func trivyDigest(t finding.AssetType, repoDigests []string, declared string) (string, error) {
+	var fromReport []string
+	for _, rd := range repoDigests {
+		if _, d, ok := strings.Cut(rd, "@"); ok {
+			fromReport = append(fromReport, d)
+		}
+	}
+	if declared == "" {
+		if len(fromReport) > 0 {
+			return fromReport[0], nil
+		}
+		return "", nil
+	}
+	if t != finding.AssetImage {
+		return "", errors.New("trivy: ?digest= applies only to image scans")
+	}
+	if !manifestDigest.MatchString(declared) {
+		return "", errors.New("trivy: ?digest= must look like sha256: followed by 64 lower-case hex digits")
+	}
+	if len(fromReport) > 0 && !slices.Contains(fromReport, declared) {
+		return "", fmt.Errorf("trivy: ?digest= %s contradicts the report's repository digests %v", declared, fromReport)
+	}
+	return declared, nil
 }
 
 // isRelativePath reports whether a filesystem artifact name is a path

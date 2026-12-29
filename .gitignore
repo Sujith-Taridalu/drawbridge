@@ -1,6 +1,7 @@
-# Binaries
+# Binaries and images
 /drawbridge-api
 /bin/
+/image.tar
 
 # Python
 __pycache__/
@@ -13,3 +14,8 @@ __pycache__/
 *.nessus
 !samples/*.nessus
 report*.json
+
+# Coverage output (CI uploads it to SonarQube Cloud)
+.coverage
+coverage.out
+coverage.xml

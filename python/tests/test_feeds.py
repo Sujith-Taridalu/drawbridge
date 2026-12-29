@@ -1,4 +1,5 @@
 import gzip
+import urllib.error
 from datetime import date
 from pathlib import Path
 
@@ -61,6 +62,71 @@ def test_epss_api_is_queried_in_batches(monkeypatch):
     feeds.load_epss({f"CVE-2024-{n:04d}" for n in range(250)})
     assert len(requested) == 3  # 100 + 100 + 50
     assert all(url.startswith(feeds.EPSS_API_URL + "?") for url in requested)
+
+
+class _Response:
+    """Stands in for what urlopen returns."""
+
+    def __init__(self, url, body):
+        self.url, self._body = url, body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, limit):
+        return self._body[:limit]
+
+
+def _flaky(monkeypatch, outcomes):
+    """Make urlopen produce each outcome in turn; record the backoff sleeps."""
+    calls, sleeps = [], []
+
+    def fake_urlopen(request, timeout):
+        calls.append(request.full_url)
+        outcome = outcomes[len(calls) - 1]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return _Response(request.full_url, outcome)
+
+    monkeypatch.setattr(feeds.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(feeds.time, "sleep", sleeps.append)
+    return calls, sleeps
+
+
+def _http_error(code):
+    return urllib.error.HTTPError("https://feed.example", code, "status", {}, None)
+
+
+def test_transient_failures_are_retried_with_backoff(monkeypatch):
+    calls, sleeps = _flaky(monkeypatch, [urllib.error.URLError("timed out"), _http_error(503), b"{}"])
+    assert feeds._fetch("https://feed.example/kev.json") == b"{}"
+    assert len(calls) == 3
+    assert sleeps == [2.0, 4.0]
+
+
+def test_rate_limiting_is_retried(monkeypatch):
+    calls, _ = _flaky(monkeypatch, [_http_error(429), b"ok"])
+    assert feeds._fetch("https://feed.example/x") == b"ok"
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("code", [403, 404])
+def test_permanent_failures_are_not_retried(monkeypatch, code):
+    calls, sleeps = _flaky(monkeypatch, [_http_error(code)])
+    with pytest.raises(FeedError, match=str(code)):
+        feeds._fetch("https://feed.example/x")
+    assert len(calls) == 1 and sleeps == []
+
+
+def test_retries_are_bounded(monkeypatch):
+    calls, sleeps = _flaky(monkeypatch, [_http_error(502)] * 10)
+    with pytest.raises(FeedError, match="4 attempts"):
+        feeds._fetch("https://feed.example/x")
+    assert len(calls) == 4
+    assert sleeps == [2.0, 4.0, 8.0]
 
 
 def test_feeds_are_only_fetched_over_https():

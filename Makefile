@@ -3,7 +3,7 @@
 DB_URL      ?= postgres://drawbridge:drawbridge@127.0.0.1:5432/drawbridge?sslmode=disable
 TEST_DB_URL ?= postgres://drawbridge:drawbridge@127.0.0.1:5432/drawbridge_test?sslmode=disable
 
-.PHONY: help db db-stop run test test-integration fmt
+.PHONY: help db db-stop run test test-integration fmt image lint-ci
 
 help: ## List the available targets
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-18s %s\n", $$1, $$2}'
@@ -31,3 +31,12 @@ test-integration: ## Run every test, including the SQL against a real Postgres
 
 fmt: ## Format the Go code
 	gofmt -w .
+
+image: ## Build the API image as an OCI tarball (image.tar), as CI does
+	docker buildx build --provenance=false --sbom=false --tag drawbridge-api:local \
+		--output type=oci,dest=image.tar .
+	cd python && python3 -m drawbridge image-digest ../image.tar
+
+lint-ci: ## Lint the GitHub Actions workflow (needs actionlint and zizmor)
+	actionlint
+	zizmor .github/

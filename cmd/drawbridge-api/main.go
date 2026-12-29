@@ -7,6 +7,10 @@
 //	DRAWBRIDGE_API_TOKEN      bearer token, at least 32 characters (required)
 //	DRAWBRIDGE_ADDR           listen address (default 127.0.0.1:8080)
 //	DRAWBRIDGE_MAX_BODY_MB    largest accepted scan upload in MiB (default 64)
+//
+// "drawbridge-api healthcheck" asks a running server on this host whether it
+// is alive and exits 0 or 1. The container image has no shell or curl, so
+// its HEALTHCHECK runs the binary itself.
 package main
 
 import (
@@ -14,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -26,6 +31,14 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+		if err := healthcheck(envOr("DRAWBRIDGE_ADDR", "127.0.0.1:8080"), 3*time.Second); err != nil {
+			fmt.Fprintln(os.Stderr, "unhealthy:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	// JSON logs go to stdout; the platform collects them from there.
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	if err := run(log); err != nil {
@@ -105,6 +118,38 @@ func run(log *slog.Logger) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	return httpSrv.Shutdown(shutdownCtx)
+}
+
+// healthcheck calls /healthz on the server this host runs at addr (the
+// DRAWBRIDGE_ADDR value). A server bound to every interface ("0.0.0.0:8080"
+// or ":8080") is reached on loopback. It checks liveness, not readiness: a
+// container restarted because the database is down would still have no
+// database.
+func healthcheck(addr string, timeout time.Duration) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("DRAWBRIDGE_ADDR %q: %w", addr, err)
+	}
+	switch host {
+	case "", "0.0.0.0":
+		host = "127.0.0.1"
+	case "::":
+		host = "::1"
+	}
+	client := &http.Client{
+		Timeout: timeout,
+		// The server never redirects; following one would check something else.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Get("http://" + net.JoinHostPort(host, port) + "/healthz")
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("/healthz answered %d", resp.StatusCode)
+	}
+	return nil
 }
 
 func envOr(key, fallback string) string {

@@ -1,0 +1,384 @@
+# CI for Drawbridge: test, analyse, build, gate, and only then publish.
+#
+# The order is the point. The image is built once, as an OCI tarball, and
+# every later job checks it still has the manifest digest the build job
+# computed. Nothing is pushed to the registry until the gate has judged
+# that exact digest, and only the pushed digest is signed.
+#
+#   test ──┬── sast ───┐
+#          └── build ──┴── gate ── sign (push to main only)
+#
+# See docs/DESIGN.md, "The build pipeline", for the decisions and their
+# alternatives.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# No permissions unless a job asks for them.
+permissions: {}
+
+# A newer commit on a pull request makes the older run pointless. Runs on
+# main are never cancelled: one could be halfway through signing.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/sujith-taridalu/drawbridge
+  REPO_ASSET: github.com/Sujith-Taridalu/drawbridge
+  SONAR_ORGANIZATION: sujith-taridalu
+  SONAR_PROJECT_KEY: Sujith-Taridalu_drawbridge
+  # The gate's policy. Raising it to get a green build is a policy change,
+  # not a fix; it needs the same review as code.
+  MAX_RISK: "80"
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
+        env:
+          POSTGRES_USER: drawbridge
+          POSTGRES_PASSWORD: drawbridge
+          POSTGRES_DB: drawbridge_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U drawbridge"
+          --health-interval 2s --health-timeout 5s --health-retries 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27"
+          # One dependency is not worth a cache that a later run could
+          # restore (zizmor's cache-poisoning audit).
+          cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Go formatting and vet
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then echo "::error::not gofmt'd: $unformatted"; exit 1; fi
+          go vet ./...
+      - name: Go tests, with SQL against real Postgres
+        env:
+          DRAWBRIDGE_TEST_DSN: postgres://drawbridge:drawbridge@127.0.0.1:5432/drawbridge_test?sslmode=disable
+        run: go test -race -count=1 -coverprofile=coverage.out ./...
+
+      - name: Install Python test tools (hash-pinned)
+        run: |
+          python -m pip install --require-hashes -r python/requirements-dev.txt
+          python -m pip install --no-build-isolation --no-deps -e ./python
+      - name: Python tests
+        run: |
+          python -m coverage run --rcfile=python/pyproject.toml --source=python/drawbridge -m pytest -q python/tests
+          python -m coverage xml --rcfile=python/pyproject.toml -o coverage.xml
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage
+          path: |
+            coverage.out
+            coverage.xml
+          retention-days: 7
+          if-no-files-found: error
+
+  sast:
+    needs: test
+    # Pull requests from forks get no secrets, so there is no token to
+    # analyse with. The gate warns that Sonar results are missing.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history: SonarQube needs blame data to tell new code from old.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage
+      - name: SonarQube Cloud analysis and quality gate
+        uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          args: >-
+            -Dsonar.organization=${{ env.SONAR_ORGANIZATION }}
+            -Dsonar.projectKey=${{ env.SONAR_PROJECT_KEY }}
+      - name: Export every issue into one file
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PYTHONPATH: python
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            which=(--pull-request "$PR_NUMBER")
+          else
+            which=(--branch "$GITHUB_REF_NAME")
+          fi
+          python3 -m drawbridge sonar-export --organization "$SONAR_ORGANIZATION" \
+            --project "$SONAR_PROJECT_KEY" "${which[@]}" --output sonar.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sonar
+          path: sonar.json
+          retention-days: 7
+          if-no-files-found: error
+
+  build:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.digest.outputs.digest }}
+    env:
+      PYTHONPATH: python
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # One image manifest, no index: buildx's provenance and SBOM
+      # attestations would wrap it in an index and make "the digest"
+      # ambiguous. The SBOM is attested with cosign instead, after the gate.
+      # Results go under $RUNNER_TEMP, outside the checkout, so the
+      # repository scan does not scan them.
+      - name: Build the image as an OCI tarball
+        run: |
+          OUT="$RUNNER_TEMP/build"
+          mkdir -p "$OUT"
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+            --tag drawbridge-api:ci --output "type=oci,dest=$OUT/image.tar" .
+      - name: Record the manifest digest
+        id: digest
+        run: |
+          digest="$(python3 -m drawbridge image-digest "$RUNNER_TEMP/build/image.tar")"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Image manifest digest: $digest"
+
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: v0.77.0
+      # The vulnerability database changes daily, so the cache key is the
+      # date: the first run of the day downloads it, later runs reuse it.
+      # Caches made on a pull request are visible only to that pull request,
+      # so main only ever restores a database that main downloaded.
+      - name: Today's date for the Trivy cache key
+        id: date
+        run: echo "date=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/trivy
+          key: trivy-db-${{ steps.date.outputs.date }}
+          restore-keys: trivy-db-
+
+      # Trivy 0.77 reads an OCI layout directory, not the tarball itself.
+      - name: Scan the image, write its SBOM, scan the repository
+        run: |
+          OUT="$RUNNER_TEMP/build"
+          mkdir -p "$RUNNER_TEMP/oci"
+          tar -xf "$OUT/image.tar" -C "$RUNNER_TEMP/oci"
+          trivy image --input "$RUNNER_TEMP/oci" --scanners vuln,secret \
+            --format json --output "$OUT/trivy-image.json"
+          trivy image --input "$RUNNER_TEMP/oci" --format cyclonedx --output "$OUT/sbom.cdx.json"
+          trivy fs --scanners vuln,secret,misconfig --format json --output "$OUT/trivy-repo.json" .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build
+          path: ${{ runner.temp }}/build
+          retention-days: 7
+          if-no-files-found: error
+
+  gate:
+    needs: [test, sast, build]
+    # sast is skipped on fork pull requests; the gate still runs on the
+    # Trivy results then, and says so.
+    if: >-
+      !cancelled() && needs.test.result == 'success' && needs.build.result == 'success'
+      && (needs.sast.result == 'success' || needs.sast.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      # The digest this job judged. sign pushes nothing else.
+      digest: ${{ steps.verify.outputs.digest }}
+    services:
+      postgres:
+        image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
+        env:
+          POSTGRES_USER: drawbridge
+          POSTGRES_PASSWORD: drawbridge
+          POSTGRES_DB: drawbridge
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U drawbridge"
+          --health-interval 2s --health-timeout 5s --health-retries 15
+    env:
+      PYTHONPATH: python
+      DIGEST: ${{ needs.build.outputs.digest }}
+      SAST_RESULT: ${{ needs.sast.result }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build
+          path: ${{ runner.temp }}/build
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.sast.result == 'success'
+        with:
+          name: sonar
+          path: ${{ runner.temp }}/sonar
+
+      - name: Check the image is the one the build job made
+        id: verify
+        run: |
+          python3 -m drawbridge image-digest "$RUNNER_TEMP/build/image.tar" --expect "$DIGEST"
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+
+      # A token made here, for this job's API only. It is masked before
+      # anything can print it, and it dies with the runner.
+      - name: Generate the API token
+        run: |
+          token="$(openssl rand -hex 32)"
+          echo "::add-mask::$token"
+          echo "DRAWBRIDGE_API_TOKEN=$token" >> "$GITHUB_ENV"
+
+      # The image built above, not a fresh build: the gate tests what ships.
+      # The runner's Docker uses the classic image store, whose docker load
+      # cannot read an OCI tarball, so skopeo copies the verified tarball
+      # into the daemon. The classic store keeps no manifest, so the check
+      # is that the loaded image is the config the gated manifest names.
+      # Host networking keeps the image's loopback default; the API is
+      # reachable only from this runner.
+      - name: Start Drawbridge from the built image
+        run: |
+          tarball="$RUNNER_TEMP/build/image.tar"
+          skopeo copy "oci-archive:$tarball" docker-daemon:drawbridge-api:ci
+          config="$(skopeo inspect --raw "oci-archive:$tarball" | jq -r .config.digest)"
+          loaded="$(docker image inspect --format '{{.Id}}' drawbridge-api:ci)"
+          if [ "$loaded" != "$config" ] && [ "$loaded" != "$DIGEST" ]; then
+            echo "::error::loaded image $loaded is not config $config of manifest $DIGEST"
+            exit 1
+          fi
+          docker run --detach --name drawbridge --network host \
+            --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --env DRAWBRIDGE_API_TOKEN \
+            --env "DRAWBRIDGE_DATABASE_URL=postgres://drawbridge:drawbridge@127.0.0.1:5432/drawbridge?sslmode=disable" \
+            drawbridge-api:ci
+          for _ in $(seq 30); do
+            if curl -fsS http://127.0.0.1:8080/healthz > /dev/null; then exit 0; fi
+            sleep 1
+          done
+          docker logs drawbridge
+          exit 1
+
+      - name: Upload this run's results
+        run: |
+          key="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          python3 -m drawbridge upload "$RUNNER_TEMP/build/trivy-image.json" --source trivy \
+            --asset "$IMAGE" --digest "$DIGEST" --scanners vuln,secret --idempotency-key "trivy-image-$key"
+          python3 -m drawbridge upload "$RUNNER_TEMP/build/trivy-repo.json" --source trivy \
+            --asset "$REPO_ASSET" --scanners vuln,secret,misconfig --idempotency-key "trivy-repo-$key"
+          if [ "$SAST_RESULT" = success ]; then
+            python3 -m drawbridge upload "$RUNNER_TEMP/sonar/sonar.json" --source sonarqube \
+              --asset "$REPO_ASSET" --idempotency-key "sonar-$key"
+          else
+            echo "::warning::No SonarQube results (sast was $SAST_RESULT); gating on Trivy results only"
+          fi
+
+      # Live EPSS and KEV. If a feed is still down after the CLI's retries,
+      # this fails with exit 2 and the run is retried: the gate does not
+      # decide without the data.
+      - name: Score with EPSS and CISA KEV
+        run: python3 -m drawbridge enrich
+
+      - name: Gate
+        run: python3 -m drawbridge gate --max-risk "$MAX_RISK" --fail-on-kev --fail-on-secret
+
+      - name: API log on failure
+        if: failure()
+        run: docker logs drawbridge || true
+
+  sign:
+    needs: [build, gate]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write # push the image to ghcr.io
+      id-token: write # keyless signing: an OIDC token for Fulcio
+    env:
+      PYTHONPATH: python
+      DIGEST: ${{ needs.gate.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build
+          path: ${{ runner.temp }}/build
+
+      - name: Check the tarball is the image the gate judged
+        run: |
+          if [ -z "$DIGEST" ]; then echo "::error::the gate reported no digest"; exit 1; fi
+          python3 -m drawbridge image-digest "$RUNNER_TEMP/build/image.tar" --expect "$DIGEST"
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # --preserve-digests makes skopeo fail rather than rewrite the
+      # manifest, so the registry serves exactly the bytes that were gated.
+      - name: Push the image, keeping its digest
+        run: |
+          skopeo copy --preserve-digests "oci-archive:$RUNNER_TEMP/build/image.tar" "docker://$IMAGE:sha-$GITHUB_SHA"
+          pushed="sha256:$(skopeo inspect --raw "docker://$IMAGE:sha-$GITHUB_SHA" | sha256sum | cut -d' ' -f1)"
+          if [ "$pushed" != "$DIGEST" ]; then
+            echo "::error::registry serves $pushed, the gate judged $DIGEST"
+            exit 1
+          fi
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
+      # Signed by digest, never by tag: a tag can be moved to another image.
+      - name: Sign the image and attest its SBOM
+        run: |
+          cosign sign --yes "$IMAGE@$DIGEST"
+          cosign attest --yes --type cyclonedx --predicate "$RUNNER_TEMP/build/sbom.cdx.json" "$IMAGE@$DIGEST"
+      - name: Verify the signature and attestation as a deployer would
+        run: |
+          identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/ci.yml@$GITHUB_REF"
+          issuer=https://token.actions.githubusercontent.com
+          cosign verify --certificate-identity "$identity" --certificate-oidc-issuer "$issuer" \
+            "$IMAGE@$DIGEST" > /dev/null
+          cosign verify-attestation --type cyclonedx --certificate-identity "$identity" \
+            --certificate-oidc-issuer "$issuer" "$IMAGE@$DIGEST" > /dev/null
+          echo "Signed and verified: $IMAGE@$DIGEST" >> "$GITHUB_STEP_SUMMARY"

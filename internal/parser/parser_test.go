@@ -242,6 +242,62 @@ func TestTrivyMisconfigIDsAreCanonical(t *testing.T) {
 	}
 }
 
+// A scan of an OCI layout (the tarball CI builds, unpacked) has no
+// RepoDigests, and its ImageID is the config digest. No registry reference
+// or deploy uses that, so it must never be recorded as the image digest; the
+// uploader declares the manifest digest instead.
+func TestTrivyImageDigest(t *testing.T) {
+	const manifest = "sha256:bab19375fc908d47ff66076750ea7ee1621c55edddb65c350e479806f03f9004"
+	vuln := []string{"vuln", "secret"}
+
+	res := parseTestdata(t, "trivy", "trivy-image-oci-layout.json", Options{DeclaredAsset: "ghcr.io/acme/web", Scanners: vuln})
+	if d := res.Assets[0].Digest; d != "" {
+		t.Errorf("digest = %q, want none: the ImageID is a config digest", d)
+	}
+
+	res = parseTestdata(t, "trivy", "trivy-image-oci-layout.json",
+		Options{DeclaredAsset: "ghcr.io/acme/web", Scanners: vuln, Digest: manifest})
+	if d := res.Assets[0].Digest; d != manifest {
+		t.Errorf("digest = %q, want the declared manifest digest", d)
+	}
+
+	// A declared digest that agrees with the report's RepoDigests is fine.
+	nginx := "sha256:a484819eb60211f5299034ac80f6a681b06f89e65866ce91f356ed7c72af059c"
+	res = parseTestdata(t, "trivy", "trivy-image-nginx-1.25.json", Options{Scanners: vuln, Digest: nginx})
+	if res.Assets[0].Digest != nginx {
+		t.Errorf("digest = %q", res.Assets[0].Digest)
+	}
+}
+
+func TestTrivyImageDigestRejections(t *testing.T) {
+	cases := map[string]struct {
+		file string
+		opts Options
+	}{
+		"contradicts RepoDigests": {"trivy-image-nginx-1.25.json",
+			Options{Scanners: []string{"vuln"}, Digest: "sha256:bab19375fc908d47ff66076750ea7ee1621c55edddb65c350e479806f03f9004"}},
+		"not sha256": {"trivy-image-oci-layout.json",
+			Options{DeclaredAsset: "x", Scanners: []string{"vuln"}, Digest: "md5:abc"}},
+		"short": {"trivy-image-oci-layout.json",
+			Options{DeclaredAsset: "x", Scanners: []string{"vuln"}, Digest: "sha256:abc"}},
+		"upper case": {"trivy-image-oci-layout.json",
+			Options{DeclaredAsset: "x", Scanners: []string{"vuln"}, Digest: strings.ToUpper("sha256:bab19375fc908d47ff66076750ea7ee1621c55edddb65c350e479806f03f9004")}},
+		"not an image": {"trivy-fs-secrets.json",
+			Options{DeclaredAsset: "x", Scanners: []string{"secret"}, Digest: "sha256:bab19375fc908d47ff66076750ea7ee1621c55edddb65c350e479806f03f9004"}},
+	}
+	for name, c := range cases {
+		f, err := os.Open("testdata/" + c.file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = ParseTrivy(f, c.opts)
+		f.Close()
+		if err == nil || !strings.Contains(err.Error(), "digest") {
+			t.Errorf("%s: err = %v, want an error about the digest", name, err)
+		}
+	}
+}
+
 func TestTrivyRejectsBadInput(t *testing.T) {
 	cases := map[string]string{
 		"not json":       `<html>`,
@@ -421,12 +477,17 @@ func TestTrivyScannersAreRequiredAndChecked(t *testing.T) {
 	}
 }
 
-func TestOtherFormatsRefuseScanners(t *testing.T) {
-	if _, err := ParseNessus(strings.NewReader("<NessusClientData_v2/>"), Options{Scanners: []string{"vuln"}}); err == nil {
-		t.Error("nessus: expected an error for ?scanners=")
-	}
-	if _, err := ParseSonarQube(strings.NewReader(`{"total": 0, "issues": []}`), Options{Scanners: []string{"vuln"}}); err == nil {
-		t.Error("sonarqube: expected an error for ?scanners=")
+func TestOtherFormatsRefuseTrivyOptions(t *testing.T) {
+	for name, opts := range map[string]Options{
+		"scanners": {Scanners: []string{"vuln"}},
+		"digest":   {Digest: "sha256:bab19375fc908d47ff66076750ea7ee1621c55edddb65c350e479806f03f9004"},
+	} {
+		if _, err := ParseNessus(strings.NewReader("<NessusClientData_v2/>"), opts); err == nil {
+			t.Errorf("nessus: expected an error for %s", name)
+		}
+		if _, err := ParseSonarQube(strings.NewReader(`{"total": 0, "issues": []}`), opts); err == nil {
+			t.Errorf("sonarqube: expected an error for %s", name)
+		}
 	}
 }
 

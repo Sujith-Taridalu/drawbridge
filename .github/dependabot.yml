@@ -1,0 +1,40 @@
+# Dependabot proposes updates; nothing merges without review. Pinned SHAs
+# and digests only stay safe if someone moves them forward, and this is how
+# they move. Weekly, so updates arrive in reviewable batches, and only for
+# releases at least a week old: a hijacked package is usually caught and
+# pulled within days, before it would reach a pull request here.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # Base image digests in the Dockerfile. The Postgres service image in the
+  # workflow is not covered by any ecosystem; update it by hand.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+
+  # Test tools in python/requirements-dev.txt (pinned with hashes).
+  - package-ecosystem: pip
+    directory: /python
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
