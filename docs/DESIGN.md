@@ -638,7 +638,13 @@ RequestResponse level, in the API server's audit log (enabled in the kind
 config); a log line per decision from the webhook; the would-deny
 annotation on each pod admitted; and the warning kubectl printed. The
 end-to-end test checks the audit log. Switching back to enforce does not
-evict what was admitted meanwhile. CI has no break-glass: a KEV finding
+evict what was admitted meanwhile. A switch is a rolling restart of the
+webhook, and `gate-mode.sh` returns only when the old pods are gone, so the
+mode it prints is the mode the next pod gets; each webhook pod pauses 5
+seconds before stopping (`preStop`) so the API server never calls one that
+has already gone. Without that pause, the first admission after a switch
+timed out: denied in enforce mode, and admitted with no warning or record
+in audit mode. CI has no break-glass: a KEV finding
 blocks publishing until it is fixed, because a build can wait in a way a
 production incident cannot.
 
@@ -796,6 +802,7 @@ webhooks and the API behind them on the other.
 | Traffic between webhook and API read on the node network | NetworkPolicies limit who can connect; the client allows plain HTTP only to loopback and `*.svc` names | Plain HTTP inside the cluster. Phase 4: mutual TLS. |
 | A pod impersonates the webhook or API on the network | NetworkPolicies select pods by label | Anyone who can create pods in drawbridge-system can carry those labels (the e2e test shows it). Keep that namespace to cluster-admin; phase 4 replaces labels with workload identity. |
 | Running pods not re-evaluated | Admission judges each pod once; audit-mode admissions are marked would-deny in the audit log | A pod admitted before its image gained a KEV finding keeps running. A periodic report of running pods against current verdicts would close it. |
+| Admission during a mode switch | Webhook pods pause 5 s before stopping, so the API server never calls one that is gone; `gate-mode.sh` returns only when the old pods are deleted, so the printed mode is the mode served | Found while writing the demo: without both, a request right after a switch timed out, and in audit mode (failurePolicy Ignore) it was admitted with no warning and no would-deny record. |
 | Running image drops out of view (the current-image blind spot) | Listings default to digests scanned within the scan age; `scripts/rescan.sh` rescans what is running; the summary counts `stale_image_assets` | An image running but not rescanned disappears from the default view while its pods run. Closes when Drawbridge knows which digests are running. |
 
 ## 7. What breaks first at scale

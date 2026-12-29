@@ -349,6 +349,9 @@ Go ideas: `json.RawMessage` to decode the pod later; an interface
   signature?
 - Walk through a break-glass: who can do it, what changes, and where is
   it recorded?
+- Why does the webhook pod sleep 5 seconds before it stops, and why does
+  `gate-mode.sh` wait for the old pods to be deleted rather than for the
+  rollout to finish? What went wrong in audit mode without both?
 - How does the replay test show that a signature cannot be moved to
   another image? Why was the "twin" worth adding?
 - The NetworkPolicies key on labels. Who can defeat them, and what
