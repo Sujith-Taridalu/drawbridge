@@ -668,7 +668,9 @@ namespace could turn signature checks off there. A ValidatingAdmissionPolicy
 
 **Tests.** Policy rules are unit-tested in `internal/policy`; the SQL
 against real Postgres; the endpoints against the fake store; the webhook
-against AdmissionReview fixtures. `scripts/e2e-kind.sh` runs 27 checks on a
+against AdmissionReview fixtures, and its server over real TLS; the
+replay setup (`scripts/e2e/replay.py`) against fake registries, which is
+why CI measures its coverage with the CLI's. `scripts/e2e-kind.sh` runs 27 checks on a
 throwaway kind cluster against the real API server, policy-controller and
 Sigstore: admitted, tag, unsigned, never scanned, over policy then waived,
 KEV not waivable, break-glass and back, replay, Drawbridge down, init and

@@ -137,6 +137,51 @@ def attach(src: Registry, src_repo: str, index: dict, dst: Registry, dst_repo: s
     dst.put_manifest(dst_repo, "sha256-" + subject["digest"][7:], json.dumps(fallback).encode(), INDEX)
 
 
+def verifying_context(cafile: str) -> ssl.SSLContext:
+    """A TLS client context that trusts only the given CA.
+
+    PROTOCOL_TLS_CLIENT checks the certificate chain and the host name;
+    both are set again here so nobody has to remember the defaults.
+    """
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.verify_mode = ssl.CERT_REQUIRED
+    context.check_hostname = True
+    context.load_verify_locations(cafile=cafile)
+    return context
+
+
+def replay(src: Registry, source: str, signed_digest: str, victim_digest: str, dst: Registry, host: str) -> dict:
+    """Copy, replay and twin, as the module docstring describes. Returns the three references."""
+    index_body, _ = src.manifest(source, "sha256-" + signed_digest[7:])
+    index = json.loads(index_body)
+
+    # 1. A faithful copy: the release and its own bundles. Admitting it
+    # shows that the cluster can verify from this registry at all.
+    signed = copy_image(src, source, signed_digest, dst, "drawbridge")
+    attach(src, source, index, dst, "drawbridge", signed, rewrite=False)
+
+    # 2. Another release, carrying the first release's bundles.
+    victim = copy_image(src, source, victim_digest, dst, "victim")
+    attach(src, source, index, dst, "victim", victim, rewrite=True)
+
+    # 3. The signed release's layers under a new manifest digest.
+    body, _ = src.manifest(source, signed_digest)
+    m = json.loads(body)
+    m.setdefault("annotations", {})["dev.drawbridge.e2e/twin"] = "true"
+    twin_body = json.dumps(m, separators=(",", ":")).encode()
+    copy_blobs(src, source, dst, "twin", m)
+    twin_digest = dst.put_manifest("twin", sha256(twin_body), twin_body, m["mediaType"])
+    twin = {"mediaType": m["mediaType"], "digest": twin_digest, "size": len(twin_body)}
+    attach(src, source, index, dst, "twin", twin, rewrite=True)
+
+    return {
+        "signed": f"{host}/drawbridge@{signed['digest']}",
+        "victim": f"{host}/victim@{victim['digest']}",
+        "twin": f"{host}/twin@{twin_digest}",
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--source", required=True, help="GHCR repository, e.g. sujith-taridalu/drawbridge")
@@ -151,36 +196,8 @@ def main() -> int:
     with urllib.request.urlopen(f"https://ghcr.io/token?{q}", timeout=30) as resp:
         token = json.load(resp)["token"]
     ghcr = Registry("https://ghcr.io", token=token)
-    local = Registry(args.registry, context=ssl.create_default_context(cafile=args.ca))
-
-    index_body, _ = ghcr.manifest(args.source, "sha256-" + args.signed[7:])
-    index = json.loads(index_body)
-
-    # 1. A faithful copy: the release and its own bundles. Admitting it
-    # shows that the cluster can verify from this registry at all.
-    signed = copy_image(ghcr, args.source, args.signed, local, "drawbridge")
-    attach(ghcr, args.source, index, local, "drawbridge", signed, rewrite=False)
-
-    # 2. Another release, carrying the first release's bundles.
-    victim = copy_image(ghcr, args.source, args.victim, local, "victim")
-    attach(ghcr, args.source, index, local, "victim", victim, rewrite=True)
-
-    # 3. The signed release's layers under a new manifest digest.
-    body, _ = ghcr.manifest(args.source, args.signed)
-    m = json.loads(body)
-    m.setdefault("annotations", {})["dev.drawbridge.e2e/twin"] = "true"
-    twin_body = json.dumps(m, separators=(",", ":")).encode()
-    copy_blobs(ghcr, args.source, local, "twin", m)
-    twin_digest = local.put_manifest("twin", sha256(twin_body), twin_body, m["mediaType"])
-    twin = {"mediaType": m["mediaType"], "digest": twin_digest, "size": len(twin_body)}
-    attach(ghcr, args.source, index, local, "twin", twin, rewrite=True)
-
-    host = args.cluster_host
-    json.dump({
-        "signed": f"{host}/drawbridge@{signed['digest']}",
-        "victim": f"{host}/victim@{victim['digest']}",
-        "twin": f"{host}/twin@{twin_digest}",
-    }, sys.stdout)
+    local = Registry(args.registry, context=verifying_context(args.ca))
+    json.dump(replay(ghcr, args.source, args.signed, args.victim, local, args.cluster_host), sys.stdout)
     print()
     return 0
 
