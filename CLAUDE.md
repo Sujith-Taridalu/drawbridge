@@ -22,16 +22,21 @@ That shapes how you work:
 
 ```
 cmd/drawbridge-api/     server binary: configuration, startup, shutdown
+cmd/drawbridge-webhook/ admission webhook binary
 internal/finding/       normalized finding model and fingerprint
 internal/parser/        one file per scanner format
 internal/store/         Postgres: migrations and all SQL
 internal/api/           HTTP routes, middleware, validation
+internal/policy/        the gate's rules, shared by CI and the deploy gate
+internal/admission/     admission webhook logic (an API client)
+deploy/kind/            kind cluster, Drawbridge manifests, admission policies
+policy/                 waivers.json: the reviewed list of accepted risks
 python/drawbridge/      CLI, API client, threat feeds, risk scoring
 samples/                example reports and feed snapshots
 docs/                   DESIGN.md (decisions, threat model), WALKTHROUGH.md,
                         INTERVIEW_QUESTIONS.md
 .github/workflows/      CI: test, sast, build, gate, sign
-Dockerfile              the API image (distroless, non-root)
+Dockerfile              the image: API and webhook (distroless, non-root)
 ```
 
 ## Commands
@@ -42,6 +47,8 @@ make run                # run the API; needs DRAWBRIDGE_API_TOKEN (32+ chars)
 make test               # Go and Python tests that need no database
 make test-integration   # everything, including SQL against real Postgres
 ./scripts/demo.sh       # end-to-end lifecycle demo; needs the API running
+make gate-up            # the deploy gate on a local kind cluster
+make e2e-kind           # deploy gate end-to-end test on a throwaway cluster
 ```
 
 ## Rules
@@ -79,8 +86,10 @@ make test-integration   # everything, including SQL against real Postgres
 
 1. Core: ingest, lifecycle, prioritizer, API, CLI. **Done.**
 2. Pipeline: container image, CI with Trivy and SonarQube, SBOM, signing.
+   **Done.**
 3. Deploy gate: Kubernetes admission webhook that blocks images that are
-   unsigned, unscanned or over policy.
+   unsigned, unscanned or over policy. **Built on kind.** Next: multi-arch
+   release image, in-cluster rescans, Drawbridge knowing running digests.
 4. Zero Trust: SPIFFE/SPIRE identities and mutual TLS; remove the token.
    Revisit the accepted SonarQube finding go:S5332 (plain-HTTP health
    check): move the health check to TLS and remove the acceptance.

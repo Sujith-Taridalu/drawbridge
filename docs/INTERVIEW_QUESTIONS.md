@@ -112,3 +112,27 @@ no longer claims how GHCR package visibility is set; it says how to check.
 5. GitHub's docs say a linked package inherits permissions but not
    visibility, yet the package was public. How did you find out, and why
    does the README tell people to check instead of stating a rule?
+
+## Task: phase 3, the deploy gate
+
+Added: a Kubernetes deploy gate on kind. One policy package in the API
+judges both CI (`GET /v1/verdict`) and image digests (`POST /v1/verdicts`);
+a thin admission webhook refuses tags and asks the API; sigstore
+policy-controller checks signatures; waivers come from one reviewed file;
+audit mode is the recorded break-glass; a 27-check kind e2e includes a
+signature replay test.
+
+1. Why are there two admission webhooks instead of one, and what does
+   running them in parallel cost the person deploying?
+2. policy-controller could not verify our signatures, so the policy
+   requires attestations. Explain why that is equivalent, and how you
+   proved a bundle cannot be replayed onto another image.
+3. The gate fails closed. Drawbridge's database goes down at 3 a.m. during
+   an incident: what stops working, what keeps working, and what does the
+   on-call engineer do?
+4. A KEV finding has no fix and the image must run. Walk through the
+   break-glass: who can do it, what it changes, and every record it
+   leaves. Why does CI have no equivalent?
+5. Waivers live in a file in this repository, which has one maintainer
+   and no required approvals. What actually protects that file today, and
+   what would you change for a team?
