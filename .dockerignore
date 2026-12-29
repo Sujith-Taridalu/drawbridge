@@ -1,0 +1,9 @@
+# An allowlist: only what the build needs enters the build context, so the
+# venv, scan reports, local secrets and .git never reach the builder.
+*
+!go.mod
+!go.sum
+!cmd/
+!internal/
+**/*_test.go
+**/testdata
