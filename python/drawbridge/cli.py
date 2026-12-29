@@ -153,7 +153,11 @@ def build_parser() -> argparse.ArgumentParser:
     upload.add_argument("file", help="report file as the scanner wrote it")
     upload.add_argument("--source", required=True, choices=["trivy", "sonarqube", "nessus"])
     upload.add_argument("--idempotency-key", help="unique ID for this upload, such as a CI run ID; makes retries safe")
-    upload.add_argument("--asset", help="name of the scanned asset, for reports that do not include it")
+    upload.add_argument(
+        "--asset",
+        help="name of the scanned asset, for reports that do not name it usefully "
+        "(a clean SonarQube export, or trivy fs/config of a relative path such as .)",
+    )
     upload.set_defaults(func=cmd_upload)
 
     enrich = sub.add_parser("enrich", help="score open findings with EPSS and CISA KEV data")

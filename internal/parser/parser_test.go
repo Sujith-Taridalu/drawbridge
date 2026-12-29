@@ -153,6 +153,70 @@ func TestTrivyRealImageReport(t *testing.T) {
 	}
 }
 
+// A filesystem or config scan of "." names the scanned path ".", which is
+// the same for every directory. Used as the asset name, a clean scan of one
+// project would resolve another project's findings. The uploader must name
+// the asset instead.
+func TestTrivyRelativePathNeedsDeclaredAsset(t *testing.T) {
+	for _, file := range []string{"trivy-fs-secrets.json", "trivy-config.json"} {
+		f, err := os.Open("testdata/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = ParseTrivy(f, Options{})
+		f.Close()
+		if err == nil || !strings.Contains(err.Error(), "?asset=") {
+			t.Errorf("%s: err = %v, want a request to name the asset", file, err)
+		}
+	}
+}
+
+// TestTrivyRealSecretScan parses trimmed output of a real `trivy fs .` over
+// a throwaway directory holding a fake AWS key.
+func TestTrivyRealSecretScan(t *testing.T) {
+	res := parseTestdata(t, "trivy", "trivy-fs-secrets.json", Options{DeclaredAsset: "github.com/acme/web"})
+
+	if len(res.Assets) != 1 || res.Assets[0] != (finding.Asset{Type: finding.AssetFilesystem, Name: "github.com/acme/web"}) {
+		t.Fatalf("assets = %+v, want the declared name", res.Assets)
+	}
+	if len(res.Findings) != 2 {
+		t.Fatalf("findings = %d, want 2", len(res.Findings))
+	}
+	got := byVulnID(res.Findings)
+	id := got["SECRET-aws-access-key-id"]
+	if id.Kind != finding.KindSecret || id.Severity != finding.Critical ||
+		id.Component != "app/settings.py" || id.Location != "line 3" || id.Asset != "github.com/acme/web" {
+		t.Errorf("access key finding = %+v", id)
+	}
+	if got["SECRET-aws-secret-access-key"].Location != "line 4" {
+		t.Errorf("secret key finding = %+v", got["SECRET-aws-secret-access-key"])
+	}
+	for _, f := range res.Findings {
+		if strings.Contains(f.Title+f.Description, "*") {
+			t.Errorf("%s: the matched secret text must never reach a finding", f.VulnID)
+		}
+	}
+}
+
+// TestTrivyRealConfigScan parses trimmed output of a real `trivy config .`.
+// Trivy 0.77 writes IDs such as DS-0002 and no AVDID field.
+func TestTrivyRealConfigScan(t *testing.T) {
+	res := parseTestdata(t, "trivy", "trivy-config.json", Options{DeclaredAsset: "github.com/acme/web"})
+
+	if len(res.Findings) != 3 {
+		t.Fatalf("findings = %d, want 3", len(res.Findings))
+	}
+	got := byVulnID(res.Findings)
+	root := got["DS-0002"]
+	if root.Kind != finding.KindMisconfig || root.Component != "Dockerfile" || root.Severity != finding.High ||
+		root.Title != "Image user should not be 'root'" {
+		t.Errorf("DS-0002 = %+v", root)
+	}
+	if priv := got["KSV-0017"]; priv.Component != "k8s/deploy.yaml" || priv.Severity != finding.High {
+		t.Errorf("KSV-0017 = %+v", priv)
+	}
+}
+
 func TestTrivyRejectsBadInput(t *testing.T) {
 	cases := map[string]string{
 		"not json":       `<html>`,

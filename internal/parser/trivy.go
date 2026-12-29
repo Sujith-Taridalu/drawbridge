@@ -56,7 +56,7 @@ type trivyReport struct {
 }
 
 // ParseTrivy reads a Trivy JSON report for an image, filesystem or repository.
-func ParseTrivy(r io.Reader, _ Options) (finding.ScanResult, error) {
+func ParseTrivy(r io.Reader, opts Options) (finding.ScanResult, error) {
 	var rep trivyReport
 	if err := json.NewDecoder(r).Decode(&rep); err != nil {
 		return finding.ScanResult{}, fmt.Errorf("trivy: invalid JSON: %w", err)
@@ -69,6 +69,20 @@ func ParseTrivy(r io.Reader, _ Options) (finding.ScanResult, error) {
 	}
 
 	asset := finding.Asset{Type: trivyAssetType(rep.ArtifactType), Name: rep.ArtifactName}
+	// The uploader's name wins when given: it is how a CI job says "this
+	// checkout is github.com/acme/web" when Trivy only saw a path.
+	//
+	// Without one, a filesystem scan must name something stable. For
+	// `trivy fs .` the ArtifactName is ".", the same for every project. As
+	// an asset name it would let a clean scan of one project resolve another
+	// project's findings, so refuse rather than guess.
+	if opts.DeclaredAsset != "" {
+		asset.Name = opts.DeclaredAsset
+	} else if asset.Type != finding.AssetImage && isRelativePath(asset.Name) {
+		return finding.ScanResult{}, fmt.Errorf(
+			"trivy: the report names the scanned path %q, which does not identify a project; "+
+				"pass ?asset=<name> (drawbridge upload --asset) to name it", asset.Name)
+	}
 	// Prefer the registry digest (repo@sha256:...) over the local image ID:
 	// the registry digest is what a deploy references.
 	if len(rep.Metadata.RepoDigests) > 0 {
@@ -145,6 +159,13 @@ func ParseTrivy(r io.Reader, _ Options) (finding.ScanResult, error) {
 		}
 	}
 	return out, nil
+}
+
+// isRelativePath reports whether a filesystem artifact name is a path
+// relative to wherever Trivy ran. Absolute paths and repository URLs are
+// stable enough to identify a project; "." and "src/app" are not.
+func isRelativePath(name string) bool {
+	return !strings.HasPrefix(name, "/") && !strings.Contains(name, "://")
 }
 
 func trivyAssetType(t string) finding.AssetType {
