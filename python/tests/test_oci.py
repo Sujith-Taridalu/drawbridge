@@ -6,7 +6,7 @@ import tarfile
 import pytest
 
 from drawbridge import cli
-from drawbridge.oci import OCIError, manifest_digest
+from drawbridge.oci import OCIError, label_sbom, manifest_digest
 
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 
@@ -68,6 +68,58 @@ def test_refuses_something_that_is_not_a_layout(tmp_path):
         pass
     with pytest.raises(OCIError):
         manifest_digest(str(path))
+
+
+DIGEST = "sha256:" + "ab" * 32
+
+
+def _sbom(name="/home/runner/work/_temp/oci", type="container"):
+    """The shape Trivy writes for trivy image --input DIR --format cyclonedx."""
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.7",
+        "metadata": {"component": {"bom-ref": "root", "type": type, "name": name,
+                                   "properties": [{"name": "aquasecurity:trivy:DiffID", "value": "sha256:1"}]}},
+        "components": [{"bom-ref": "c1", "type": "library", "name": "tzdata"}],
+    }
+
+
+def test_sbom_names_the_image_by_repository_and_digest():
+    sbom = label_sbom(_sbom(), "ghcr.io/acme/web", DIGEST)
+    root = sbom["metadata"]["component"]
+    assert root["name"] == "ghcr.io/acme/web"
+    assert root["version"] == DIGEST
+    # purl spec, oci type: name is the last path segment, version the digest,
+    # registry location in repository_url; all percent-encoded.
+    assert root["purl"] == "pkg:oci/web@sha256%3A" + "ab" * 32 + "?repository_url=ghcr.io%2Facme%2Fweb"
+    # Everything else Trivy wrote is kept.
+    assert root["bom-ref"] == "root" and root["properties"][0]["value"] == "sha256:1"
+    assert sbom["components"] == _sbom()["components"]
+
+
+@pytest.mark.parametrize("image", ["ghcr.io/acme/web:1.0", "ghcr.io/acme/web@" + DIGEST, "GHCR.io/Acme/Web", "web", ""])
+def test_sbom_label_refuses_anything_but_a_plain_repository(image):
+    with pytest.raises(OCIError, match="repository"):
+        label_sbom(_sbom(), image, DIGEST)
+
+
+def test_sbom_label_refuses_a_bad_digest():
+    with pytest.raises(OCIError, match="digest"):
+        label_sbom(_sbom(), "ghcr.io/acme/web", "sha256:abc")
+
+
+@pytest.mark.parametrize("sbom", [{}, {"metadata": {}}, _sbom(type="application")])
+def test_sbom_label_refuses_an_sbom_that_does_not_describe_an_image(sbom):
+    with pytest.raises(OCIError):
+        label_sbom(sbom, "ghcr.io/acme/web", DIGEST)
+
+
+def test_cli_labels_the_sbom_in_place(tmp_path):
+    path = tmp_path / "sbom.cdx.json"
+    path.write_text(json.dumps(_sbom()))
+    assert cli.main(["sbom-label", str(path), "--image", "ghcr.io/acme/web", "--digest", DIGEST]) == 0
+    assert json.loads(path.read_text())["metadata"]["component"]["name"] == "ghcr.io/acme/web"
+    assert cli.main(["sbom-label", str(path), "--image", "ghcr.io/acme/web:1", "--digest", DIGEST]) == 2
 
 
 def test_cli_prints_and_checks_the_digest(tmp_path, capsys):

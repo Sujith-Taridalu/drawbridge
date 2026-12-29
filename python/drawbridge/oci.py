@@ -15,12 +15,16 @@ import hashlib
 import json
 import re
 import tarfile
+import urllib.parse
 
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 _IMAGE_MANIFESTS = {
     "application/vnd.oci.image.manifest.v1+json",
     "application/vnd.docker.distribution.manifest.v2+json",
 }
+# A repository reference without a tag or digest, lower case as registries
+# require: registry host (optional port), then one or more path segments.
+_REPOSITORY = re.compile(r"^[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9]+([._-][a-z0-9]+)*)+$")
 _MAX_INDEX_BYTES = 1 << 20
 _MAX_MANIFEST_BYTES = 4 << 20
 
@@ -71,3 +75,29 @@ def manifest_digest(path: str) -> str:
     if "sha256:" + hashlib.sha256(blob).hexdigest() != digest:
         raise OCIError("the manifest blob does not match its digest; the layout has been altered")
     return digest
+
+
+def label_sbom(sbom: dict, repository: str, digest: str) -> dict:
+    """Name the image an SBOM describes by its repository and manifest digest.
+
+    Trivy names the image after the path it was given, which in CI is a
+    temporary directory on the runner. A reader of the SBOM, or of its
+    attestation, should see which image it describes. The package URL ties
+    the document itself to the digest; the attestation's subject already
+    does, but only for someone who checks the envelope.
+    """
+    if not _REPOSITORY.match(repository):
+        raise OCIError(f"{repository!r} is not a lower-case repository reference without a tag or digest")
+    if not _DIGEST.match(digest):
+        raise OCIError(f"digest {digest!r} is not sha256 with 64 lower-case hex digits")
+    root = (sbom.get("metadata") or {}).get("component") if isinstance(sbom, dict) else None
+    if not isinstance(root, dict) or root.get("type") != "container":
+        raise OCIError("the SBOM's metadata.component is not a container image")
+    # purl spec, oci type: no namespace; the name is the last path segment;
+    # the version is the digest; the registry location is repository_url.
+    name = repository.rsplit("/", 1)[1]
+    root["name"] = repository
+    root["version"] = digest
+    root["purl"] = (f"pkg:oci/{name}@{urllib.parse.quote(digest, safe='')}"
+                    f"?repository_url={urllib.parse.quote(repository, safe='')}")
+    return sbom
