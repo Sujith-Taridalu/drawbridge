@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Sujith-Taridalu/drawbridge/internal/policy"
 	"github.com/Sujith-Taridalu/drawbridge/internal/store"
 )
 
@@ -32,6 +33,15 @@ type fakeStore struct {
 	duplicate   bool
 	err         error
 	panicOnList bool
+
+	summarySince *time.Time
+	open         []policy.Finding
+	evidence     map[string]policy.ImageEvidence
+	askedFor     []string
+	waivers      []policy.Waiver
+	created      *store.WaiverInput
+	synced       []store.WaiverInput
+	syncErr      error
 }
 
 func (f *fakeStore) Ping(context.Context) error { return f.err }
@@ -62,8 +72,41 @@ func (f *fakeStore) ApplyEnrichment(_ context.Context, items []store.Enrichment,
 	return len(items), f.err
 }
 
-func (f *fakeStore) Summary(context.Context, time.Time, *time.Time) (store.Summary, error) {
+func (f *fakeStore) Summary(_ context.Context, _ time.Time, since *time.Time) (store.Summary, error) {
+	f.summarySince = since
 	return store.Summary{Open: 3}, f.err
+}
+
+func (f *fakeStore) OpenFindings(context.Context) ([]policy.Finding, error) { return f.open, f.err }
+
+func (f *fakeStore) ImageEvidence(_ context.Context, digests []string) (map[string]policy.ImageEvidence, error) {
+	f.askedFor = digests
+	return f.evidence, f.err
+}
+
+func (f *fakeStore) ActiveWaivers(context.Context, time.Time) ([]policy.Waiver, error) {
+	return f.waivers, f.err
+}
+
+func (f *fakeStore) ListWaivers(context.Context, bool, time.Time) ([]store.StoredWaiver, error) {
+	return []store.StoredWaiver{}, f.err
+}
+
+func (f *fakeStore) CreateWaiver(_ context.Context, in store.WaiverInput, now time.Time) (store.StoredWaiver, error) {
+	f.created = &in
+	return store.StoredWaiver{ID: 1, WaiverInput: in, Source: "api", CreatedAt: now, Active: true}, f.err
+}
+
+func (f *fakeStore) RevokeWaiver(_ context.Context, id int64, now time.Time) (store.StoredWaiver, error) {
+	if id != 1 {
+		return store.StoredWaiver{}, store.ErrNotFound
+	}
+	return store.StoredWaiver{ID: 1, RevokedAt: &now}, f.err
+}
+
+func (f *fakeStore) SyncWaiverFile(_ context.Context, in []store.WaiverInput, _ time.Time) (store.WaiverSync, error) {
+	f.synced = in
+	return store.WaiverSync{Created: len(in)}, f.syncErr
 }
 
 func newTestServer(t *testing.T, st *fakeStore, maxBody int64) http.Handler {
