@@ -56,9 +56,15 @@ drawbridge enrich --kev-file samples/feeds/kev-sample.json --epss-file samples/f
 step "6. The work queue, riskiest first"
 drawbridge findings
 
-step "7. The image is rebuilt with patches and scanned again"
+step "7. The image is rebuilt with patches: a new digest, so a new release"
 drawbridge upload --source trivy samples/trivy-nginx-rebuilt.json --scanners vuln,misconfig,secret \
   --idempotency-key "$run_id-rebuilt"
+drawbridge findings --asset "registry.example.com/web/nginx@sha256:$(printf 'b%.0s' $(seq 64))"
+# Images are tracked by digest. Scanning the new release does not resolve
+# the old one's findings: nothing in the old image was fixed, and it may
+# still be running. They leave the default view once the old digest has
+# not been scanned for 7 days (drawbridge findings --include-stale).
 
-step "8. Four findings are resolved without anyone closing a ticket"
+step "8. The hard-coded password is fixed: resolved without anyone closing a ticket"
+drawbridge upload --source sonarqube samples/sonarqube-issues-fixed.json
 drawbridge summary
