@@ -250,6 +250,55 @@ func TestGateRoutesNeedTheToken(t *testing.T) {
 	}
 }
 
+func TestListWaivers(t *testing.T) {
+	h := gateServer(t, &fakeStore{})
+	for _, target := range []string{"/v1/waivers", "/v1/waivers?all=true"} {
+		rec := do(h, "GET", target, nil)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"waivers"`) {
+			t.Errorf("%s: status = %d, body = %s", target, rec.Code, rec.Body)
+		}
+	}
+	if rec := do(h, "GET", "/v1/waivers?all=maybe", nil); rec.Code != http.StatusBadRequest {
+		t.Errorf("?all=maybe: status = %d", rec.Code)
+	}
+}
+
+func TestWaiverRoutesHideStoreErrors(t *testing.T) {
+	st := &fakeStore{err: errors.New("pq: connection refused"), syncErr: errors.New("pq: connection refused")}
+	h := gateServer(t, st)
+	file := `{"waivers": [` + waiverJSON(func(w map[string]any) {
+		w["key"] = "W-1"
+		w["granted"] = gateNow.AddDate(0, 0, -1).Format(time.RFC3339)
+	}) + `]}`
+	for _, c := range []struct{ method, target, body string }{
+		{"GET", "/v1/waivers", ""},
+		{"POST", "/v1/waivers", waiverJSON(nil)},
+		{"POST", "/v1/waivers/1/revoke", ""},
+		{"PUT", "/v1/waivers/file", file},
+	} {
+		rec := do(h, c.method, c.target, strings.NewReader(c.body))
+		if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "pq:") {
+			t.Errorf("%s %s: status = %d, body = %s", c.method, c.target, rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestWaiverFileLimits(t *testing.T) {
+	h := gateServer(t, &fakeStore{})
+	big := `{"waivers": [], "pad": "` + strings.Repeat("a", maxWaiverFileBody) + `"}`
+	if rec := do(h, "PUT", "/v1/waivers/file", strings.NewReader(big)); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("oversized file: status = %d", rec.Code)
+	}
+	entries := make([]string, maxWaiverFileEntries+1)
+	for i := range entries {
+		entries[i] = fmt.Sprintf(`{"key": "W-%d"}`, i)
+	}
+	rec := do(h, "PUT", "/v1/waivers/file", strings.NewReader(`{"waivers": [`+strings.Join(entries, ",")+`]}`))
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("too many entries: status = %d", rec.Code)
+	}
+}
+
 func TestNewRejectsABadPolicy(t *testing.T) {
 	if _, err := New(&fakeStore{}, Config{Token: testToken, Policy: policy.Policy{MaxRisk: 80}}); err == nil {
 		t.Error("a policy with no scan age was accepted")

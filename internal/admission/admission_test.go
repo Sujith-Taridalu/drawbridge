@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -239,6 +241,59 @@ func TestTooManyImages(t *testing.T) {
 	src := &fakeVerdicts{}
 	if d := Decide(context.Background(), req, src, Enforce); d.Response.Allowed || len(src.asked) != 0 {
 		t.Fatalf("decision = %+v, asked %d times", d.Response, len(src.asked))
+	}
+}
+
+func TestTruncateKeepsRunesWhole(t *testing.T) {
+	if got := truncate("short", 10); got != "short" {
+		t.Errorf("truncate(short) = %q", got)
+	}
+	got := truncate(strings.Repeat("é", 10), 9) // 2 bytes each
+	if len(got) > 9 || !strings.HasSuffix(got, "…") || !utf8.ValidString(got) {
+		t.Errorf("truncate = %q (%d bytes)", got, len(got))
+	}
+	if short("sha256:abc") != "sha256:abc" {
+		t.Error("short changed a short digest")
+	}
+}
+
+func TestLongDenialsAreCut(t *testing.T) {
+	src := &fakeVerdicts{verdicts: map[string]Verdict{
+		d1: {Digest: d1, Reasons: []string{strings.Repeat("x", 5000)}},
+		d2: {Digest: d2, Allowed: true},
+	}}
+	d := Decide(context.Background(), fixture(t, "pod-create.json"), src, Enforce)
+	if d.Response.Allowed || len(d.Response.Status.Message) > maxMessageLen {
+		t.Errorf("message of %d bytes", len(d.Response.Status.Message))
+	}
+
+	// Fifteen tagged images: ten warnings and a count of the rest.
+	var cs []map[string]string
+	for i := 0; i < 15; i++ {
+		cs = append(cs, map[string]string{"image": fmt.Sprintf("busybox:1.%d", i)})
+	}
+	req := fixture(t, "pod-create.json")
+	req.Object, _ = json.Marshal(map[string]any{"spec": map[string]any{"containers": cs}})
+	d = Decide(context.Background(), req, src, Audit)
+	if len(d.Response.Warnings) != maxWarnings+1 || !strings.Contains(d.Response.Warnings[maxWarnings], "and 5 more") {
+		t.Errorf("warnings = %d: %q", len(d.Response.Warnings), d.Response.Warnings)
+	}
+}
+
+func TestAPIClientBadAnswers(t *testing.T) {
+	for name, h := range map[string]http.HandlerFunc{
+		"not JSON":       func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "<html>") },
+		"500 plain text": func(w http.ResponseWriter, r *http.Request) { http.Error(w, "boom", 500) },
+	} {
+		srv := httptest.NewServer(h)
+		c, _ := NewAPIClient(srv.URL, token, time.Second)
+		if _, err := c.Verdicts(context.Background(), []string{d1}); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+		srv.Close()
+	}
+	if !plainHTTPAllowed("localhost") || plainHTTPAllowed("10.0.0.1") || !plainHTTPAllowed("::1") {
+		t.Error("plainHTTPAllowed")
 	}
 }
 

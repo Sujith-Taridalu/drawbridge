@@ -150,6 +150,27 @@ def test_waive_sends_the_waiver(api, capsys):
     assert "bypass review" in capsys.readouterr().out
 
 
+def test_waivers_lists_state(api, capsys):
+    base = {"repository": "ghcr.io/acme/web", "vuln_id": "CVE-2026-0001", "component": "openssl", "owner": "sujith",
+            "expires": "2027-01-28T00:00:00Z"}
+    _API.responses[("GET", "/v1/waivers")] = (200, {"waivers": [
+        {**base, "id": 1, "key": "W-0001", "active": True},
+        {**base, "id": 2, "active": False, "revoked_at": "2026-12-28T00:00:00Z"},
+        {**base, "id": 3, "active": False, "component": ""},
+    ]})
+    assert run(api, "waivers", "--all") == 0
+    out = capsys.readouterr().out
+    assert "W-0001" in out and "active" in out and "revoked" in out and "expired" in out and "3 waivers" in out
+    assert "all=true" in _API.requests[-1][1]
+
+
+def test_revoke_reminds_to_edit_the_file(api, capsys):
+    _API.responses[("POST", "/v1/waivers/7/revoke")] = (200, {"id": 7, "key": "W-0007"})
+    assert run(api, "revoke", "7") == 0
+    out = capsys.readouterr().out
+    assert "waiver 7 revoked" in out and "remove W-0007 from policy/waivers.json" in out
+
+
 def test_findings_and_summary_can_include_stale_images(api):
     _API.responses[("GET", "/v1/findings")] = (200, {"findings": [], "total": 0})
     _API.responses[("GET", "/v1/summary")] = (200, {"open": 0, "open_by_severity": {}, "open_kev": 0, "overdue": 0,
