@@ -1,0 +1,41 @@
+# Interview questions
+
+Questions about the code, logged after each task, newest last. Answer them
+out loud without looking; `docs/WALKTHROUGH.md` says where to read.
+
+## Task: verify phase 1 against real scanner output
+
+Fixed: CVSS v2 fallback in the Trivy parser, and Trivy reports that name
+only a relative path (`.`) are refused unless the uploader names the asset.
+
+1. Why didn't the hand-written samples catch either bug, and what does
+   that say about testing parsers?
+2. Without the v2 fallback, what would the risk formula do with
+   CVE-2011-3389?
+3. Why refuse an upload of `.` instead of naming the asset after the
+   absolute path or the commit?
+4. Why is a name given with `--asset` trusted as is, while Trivy's own name
+   is checked?
+5. Walk through how a `trivy config` upload ended up marking a leaked
+   secret as fixed. Which tables and rows changed?
+
+## Task: scan coverage, misconfiguration IDs, demo guard
+
+Fixed: resolution is limited to the kinds of finding a scan covered, Trivy
+uploads declare their scanners, misconfiguration IDs are the same across
+Trivy versions, and the demo refuses a database already in use.
+
+1. Trivy's report does not say which scanners ran. Why not infer it from
+   the results, and why not default to `vuln,secret` when nothing is
+   declared?
+2. Trace `trivy fs` (a vulnerability and a secret), then `trivy config`,
+   then `trivy fs` with the secret removed. What happens to `findings` and
+   `sightings` at each step?
+3. The API refuses a report holding a kind it did not declare, but cannot
+   catch a scan that declares more than it ran. Why the asymmetry, and what
+   in later phases limits the damage?
+4. Why is coverage added in a new migration rather than in
+   `001_init.sql`, and why do old scan rows get an empty list instead of a
+   backfilled value?
+5. Why does a changed misconfiguration ID matter to the lifecycle, and why
+   drop the `AVD-` prefix rather than reformat `DS002` into `DS-0002`?

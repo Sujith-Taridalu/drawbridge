@@ -84,6 +84,23 @@ Read `testdata/README.md`, then the `TestTrivyReal...` tests in
 - Trivy masks secrets in its JSON. Why does the parser still leave the
   `Match` and `Code` fields out of its struct?
 
+### 2b. Coverage: what a scan looked for
+
+Read `ScanResult.Covered` in `finding.go`, `trivyCoverage` and
+`refuseScanners` in the parser package, the coverage checks at the top of
+`prepareScan` in `internal/api/handlers.go`, and
+`TestResolutionIsLimitedToCoveredKinds` in `postgres_test.go`.
+
+- Why does SonarQube's coverage come from the parser, while Trivy's has to
+  come from the uploader?
+- Why is a missing `?scanners=` an error rather than defaulting to
+  trivy's own default of `vuln,secret`?
+- A report holds a secret but `?scanners=misconfig`. Why refuse it rather
+  than ingest it with coverage widened to include secrets?
+- Which mistake in `?scanners=` can the API not detect, and why not?
+- Why do Nessus and SonarQube refuse `?scanners=` instead of ignoring it?
+- Why is `license` accepted and then ignored?
+
 ### 3. `internal/store/migrations/001_init.sql`: the schema
 
 Read the SQL before the Go that uses it.
@@ -95,6 +112,11 @@ Read the SQL before the Go that uses it.
   serves "which assets have CVE-2023-4911"?
 - The `CHECK` constraints repeat validation the Go code already does. Why
   have both?
+- `002_scan_coverage.sql` adds a column instead of editing `001_init.sql`.
+  What would go wrong on a database that had already run 001 if 001 were
+  edited?
+- Scans from before 002 get `covered = '{}'`. Why an empty list rather
+  than a guess such as every kind?
 
 ### 4. `internal/store/postgres.go`: the core logic
 
@@ -118,6 +140,11 @@ statements, `sql.NullFloat64` for nullable columns, small interfaces
 - The demo prints "scan 1" and then "scan 3". Where did 2 go?
 - A scan with 50,000 findings: how many statements run? How would you cut
   that down?
+- Both resolution statements now end in `f.kind = ANY(...)`. Trace
+  `trivy fs`, then `trivy config`, then `trivy fs` without the leaked
+  key: which `sightings` rows are deleted at each step?
+- Why does `IngestScan` refuse an input with no coverage, when
+  `prepareScan` already checks for it?
 
 ### 5. `internal/store/postgres_test.go`: proof that it works
 
@@ -176,6 +203,9 @@ Order: `scoring.py`, `feeds.py`, `enrich.py`, `client.py`, `cli.py`.
 - Why is the API token not a command-line flag?
 - What information does Drawbridge send to FIRST when it asks for EPSS
   scores? Is that a concern, and what is the alternative?
+- `scripts/demo.sh` refuses a database that already has findings. Why is
+  that a guard against mistakes and not a security control? How does
+  `tests/test_demo.py` test a shell script?
 
 ## System design practice
 

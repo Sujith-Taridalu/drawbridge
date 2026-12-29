@@ -7,7 +7,9 @@ phases) decides what is allowed to ship.
 **Status: phase 1 of 6.** The findings service, risk prioritizer and CLI are
 built and tested. The Trivy parser has been checked against real Trivy 0.77
 output (image, filesystem and config scans) and the prioritizer against the
-live EPSS and KEV feeds. The Nessus parser has not yet been checked against
+live EPSS and KEV feeds. A scan resolves only the kinds of finding it looked
+for, so separate Trivy filesystem and config scans of one project can be
+uploaded under one name. The Nessus parser has not yet been checked against
 a real export. The deploy gate, workload identity and the rest are on the
 [roadmap](#roadmap).
 
@@ -56,7 +58,9 @@ pip install -e ./python
 ```
 
 Then run the demo, which walks through the whole lifecycle with the sample
-reports in `samples/`:
+reports in `samples/`. It needs an empty database: its scoring step uses
+offline sample feeds and would overwrite real scores, so it refuses a
+database that already has findings unless given `--force`.
 
 ```sh
 ./scripts/demo.sh
@@ -77,12 +81,21 @@ ID  RISK  SEV       KEV  EPSS   DUE   VULNERABILITY             COMPONENT      A
 With your own scanners:
 
 ```sh
+# Trivy's report does not record which scanners ran, so every Trivy upload
+# says so with --scanners: the same value as trivy's own --scanners flag
+# (its default for image and fs scans is vuln,secret).
 trivy image --format json -o report.json nginx:1.25
-drawbridge upload --source trivy report.json --idempotency-key "$CI_RUN_ID"
+drawbridge upload --source trivy --scanners vuln,secret report.json --idempotency-key "$CI_RUN_ID"
 
 # A filesystem scan of "." does not say which project it was, so name it.
 trivy fs --format json -o report-fs.json .
-drawbridge upload --source trivy report-fs.json --asset github.com/acme/web
+drawbridge upload --source trivy --scanners vuln,secret report-fs.json --asset github.com/acme/web
+
+# trivy config looks only for misconfigurations. Declared as such, it can
+# share the asset name with the fs scan without resolving its findings.
+trivy config --format json -o report-config.json .
+drawbridge upload --source trivy --scanners misconfig report-config.json --asset github.com/acme/web
+
 drawbridge enrich          # fetches live EPSS and KEV data
 drawbridge findings --min-risk 80
 ```
@@ -93,7 +106,7 @@ All `/v1` routes need `Authorization: Bearer <token>`.
 
 | Route | Purpose |
 |---|---|
-| `POST /v1/scans?source=trivy\|sonarqube\|nessus` | Upload a raw report. Optional `Idempotency-Key` header makes retries safe. `asset=` names the scanned asset for reports that do not: required for a clean SonarQube export and for `trivy fs` or `trivy config` of a relative path such as `.`. |
+| `POST /v1/scans?source=trivy\|sonarqube\|nessus` | Upload a raw report. For Trivy, `scanners=` is required: the value of trivy's `--scanners` flag (`vuln`, `misconfig`, `secret`, `license`). Optional `Idempotency-Key` header makes retries safe. `asset=` names the scanned asset for reports that do not: required for a clean SonarQube export and for `trivy fs` or `trivy config` of a relative path such as `.`. |
 | `GET /v1/findings` | List findings, riskiest first. Filters: `status`, `severity`, `asset`, `source`, `cve`, `kev`, `min_risk`, `limit`, `offset`. |
 | `GET /v1/findings/{id}` | One finding. |
 | `POST /v1/enrichments` | Attach EPSS, KEV, risk score and deadline to findings. Used by the prioritizer. |
@@ -140,7 +153,7 @@ internal/store/         Postgres: schema migrations and all SQL
 internal/api/           HTTP routes, middleware, input validation
 python/drawbridge/      CLI, API client, threat feeds, risk scoring
 samples/                example scanner reports and feed snapshots
-docs/                   design document and code walkthrough
+docs/                   design document, code walkthrough, interview questions
 ```
 
 ## Known limits
@@ -151,13 +164,14 @@ docs/                   design document and code walkthrough
   covers Trivy only.
 - Authentication is one shared bearer token. It proves the caller knows the
   secret, not who the caller is. Phase 4 replaces it.
-- Uploading a filtered scan (for example `trivy --severity HIGH`) resolves
-  every finding the filter left out. Always upload the full report. A
-  `trivy config` report is filtered in this sense: uploaded for the same
-  asset as a `trivy fs` report, it resolves that report's vulnerabilities
-  and leaked secrets, and the next `trivy fs` upload resolves the
-  misconfigurations. Until this is fixed, give the two different asset
-  names.
+- Uploading a scan filtered by severity (for example
+  `trivy --severity HIGH`) resolves every finding the filter left out.
+  Always upload the full report. Filtering by scanner is safe as long as
+  `--scanners` says what ran.
+- `--scanners` is trusted. Declaring `secret` for a scan that did not look
+  for secrets resolves the asset's open secrets. The API catches the
+  opposite mistake (a report holding a kind it did not declare), not this
+  one, because the report cannot show what was not looked for.
 - A Windows path such as `C:\src\app` in a Trivy filesystem report is
   treated as relative and needs `--asset`.
 

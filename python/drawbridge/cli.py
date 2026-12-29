@@ -1,6 +1,6 @@
 """The ``drawbridge`` command.
 
-    drawbridge upload --source trivy report.json
+    drawbridge upload --source trivy --scanners vuln,secret report.json
     drawbridge enrich
     drawbridge findings --min-risk 80
     drawbridge summary

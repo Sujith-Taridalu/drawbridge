@@ -28,7 +28,8 @@ internal/store/         Postgres: migrations and all SQL
 internal/api/           HTTP routes, middleware, validation
 python/drawbridge/      CLI, API client, threat feeds, risk scoring
 samples/                example reports and feed snapshots
-docs/                   DESIGN.md (decisions, threat model), WALKTHROUGH.md
+docs/                   DESIGN.md (decisions, threat model), WALKTHROUGH.md,
+                        INTERVIEW_QUESTIONS.md
 ```
 
 ## Commands
@@ -67,6 +68,10 @@ make test-integration   # everything, including SQL against real Postgres
    flags instead of relying on memory.
 10. **Small commits** with messages that say why. Do not push; the owner
     reviews and pushes.
+11. **Log the interview questions.** After every task, append its five
+    interview questions to `docs/INTERVIEW_QUESTIONS.md` under a heading
+    for the task, with one line on what changed. Never rewrite earlier
+    entries.
 
 ## Roadmap
 
