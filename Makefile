@@ -3,7 +3,8 @@
 DB_URL      ?= postgres://drawbridge:drawbridge@127.0.0.1:5432/drawbridge?sslmode=disable
 TEST_DB_URL ?= postgres://drawbridge:drawbridge@127.0.0.1:5432/drawbridge_test?sslmode=disable
 
-.PHONY: help db db-stop run test test-integration fmt image lint-ci
+.PHONY: help db db-stop run test test-integration fmt image lint-ci \
+	gate-up gate-down gate-waivers gate-rescan e2e-kind
 
 help: ## List the available targets
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-18s %s\n", $$1, $$2}'
@@ -40,3 +41,18 @@ image: ## Build the API image as an OCI tarball (image.tar), as CI does
 lint-ci: ## Lint the GitHub Actions workflow (needs actionlint and zizmor)
 	actionlint
 	zizmor .github/
+
+gate-up: ## Start the deploy gate on a local kind cluster (or update it)
+	scripts/gate-up.sh
+
+gate-down: ## Delete the local deploy gate cluster and everything in it
+	kind delete cluster --name drawbridge
+
+gate-waivers: ## Load policy/waivers.json into the cluster's Drawbridge
+	scripts/gate-api.sh waivers-load policy/waivers.json
+
+gate-rescan: ## Rescan every image running in the cluster
+	scripts/rescan.sh
+
+e2e-kind: ## End-to-end test of the deploy gate on a throwaway cluster (~5 min)
+	scripts/e2e-kind.sh

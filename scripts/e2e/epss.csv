@@ -1,0 +1,4 @@
+#model_version:e2e-fixture,score_date:2026-12-28T00:00:00+0000
+cve,epss,percentile
+CVE-2021-44228,0.94400,0.99990
+CVE-2023-38545,0.90000,0.99800
