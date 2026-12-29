@@ -33,7 +33,7 @@ type trivyReport struct {
 			Severity         string
 			Title            string
 			Description      string
-			CVSS             map[string]struct{ V3Score float64 }
+			CVSS             map[string]trivyScores
 		}
 		Misconfigurations []struct {
 			ID          string
@@ -175,16 +175,40 @@ func trivySeverity(s string) finding.Severity {
 	}
 }
 
-// trivyCVSS picks one score from the per-vendor map: NVD's if present,
-// otherwise the highest any vendor gives. Returns nil when there is none.
-func trivyCVSS(scores map[string]struct{ V3Score float64 }) *float64 {
-	if nvd, ok := scores["nvd"]; ok && nvd.V3Score > 0 {
-		return &nvd.V3Score
+// trivyScores is one vendor's entry in Trivy's per-vendor CVSS map. Trivy
+// omits a version the vendor did not score, which decodes as zero.
+type trivyScores struct {
+	V2Score float64
+	V3Score float64
+}
+
+// trivyCVSS picks one score from the per-vendor map. CVSS v3 is preferred.
+// v2 is the fallback because CVEs from before v3 existed (2015) often have
+// only a v2 score, and a real score beats guessing from severity. The
+// Nessus parser makes the same choice. Returns nil when there is no score.
+func trivyCVSS(scores map[string]trivyScores) *float64 {
+	v3 := make(map[string]float64, len(scores))
+	v2 := make(map[string]float64, len(scores))
+	for vendor, s := range scores {
+		v3[vendor] = s.V3Score
+		v2[vendor] = s.V2Score
+	}
+	if best := nvdOrHighest(v3); best != nil {
+		return best
+	}
+	return nvdOrHighest(v2)
+}
+
+// nvdOrHighest returns NVD's score if it has one, otherwise the highest any
+// vendor gives, or nil if no vendor gives one.
+func nvdOrHighest(byVendor map[string]float64) *float64 {
+	if nvd := byVendor["nvd"]; nvd > 0 {
+		return &nvd
 	}
 	var best float64
-	for _, s := range scores {
-		if s.V3Score > best {
-			best = s.V3Score
+	for _, s := range byVendor {
+		if s > best {
+			best = s
 		}
 	}
 	if best == 0 {

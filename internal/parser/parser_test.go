@@ -10,9 +10,23 @@ import (
 )
 
 // parseSample runs a parser over a file in the repository's samples folder.
+// Those files are hand-written to show the format.
 func parseSample(t *testing.T, source, file string, opts Options) finding.ScanResult {
 	t.Helper()
-	f, err := os.Open("../../samples/" + file)
+	return parseFile(t, source, "../../samples/"+file, opts)
+}
+
+// parseTestdata runs a parser over a file in testdata/. Those files are
+// trimmed output from real scanner runs; testdata/README.md says how each
+// was made.
+func parseTestdata(t *testing.T, source, file string, opts Options) finding.ScanResult {
+	t.Helper()
+	return parseFile(t, source, "testdata/"+file, opts)
+}
+
+func parseFile(t *testing.T, source, path string, opts Options) finding.ScanResult {
+	t.Helper()
+	f, err := os.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -23,7 +37,7 @@ func parseSample(t *testing.T, source, file string, opts Options) finding.ScanRe
 	}
 	res, err := parse(f, opts)
 	if err != nil {
-		t.Fatalf("parse %s: %v", file, err)
+		t.Fatalf("parse %s: %v", path, err)
 	}
 	return res
 }
@@ -91,6 +105,51 @@ func TestTrivy(t *testing.T) {
 	}
 	if strings.Contains(sec.Title+sec.Description, "****") {
 		t.Error("the matched secret text must never reach a finding")
+	}
+}
+
+// TestTrivyRealImageReport parses trimmed output of a real Trivy 0.77 scan
+// of nginx:1.25. Each kept finding covers a case the hand-written sample
+// got wrong or left out.
+func TestTrivyRealImageReport(t *testing.T) {
+	res := parseTestdata(t, "trivy", "trivy-image-nginx-1.25.json", Options{})
+
+	if len(res.Assets) != 1 {
+		t.Fatalf("assets = %d, want 1", len(res.Assets))
+	}
+	a := res.Assets[0]
+	if a.Type != finding.AssetImage || a.Name != "nginx:1.25" {
+		t.Errorf("asset = %+v", a)
+	}
+	if a.Digest != "sha256:a484819eb60211f5299034ac80f6a681b06f89e65866ce91f356ed7c72af059c" {
+		t.Errorf("digest = %q, want the registry digest", a.Digest)
+	}
+	if len(res.Findings) != 6 {
+		t.Fatalf("findings = %d, want 6", len(res.Findings))
+	}
+	got := byVulnID(res.Findings)
+
+	cvss := func(id string, want float64) {
+		t.Helper()
+		if c := got[id].CVSS; c == nil || *c != want {
+			t.Errorf("%s CVSS = %v, want %v", id, c, want)
+		}
+	}
+	cvss("CVE-2025-0838", 9.8) // NVD v3
+	cvss("CVE-2011-3374", 3.7) // NVD v3
+	// Old CVEs have only CVSS v2 scores. Dropping them would leave the
+	// risk score to guess from severity when the report has a real number.
+	cvss("CVE-2011-3389", 4.3)
+	cvss("CVE-2010-4756", 4.0) // NVD says 4.0, Red Hat 5.0: NVD wins
+
+	// Debian advisories and temporary IDs carry no CVE, and Trivy has no
+	// rating for this one: UNKNOWN lands in the middle until it is rated.
+	dla := got["DLA-4726-1"]
+	if dla.Severity != finding.Medium || len(dla.CVEs) != 0 || dla.CVSS != nil {
+		t.Errorf("DLA finding = %+v", dla)
+	}
+	if tmp := got["TEMP-0841856-B18BAF"]; tmp.Component != "bash" || len(tmp.CVEs) != 0 {
+		t.Errorf("TEMP finding = %+v", tmp)
 	}
 }
 
