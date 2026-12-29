@@ -133,5 +133,29 @@ class Client:
         )
         return result["updated"]
 
-    def summary(self) -> dict:
-        return self._request("GET", "/v1/summary")
+    def summary(self, *, stale: str | None = None) -> dict:
+        return self._request("GET", "/v1/summary", params={"stale": stale})
+
+    def _send_json(self, method: str, path: str, payload: Any) -> Any:
+        body = json.dumps(payload).encode()
+        return self._request(method, path, data=body, headers={"Content-Type": "application/json"})
+
+    def verdict(self) -> dict:
+        """The CI gate's verdict: every open finding, judged together."""
+        return self._request("GET", "/v1/verdict")
+
+    def verdicts(self, digests: list[str]) -> dict:
+        """The deploy gate's verdicts, one per image digest."""
+        return self._send_json("POST", "/v1/verdicts", {"digests": digests})
+
+    def create_waiver(self, waiver: dict) -> dict:
+        return self._send_json("POST", "/v1/waivers", waiver)
+
+    def waivers(self, *, include_inactive: bool = False) -> list[dict]:
+        return self._request("GET", "/v1/waivers", params={"all": "true" if include_inactive else None})["waivers"]
+
+    def revoke_waiver(self, waiver_id: int) -> dict:
+        return self._request("POST", f"/v1/waivers/{int(waiver_id)}/revoke")
+
+    def load_waiver_file(self, waivers: list[dict]) -> dict:
+        return self._send_json("PUT", "/v1/waivers/file", {"waivers": waivers})

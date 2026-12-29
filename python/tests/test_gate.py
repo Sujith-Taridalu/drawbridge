@@ -7,92 +7,157 @@ import pytest
 from drawbridge import cli
 
 TOKEN = "t" * 40
+DIGEST = "sha256:" + "a" * 64
 
 
-def finding(id, risk, kev=False, **extra):
-    return {"id": id, "risk_score": risk, "kev": kev, "severity": "high", "status": "open", "kind": "vulnerability",
-            "vuln_id": f"CVE-2026-{id:04d}", "component": "pkg", "asset": "ghcr.io/acme/web", **extra}
+class _API(BaseHTTPRequestHandler):
+    """A stand-in for the API: answers with canned JSON and records requests."""
 
-
-class _Findings(BaseHTTPRequestHandler):
-    findings = []
-    paths = []
+    responses = {}
+    requests = []
 
     def log_message(self, *args):
         pass
 
-    def do_GET(self):
-        type(self).paths.append(self.path)
-        payload = json.dumps({"findings": self.findings, "total": len(self.findings)}).encode()
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(payload)))
+    def _answer(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length)) if length else None
+        type(self).requests.append((self.command, self.path, body))
+        status, payload = self.responses.get((self.command, self.path.split("?")[0]), (404, {"error": "no route"}))
+        data = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(payload)
+        self.wfile.write(data)
+
+    do_GET = do_POST = do_PUT = _answer
 
 
 @pytest.fixture
 def api(monkeypatch):
-    _Findings.paths = []
-    server = HTTPServer(("127.0.0.1", 0), _Findings)
+    _API.responses, _API.requests = {}, []
+    server = HTTPServer(("127.0.0.1", 0), _API)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setenv("DRAWBRIDGE_API_TOKEN", TOKEN)
     yield f"http://127.0.0.1:{server.server_port}"
     server.shutdown()
 
 
-def gate(url, *args):
-    return cli.main(["--url", url, "gate", *args])
+def run(url, *args):
+    return cli.main(["--url", url, *args])
 
 
-def test_passes_when_nothing_breaks_policy(api, capsys):
-    _Findings.findings = [finding(1, 79.9), finding(2, 80.0)]
-    assert gate(api, "--max-risk", "80", "--fail-on-kev") == 0
-    assert "2 open findings" in capsys.readouterr().out
-    assert all("status=open" in p for p in _Findings.paths)
+POLICY = {"max_risk": 80, "max_scan_age": "168h0m0s"}
 
 
-def test_fails_on_risk_above_the_limit_and_names_the_finding(api, capsys):
-    _Findings.findings = [finding(1, 12.0), finding(2, 80.1)]
-    assert gate(api, "--max-risk", "80") == 1
+def verdict(allowed, violations=(), waived=(), checked=3):
+    return {"policy": POLICY, "verdict": {"allowed": allowed, "reasons": [], "violations": list(violations),
+                                          "waived": list(waived), "checked": checked}}
+
+
+def violation(vuln_id, *reasons, risk=91.0):
+    return {"finding_id": 4, "vuln_id": vuln_id, "component": "openssl", "asset": "ghcr.io/acme/web@" + DIGEST,
+            "severity": "high", "risk_score": risk, "reasons": list(reasons)}
+
+
+# The policy moved into the API in phase 3 (internal/policy, where the
+# phase 2 cases now live). The command asks for the verdict and reports it.
+
+def test_passes_when_the_api_allows(api, capsys):
+    _API.responses[("GET", "/v1/verdict")] = (200, verdict(True))
+    assert run(api, "gate") == 0
     out = capsys.readouterr().out
-    assert "CVE-2026-0002" in out and "CVE-2026-0001" not in out
-    assert "risk 80.1 > 80" in out
+    assert "3 open findings checked against max risk 80" in out and "0 break it" in out
 
 
-def test_known_exploited_fails_only_when_asked(api):
-    _Findings.findings = [finding(1, 50.0, kev=True)]
-    assert gate(api, "--max-risk", "80") == 0
-    assert gate(api, "--max-risk", "80", "--fail-on-kev") == 1
-
-
-def test_a_secret_fails_only_when_asked_whatever_its_score(api, capsys):
-    # A high-severity secret scores exactly 80.0, which passes --max-risk 80.
-    # A leaked credential needs no exploit, so CI fails on any secret.
-    _Findings.findings = [finding(1, 80.0, kind="secret"), finding(2, 12.0, kind="secret"), finding(3, 80.0)]
-    assert gate(api, "--max-risk", "80") == 0
-    capsys.readouterr()
-    assert gate(api, "--max-risk", "80", "--fail-on-secret") == 1
+def test_fails_and_names_each_violation(api, capsys):
+    _API.responses[("GET", "/v1/verdict")] = (200, verdict(False, [violation("CVE-2026-0002", "risk 91.0 > 80")]))
+    assert run(api, "gate") == 1
     out = capsys.readouterr().out
-    assert "CVE-2026-0001" in out and "CVE-2026-0002" in out and "CVE-2026-0003" not in out
-    assert "leaked secret" in out
-    assert "fail on secrets" in out
+    assert "CVE-2026-0002" in out and "risk 91.0 > 80" in out and "1 break it" in out
 
 
-def test_an_unscored_finding_fails_closed(api, capsys):
-    # A gate that passed unscored findings would pass whenever enrich did
-    # not run.
-    _Findings.findings = [finding(1, None)]
-    assert gate(api, "--max-risk", "100") == 1
-    assert "not scored" in capsys.readouterr().out
+def test_waived_findings_are_shown_not_hidden(api, capsys):
+    waived = {"finding_id": 5, "vuln_id": "CVE-2026-0003", "component": "zlib", "asset": "ghcr.io/acme/web@" + DIGEST,
+              "risk_score": 88.0, "waiver": "W-0001", "expires": "2027-01-28T00:00:00Z"}
+    _API.responses[("GET", "/v1/verdict")] = (200, verdict(True, waived=[waived]))
+    assert run(api, "gate") == 0
+    out = capsys.readouterr().out
+    assert "W-0001" in out and "CVE-2026-0003" in out and "1 waived" in out
 
 
 def test_an_unreachable_api_is_exit_2(monkeypatch):
     monkeypatch.setenv("DRAWBRIDGE_API_TOKEN", TOKEN)
-    assert gate("http://127.0.0.1:1", "--max-risk", "80") == 2
+    assert run("http://127.0.0.1:1", "gate") == 2
 
 
-@pytest.mark.parametrize("bad", ["-1", "101", "x"])
-def test_max_risk_must_be_a_score(api, bad):
+def test_the_old_policy_flags_are_gone(api):
+    # They would suggest the CLI decides; the API does.
     with pytest.raises(SystemExit) as caught:
-        gate(api, "--max-risk", bad)
+        run(api, "gate", "--max-risk", "80")
     assert caught.value.code == 2
+
+
+def test_verdict_reports_each_digest(api, capsys):
+    other = "sha256:" + "b" * 64
+    _API.responses[("POST", "/v1/verdicts")] = (200, {"policy": POLICY, "verdicts": [
+        {"digest": DIGEST, "allowed": True, "reasons": [], "waived": []},
+        {"digest": other, "allowed": False, "reasons": ["never scanned by Drawbridge"], "waived": []},
+    ]})
+    assert run(api, "verdict", DIGEST, other) == 1
+    out = capsys.readouterr().out
+    assert f"{DIGEST}: allowed" in out and f"{other}: denied" in out and "never scanned" in out
+    assert _API.requests[-1][2] == {"digests": [DIGEST, other]}
+
+
+def test_waivers_load_sends_the_file_with_dates_as_instants(api, tmp_path, capsys):
+    entry = {"key": "W-0001", "repository": "ghcr.io/acme/web", "kind": "vulnerability", "vuln_id": "CVE-2026-0001",
+             "component": "openssl", "owner": "sujith", "reason": "no fix yet",
+             "granted": "2026-12-29", "expires": "2027-01-28"}
+    path = tmp_path / "waivers.json"
+    path.write_text(json.dumps({"waivers": [entry]}))
+    _API.responses[("PUT", "/v1/waivers/file")] = (200, {"created": 1, "unchanged": 0, "revoked": 0})
+    assert run(api, "waivers-load", str(path)) == 0
+    method, _, body = _API.requests[-1]
+    assert method == "PUT"
+    assert body == {"waivers": [{**entry, "granted": "2026-12-29T00:00:00Z", "expires": "2027-01-28T00:00:00Z"}]}
+    assert "1 created" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("content", ['[]', '{"waiver": []}', '{"waivers": ["W-1"]}', "not json"])
+def test_waivers_load_refuses_a_malformed_file(api, tmp_path, content):
+    path = tmp_path / "waivers.json"
+    path.write_text(content)
+    assert run(api, "waivers-load", str(path)) == 2
+    assert _API.requests == []
+
+
+def test_a_conflicting_waiver_file_is_exit_2(api, tmp_path, capsys):
+    path = tmp_path / "waivers.json"
+    path.write_text('{"waivers": []}')
+    _API.responses[("PUT", "/v1/waivers/file")] = (409, {"error": "conflict: waiver W-0001 is already recorded"})
+    assert run(api, "waivers-load", str(path)) == 2
+    assert "W-0001" in capsys.readouterr().err
+
+
+def test_waive_sends_the_waiver(api, capsys):
+    _API.responses[("POST", "/v1/waivers")] = (201, {"id": 3, "vuln_id": "CVE-2026-0001", "component": "openssl",
+                                                     "repository": "ghcr.io/acme/web", "expires": "2027-01-10T00:00:00Z"})
+    assert run(api, "waive", "--repository", "ghcr.io/acme/web", "--kind", "vulnerability",
+               "--vuln-id", "CVE-2026-0001", "--component", "openssl", "--owner", "sujith",
+               "--reason", "no fix yet", "--expires", "2027-01-10") == 0
+    assert _API.requests[-1][2]["expires"] == "2027-01-10T00:00:00Z"
+    assert "bypass review" in capsys.readouterr().out
+
+
+def test_findings_and_summary_can_include_stale_images(api):
+    _API.responses[("GET", "/v1/findings")] = (200, {"findings": [], "total": 0})
+    _API.responses[("GET", "/v1/summary")] = (200, {"open": 0, "open_by_severity": {}, "open_kev": 0, "overdue": 0,
+                                                    "unenriched": 0, "affected_assets": 0, "resolved": 0,
+                                                    "stale_image_assets": 2})
+    assert run(api, "findings") == 0
+    assert "stale=" not in _API.requests[-1][1]
+    assert run(api, "findings", "--include-stale") == 0
+    assert "stale=include" in _API.requests[-1][1]
+    assert run(api, "summary", "--include-stale") == 0
+    assert "stale=include" in _API.requests[-1][1]

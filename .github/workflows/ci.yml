@@ -292,6 +292,7 @@ jobs:
           docker run --detach --name drawbridge --network host \
             --read-only --cap-drop ALL --security-opt no-new-privileges \
             --env DRAWBRIDGE_API_TOKEN \
+            --env "DRAWBRIDGE_MAX_RISK=$MAX_RISK" \
             --env "DRAWBRIDGE_DATABASE_URL=postgres://drawbridge:drawbridge@127.0.0.1:5432/drawbridge?sslmode=disable" \
             drawbridge-api:ci
           for _ in $(seq 30); do
@@ -321,8 +322,15 @@ jobs:
       - name: Score with EPSS and CISA KEV
         run: python3 -m drawbridge enrich
 
+      # The reviewed waiver file, the same one the cluster's Drawbridge
+      # loads. Loading it into this run's empty database creates them all.
+      - name: Load the waivers
+        run: python3 -m drawbridge waivers-load policy/waivers.json
+
+      # The policy lives in the API (internal/policy), shared with the
+      # deploy gate; MAX_RISK reaches it through DRAWBRIDGE_MAX_RISK above.
       - name: Gate
-        run: python3 -m drawbridge gate --max-risk "$MAX_RISK" --fail-on-kev --fail-on-secret
+        run: python3 -m drawbridge gate
 
       - name: API log on failure
         if: failure()
