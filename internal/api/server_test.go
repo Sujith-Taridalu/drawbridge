@@ -1,0 +1,413 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Sujith-Taridalu/drawbridge/internal/store"
+)
+
+const testToken = "test-token-0123456789abcdef0123456789abcdef"
+
+// fakeStore records what the API asked for and returns canned answers. It
+// lets these tests cover HTTP behavior without a database; the SQL has its
+// own tests in the store package.
+type fakeStore struct {
+	scan        store.ScanInput
+	filter      store.Filter
+	enrichments []store.Enrichment
+	duplicate   bool
+	err         error
+	panicOnList bool
+}
+
+func (f *fakeStore) Ping(context.Context) error { return f.err }
+
+func (f *fakeStore) IngestScan(_ context.Context, in store.ScanInput) (store.ScanSummary, error) {
+	f.scan = in
+	return store.ScanSummary{ScanID: 1, Source: in.Source, Assets: len(in.Assets),
+		Findings: len(in.Findings), New: len(in.Findings), Duplicate: f.duplicate}, f.err
+}
+
+func (f *fakeStore) ListFindings(_ context.Context, flt store.Filter) ([]store.StoredFinding, int, error) {
+	if f.panicOnList {
+		panic("boom")
+	}
+	f.filter = flt
+	return []store.StoredFinding{}, 0, f.err
+}
+
+func (f *fakeStore) GetFinding(_ context.Context, id int64) (store.StoredFinding, error) {
+	if id != 1 {
+		return store.StoredFinding{}, store.ErrNotFound
+	}
+	return store.StoredFinding{ID: 1, Status: "open"}, f.err
+}
+
+func (f *fakeStore) ApplyEnrichment(_ context.Context, items []store.Enrichment, _ time.Time) (int, error) {
+	f.enrichments = items
+	return len(items), f.err
+}
+
+func (f *fakeStore) Summary(context.Context, time.Time) (store.Summary, error) {
+	return store.Summary{Open: 3}, f.err
+}
+
+func newTestServer(t *testing.T, st *fakeStore, maxBody int64) http.Handler {
+	t.Helper()
+	srv, err := New(st, Config{
+		Token: testToken, MaxBodyBytes: maxBody,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv.Handler()
+}
+
+// do sends one request through the handler and returns the response.
+func do(h http.Handler, method, target string, body io.Reader, headers ...string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, target, body)
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	for i := 0; i+1 < len(headers); i += 2 {
+		req.Header.Set(headers[i], headers[i+1])
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func sample(t *testing.T, name string) []byte {
+	t.Helper()
+	b, err := os.ReadFile("../../samples/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestNewRejectsWeakToken(t *testing.T) {
+	if _, err := New(&fakeStore{}, Config{Token: "short"}); err == nil {
+		t.Fatal("a short token must be rejected at startup")
+	}
+	if _, err := New(&fakeStore{}, Config{}); err == nil {
+		t.Fatal("an empty token must be rejected at startup")
+	}
+}
+
+func TestAuthentication(t *testing.T) {
+	h := newTestServer(t, &fakeStore{}, 0)
+	cases := map[string]struct {
+		header string
+		want   int
+	}{
+		"no header":      {"", http.StatusUnauthorized},
+		"wrong token":    {"Bearer " + strings.Repeat("x", len(testToken)), http.StatusUnauthorized},
+		"token prefix":   {"Bearer " + testToken[:10], http.StatusUnauthorized},
+		"wrong scheme":   {"Basic " + testToken, http.StatusUnauthorized},
+		"token, no word": {testToken, http.StatusUnauthorized},
+		"correct":        {"Bearer " + testToken, http.StatusOK},
+	}
+	for name, c := range cases {
+		req := httptest.NewRequest("GET", "/v1/summary", nil)
+		if c.header != "" {
+			req.Header.Set("Authorization", c.header)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != c.want {
+			t.Errorf("%s: status = %d, want %d", name, rec.Code, c.want)
+		}
+	}
+}
+
+func TestProbesNeedNoToken(t *testing.T) {
+	st := &fakeStore{}
+	h := newTestServer(t, st, 0)
+	for _, path := range []string{"/healthz", "/readyz"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		if rec.Code != http.StatusOK {
+			t.Errorf("%s: status = %d, want 200", path, rec.Code)
+		}
+	}
+
+	// With the database down the process is still alive but not ready.
+	st.err = errors.New("connection refused")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/readyz", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("/readyz with database down: status = %d, want 503", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Errorf("/healthz with database down: status = %d, want 200", rec.Code)
+	}
+}
+
+func TestIngestTrivy(t *testing.T) {
+	st := &fakeStore{}
+	h := newTestServer(t, st, 0)
+	body := sample(t, "trivy-nginx.json")
+
+	rec := do(h, "POST", "/v1/scans?source=trivy", bytes.NewReader(body), "Idempotency-Key", "ci-run-1")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
+	}
+	if st.scan.Source != "trivy" || st.scan.IdempotencyKey != "ci-run-1" {
+		t.Errorf("scan = %+v", st.scan)
+	}
+	if len(st.scan.Assets) != 1 || len(st.scan.Findings) != 7 {
+		t.Errorf("assets = %d, findings = %d; want 1 and 7", len(st.scan.Assets), len(st.scan.Findings))
+	}
+	// The hash must cover the whole body, not just the part the JSON
+	// decoder needed.
+	want := sha256.Sum256(body)
+	if st.scan.PayloadSHA256 != hex.EncodeToString(want[:]) {
+		t.Error("payload hash does not match the uploaded bytes")
+	}
+	if st.scan.ReceivedAt.IsZero() {
+		t.Error("received_at not set")
+	}
+
+	var sum store.ScanSummary
+	if err := json.Unmarshal(rec.Body.Bytes(), &sum); err != nil || sum.New != 7 {
+		t.Errorf("response = %s", rec.Body)
+	}
+	if rec.Header().Get("X-Request-ID") == "" {
+		t.Error("response has no X-Request-ID")
+	}
+}
+
+func TestIngestOtherScanners(t *testing.T) {
+	cases := []struct {
+		source, file     string
+		assets, findings int
+	}{
+		{"sonarqube", "sonarqube-issues.json", 1, 2},
+		{"nessus", "lab-scan.nessus", 3, 4},
+	}
+	for _, c := range cases {
+		st := &fakeStore{}
+		rec := do(newTestServer(t, st, 0), "POST", "/v1/scans?source="+c.source, bytes.NewReader(sample(t, c.file)))
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("%s: status = %d, body = %s", c.source, rec.Code, rec.Body)
+		}
+		if len(st.scan.Assets) != c.assets || len(st.scan.Findings) != c.findings {
+			t.Errorf("%s: assets = %d, findings = %d; want %d and %d",
+				c.source, len(st.scan.Assets), len(st.scan.Findings), c.assets, c.findings)
+		}
+	}
+}
+
+func TestIngestDuplicateReturns200(t *testing.T) {
+	h := newTestServer(t, &fakeStore{duplicate: true}, 0)
+	rec := do(h, "POST", "/v1/scans?source=trivy", bytes.NewReader(sample(t, "trivy-nginx.json")), "Idempotency-Key", "k")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 for a replayed upload", rec.Code)
+	}
+}
+
+func TestIngestRejections(t *testing.T) {
+	cases := map[string]struct {
+		target string
+		body   string
+		want   int
+	}{
+		"no source":            {"/v1/scans", "{}", http.StatusBadRequest},
+		"unknown source":       {"/v1/scans?source=qualys", "{}", http.StatusBadRequest},
+		"not json":             {"/v1/scans?source=trivy", "<xml/>", http.StatusBadRequest},
+		"wrong format":         {"/v1/scans?source=nessus", `{"SchemaVersion": 2}`, http.StatusBadRequest},
+		"partial sonar export": {"/v1/scans?source=sonarqube", `{"total": 9, "issues": []}`, http.StatusBadRequest},
+		"sonar without asset":  {"/v1/scans?source=sonarqube", `{"total": 0, "issues": []}`, http.StatusUnprocessableEntity},
+	}
+	for name, c := range cases {
+		st := &fakeStore{}
+		rec := do(newTestServer(t, st, 0), "POST", c.target, strings.NewReader(c.body))
+		if rec.Code != c.want {
+			t.Errorf("%s: status = %d, want %d (body %s)", name, rec.Code, c.want, rec.Body)
+		}
+		if st.scan.Source != "" {
+			t.Errorf("%s: a rejected report reached the store", name)
+		}
+	}
+}
+
+func TestIngestCleanSonarExportWithDeclaredAsset(t *testing.T) {
+	st := &fakeStore{}
+	rec := do(newTestServer(t, st, 0), "POST", "/v1/scans?source=sonarqube&asset=drawbridge-demo",
+		strings.NewReader(`{"total": 0, "issues": []}`))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
+	}
+	if len(st.scan.Assets) != 1 || st.scan.Assets[0].Name != "drawbridge-demo" || len(st.scan.Findings) != 0 {
+		t.Errorf("scan = %+v", st.scan)
+	}
+}
+
+func TestIngestBodyLimit(t *testing.T) {
+	for _, c := range []struct{ source, file string }{
+		{"trivy", "trivy-nginx.json"},
+		{"nessus", "lab-scan.nessus"},
+		{"sonarqube", "sonarqube-issues.json"},
+	} {
+		st := &fakeStore{}
+		rec := do(newTestServer(t, st, 512), "POST", "/v1/scans?source="+c.source, bytes.NewReader(sample(t, c.file)))
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("%s: status = %d, want 413", c.source, rec.Code)
+		}
+		if st.scan.Source != "" {
+			t.Errorf("%s: an oversized report reached the store", c.source)
+		}
+	}
+}
+
+func TestIngestDeduplicatesWithinOneReport(t *testing.T) {
+	// The same vulnerability listed twice in one report is one finding.
+	body := `{"SchemaVersion": 2, "ArtifactName": "app:1", "ArtifactType": "container_image", "Results": [
+		{"Class": "os-pkgs", "Vulnerabilities": [
+			{"VulnerabilityID": "CVE-2023-4911", "PkgName": "libc6", "Severity": "HIGH", "Title": "t"},
+			{"VulnerabilityID": "CVE-2023-4911", "PkgName": "libc6", "Severity": "HIGH", "Title": "t"}]}]}`
+	st := &fakeStore{}
+	rec := do(newTestServer(t, st, 0), "POST", "/v1/scans?source=trivy", strings.NewReader(body))
+	if rec.Code != http.StatusCreated || len(st.scan.Findings) != 1 {
+		t.Fatalf("status = %d, findings = %d; want 201 and 1", rec.Code, len(st.scan.Findings))
+	}
+}
+
+func TestListFindingsFilter(t *testing.T) {
+	st := &fakeStore{}
+	h := newTestServer(t, st, 0)
+
+	rec := do(h, "GET", "/v1/findings", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if st.filter.Status != "open" || st.filter.Limit != defaultPageSize || st.filter.Offset != 0 {
+		t.Errorf("defaults = %+v", st.filter)
+	}
+	// The list must be [] and never null, so clients can always iterate.
+	if !strings.Contains(rec.Body.String(), `"findings":[]`) {
+		t.Errorf("body = %s", rec.Body)
+	}
+
+	rec = do(h, "GET", "/v1/findings?status=all&severity=critical,high&kev=true&min_risk=80&cve=CVE-2023-4911&source=trivy&asset=a&limit=10&offset=20", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
+	}
+	f := st.filter
+	if f.Status != "" || len(f.Severities) != 2 || !f.KEVOnly || f.MinRisk == nil || *f.MinRisk != 80 ||
+		f.CVE != "CVE-2023-4911" || f.Source != "trivy" || f.Asset != "a" || f.Limit != 10 || f.Offset != 20 {
+		t.Errorf("filter = %+v", f)
+	}
+
+	for _, bad := range []string{
+		"status=closed", "severity=urgent", "kev=maybe", "min_risk=101", "min_risk=x",
+		"limit=0", "limit=501", "limit=x", "offset=-1",
+	} {
+		if rec := do(h, "GET", "/v1/findings?"+bad, nil); rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400", bad, rec.Code)
+		}
+	}
+}
+
+func TestGetFinding(t *testing.T) {
+	h := newTestServer(t, &fakeStore{}, 0)
+	cases := map[string]int{
+		"/v1/findings/1":   http.StatusOK,
+		"/v1/findings/2":   http.StatusNotFound,
+		"/v1/findings/abc": http.StatusBadRequest,
+		"/v1/findings/-1":  http.StatusBadRequest,
+	}
+	for target, want := range cases {
+		if rec := do(h, "GET", target, nil); rec.Code != want {
+			t.Errorf("%s: status = %d, want %d", target, rec.Code, want)
+		}
+	}
+}
+
+func TestEnrich(t *testing.T) {
+	st := &fakeStore{}
+	h := newTestServer(t, st, 0)
+
+	good := `{"enrichments": [{"id": 1, "epss": 0.71, "epss_percentile": 0.98, "kev": true,
+		"kev_due_date": "2023-12-12", "risk_score": 95, "sla_due": "2026-12-08T09:00:00Z"}]}`
+	rec := do(h, "POST", "/v1/enrichments", strings.NewReader(good))
+	if rec.Code != http.StatusOK || len(st.enrichments) != 1 || !st.enrichments[0].KEV {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
+	}
+
+	bad := map[string]string{
+		"empty list":     `{"enrichments": []}`,
+		"epss above 1":   `{"enrichments": [{"id": 1, "epss": 1.5, "risk_score": 1, "sla_due": "2026-12-08T09:00:00Z"}]}`,
+		"risk above 100": `{"enrichments": [{"id": 1, "risk_score": 101, "sla_due": "2026-12-08T09:00:00Z"}]}`,
+		"no sla":         `{"enrichments": [{"id": 1, "risk_score": 50}]}`,
+		"bad date":       `{"enrichments": [{"id": 1, "risk_score": 50, "sla_due": "2026-12-08T09:00:00Z", "kev_due_date": "soon"}]}`,
+		"no id":          `{"enrichments": [{"risk_score": 50, "sla_due": "2026-12-08T09:00:00Z"}]}`,
+		"unknown field":  `{"enrichments": [{"id": 1, "risk_score": 50, "sla_due": "2026-12-08T09:00:00Z", "status": "resolved"}]}`,
+		"not json":       `nope`,
+	}
+	for name, body := range bad {
+		if rec := do(h, "POST", "/v1/enrichments", strings.NewReader(body)); rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400 (body %s)", name, rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestInternalErrorsDoNotLeakDetails(t *testing.T) {
+	secret := `pq: password authentication failed for user "drawbridge" at db.internal:5432`
+	h := newTestServer(t, &fakeStore{err: errors.New(secret)}, 0)
+
+	rec := do(h, "GET", "/v1/summary", nil)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "password") || strings.Contains(rec.Body.String(), "db.internal") {
+		t.Fatalf("database error leaked to the client: %s", rec.Body)
+	}
+}
+
+func TestPanicBecomes500(t *testing.T) {
+	h := newTestServer(t, &fakeStore{panicOnList: true}, 0)
+	rec := do(h, "GET", "/v1/findings", nil)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+}
+
+func TestRequestIDHandling(t *testing.T) {
+	h := newTestServer(t, &fakeStore{}, 0)
+
+	rec := do(h, "GET", "/v1/summary", nil, "X-Request-ID", "ci-job-42")
+	if got := rec.Header().Get("X-Request-ID"); got != "ci-job-42" {
+		t.Errorf("a plain caller ID should be kept, got %q", got)
+	}
+	// An ID with spaces or quotes would let a caller forge log fields.
+	rec = do(h, "GET", "/v1/summary", nil, "X-Request-ID", `x" status=200 user="admin`)
+	if got := rec.Header().Get("X-Request-ID"); got == "" || strings.ContainsAny(got, `" =`) {
+		t.Errorf("an unsafe caller ID should be replaced, got %q", got)
+	}
+}
+
+func TestUnknownRoutesAndMethods(t *testing.T) {
+	h := newTestServer(t, &fakeStore{}, 0)
+	if rec := do(h, "GET", "/v1/nope", nil); rec.Code != http.StatusNotFound {
+		t.Errorf("unknown path: status = %d, want 404", rec.Code)
+	}
+	if rec := do(h, "DELETE", "/v1/findings/1", nil); rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("unsupported method: status = %d, want 405", rec.Code)
+	}
+}

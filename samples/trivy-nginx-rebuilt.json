@@ -1,0 +1,80 @@
+{
+  "SchemaVersion": 2,
+  "CreatedAt": "2026-12-29T10:00:00Z",
+  "ArtifactName": "registry.example.com/web/nginx:stable",
+  "ArtifactType": "container_image",
+  "Metadata": {
+    "ImageID": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+    "RepoTags": [
+      "registry.example.com/web/nginx:stable"
+    ],
+    "RepoDigests": [
+      "registry.example.com/web/nginx@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    ]
+  },
+  "Results": [
+    {
+      "Target": "registry.example.com/web/nginx:stable (debian 12.4)",
+      "Class": "os-pkgs",
+      "Type": "debian",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2011-3374",
+          "PkgName": "apt",
+          "InstalledVersion": "2.6.1",
+          "Severity": "LOW",
+          "Title": "It was found that apt-key in apt, all versions, do not correctly validate gpg keys with the master keyring",
+          "CVSS": {
+            "nvd": {
+              "V3Score": 3.7
+            }
+          }
+        }
+      ]
+    },
+    {
+      "Target": "app/requirements.txt",
+      "Class": "lang-pkgs",
+      "Type": "pip",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2023-32681",
+          "PkgName": "requests",
+          "InstalledVersion": "2.28.0",
+          "FixedVersion": "2.31.0",
+          "Severity": "MEDIUM",
+          "Title": "python-requests: Unintended leak of Proxy-Authorization header",
+          "CVSS": {
+            "ghsa": {
+              "V3Score": 6.1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "Target": "Dockerfile",
+      "Class": "config",
+      "Type": "dockerfile",
+      "Misconfigurations": [
+        {
+          "Type": "Dockerfile Security Check",
+          "ID": "DS002",
+          "AVDID": "AVD-DS-0002",
+          "Title": "Image user should not be 'root'",
+          "Description": "Running containers with 'root' user can lead to a container escape situation.",
+          "Severity": "HIGH",
+          "Status": "FAIL"
+        },
+        {
+          "Type": "Dockerfile Security Check",
+          "ID": "DS026",
+          "AVDID": "AVD-DS-0026",
+          "Title": "No HEALTHCHECK defined",
+          "Severity": "LOW",
+          "Status": "PASS"
+        }
+      ]
+    }
+  ]
+}

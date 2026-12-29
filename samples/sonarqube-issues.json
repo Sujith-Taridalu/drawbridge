@@ -1,0 +1,57 @@
+{
+  "total": 4,
+  "p": 1,
+  "ps": 500,
+  "paging": {"pageIndex": 1, "pageSize": 500, "total": 4},
+  "issues": [
+    {
+      "key": "AZd1x2fake0001",
+      "rule": "python:S2068",
+      "severity": "BLOCKER",
+      "component": "drawbridge-demo:app/config.py",
+      "project": "drawbridge-demo",
+      "line": 12,
+      "status": "OPEN",
+      "message": "\"password\" detected here, review this potentially hard-coded credential.",
+      "type": "VULNERABILITY"
+    },
+    {
+      "key": "AZd1x2fake0002",
+      "rule": "python:S3649",
+      "severity": "MAJOR",
+      "component": "drawbridge-demo:app/db.py",
+      "project": "drawbridge-demo",
+      "line": 40,
+      "status": "OPEN",
+      "issueStatus": "OPEN",
+      "message": "Change this code to not construct SQL queries directly from user-controlled data.",
+      "type": "VULNERABILITY",
+      "impacts": [{"softwareQuality": "SECURITY", "severity": "HIGH"}]
+    },
+    {
+      "key": "AZd1x2fake0003",
+      "rule": "python:S1192",
+      "severity": "MINOR",
+      "component": "drawbridge-demo:app/views.py",
+      "project": "drawbridge-demo",
+      "status": "OPEN",
+      "message": "Define a constant instead of duplicating this literal 4 times.",
+      "type": "CODE_SMELL"
+    },
+    {
+      "key": "AZd1x2fake0004",
+      "rule": "python:S4423",
+      "severity": "CRITICAL",
+      "component": "drawbridge-demo:app/tls.py",
+      "project": "drawbridge-demo",
+      "status": "RESOLVED",
+      "issueStatus": "FIXED",
+      "message": "Change this code to use a stronger protocol.",
+      "type": "VULNERABILITY"
+    }
+  ],
+  "components": [
+    {"key": "drawbridge-demo", "qualifier": "TRK", "name": "Drawbridge Demo"},
+    {"key": "drawbridge-demo:app/config.py", "qualifier": "FIL", "path": "app/config.py"}
+  ]
+}

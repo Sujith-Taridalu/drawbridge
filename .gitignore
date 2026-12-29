@@ -1,0 +1,15 @@
+# Binaries
+/drawbridge-api
+/bin/
+
+# Python
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.venv/
+
+# Local secrets and scanner output: never commit these
+.env
+*.nessus
+!samples/*.nessus
+report*.json

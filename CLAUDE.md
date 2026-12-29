@@ -1,0 +1,80 @@
+# Drawbridge: instructions for Claude Code
+
+Drawbridge is a security control plane for deployments. It ingests scanner
+reports (Trivy, SonarQube, Nessus), tracks each finding's lifecycle, scores
+risk with EPSS and CISA KEV, and in later phases gates deployments.
+
+Read `README.md` and `docs/DESIGN.md` before changing anything.
+
+## Who this is for
+
+The owner is a security engineer preparing for a platform security software
+engineering interview. He knows Python and security well and is new to Go.
+He must be able to explain every line of this repository to an interviewer.
+That shapes how you work:
+
+- Prefer simple, readable code over clever code.
+- Comments explain why, not what. Match the style already in the code.
+- After each task, tell him what changed and why, list the trade-offs you
+  considered, and give five interview questions about the new code.
+
+## Layout
+
+```
+cmd/drawbridge-api/     server binary: configuration, startup, shutdown
+internal/finding/       normalized finding model and fingerprint
+internal/parser/        one file per scanner format
+internal/store/         Postgres: migrations and all SQL
+internal/api/           HTTP routes, middleware, validation
+python/drawbridge/      CLI, API client, threat feeds, risk scoring
+samples/                example reports and feed snapshots
+docs/                   DESIGN.md (decisions, threat model), WALKTHROUGH.md
+```
+
+## Commands
+
+```sh
+make db                 # throwaway Postgres in Docker (plus a test database)
+make run                # run the API; needs DRAWBRIDGE_API_TOKEN (32+ chars)
+make test               # Go and Python tests that need no database
+make test-integration   # everything, including SQL against real Postgres
+./scripts/demo.sh       # end-to-end lifecycle demo; needs the API running
+```
+
+## Rules
+
+1. **Tests come with the change.** New behavior needs a test that fails
+   without it. Run `make test-integration` before you say a task is done.
+2. **SQL is tested against real Postgres**, never a mock. HTTP handlers are
+   tested against the fake store in `internal/api/server_test.go`.
+3. **Ask before adding a dependency.** The Go service has one (the Postgres
+   driver) and the Python tooling has none at runtime. Say what the
+   dependency is for and what the standard-library alternative would cost.
+4. **Never weaken a security control to make something work.** That
+   includes body limits, the token check, input normalization, refusing
+   partial reports, TLS verification and the CLI's refusal to send the
+   token over plain HTTP. If a control is in the way, stop and explain.
+5. **Scanner output is untrusted input.** Bound it, validate it, never log
+   it, never store secret values from it.
+6. **Only the API talks to the database.** Other components are API clients.
+7. **Keep the docs true.** A new design decision goes in `docs/DESIGN.md`
+   with the alternative you rejected. A new threat or mitigation goes in
+   the threat model table. New code gets a stop in `docs/WALKTHROUGH.md`
+   with questions. Update the README status and roadmap.
+8. **Do not claim what you did not verify.** Say what you ran and what you
+   could not run.
+9. **Check current documentation** for tool versions, action versions and
+   flags instead of relying on memory.
+10. **Small commits** with messages that say why. Do not push; the owner
+    reviews and pushes.
+
+## Roadmap
+
+1. Core: ingest, lifecycle, prioritizer, API, CLI. **Done.**
+2. Pipeline: container image, CI with Trivy and SonarQube, SBOM, signing.
+3. Deploy gate: Kubernetes admission webhook that blocks images that are
+   unsigned, unscanned or over policy.
+4. Zero Trust: SPIFFE/SPIRE identities and mutual TLS; remove the token.
+5. Hardening: short-lived database credentials, hash-chained audit log,
+   metrics, rate limits, load test.
+6. Stretch: simulated attestation check before secrets are released.

@@ -1,0 +1,172 @@
+# Code walkthrough
+
+A guided reading order for the phase 1 code, written for someone who knows
+Python and security but is new to Go. Each stop lists what to read, the Go
+ideas it introduces, and questions to answer out loud before moving on. If
+you can answer them without looking, you can defend that file in an
+interview.
+
+Before you start, run the demo once (`./scripts/demo.sh`) so you have seen
+the behavior the code produces.
+
+## Go for a Python programmer
+
+| Go | Closest Python idea | What is different |
+|---|---|---|
+| `package finding` | a module | One folder is one package. Names starting with a capital letter are public; lowercase names are private to the package. |
+| `type Finding struct {...}` | a dataclass | Fields have fixed types. There is no inheritance. |
+| `func (f Finding) Fingerprint() string` | a method | The receiver `(f Finding)` is `self`. `(f *Finding)` receives a pointer, so the method can modify the original. |
+| `value, err := doThing()` | `try` / `except` | Errors are ordinary return values. You check `if err != nil` right away. Nothing is thrown. |
+| `fmt.Errorf("context: %w", err)` | `raise X from e` | Wraps an error with context. `errors.Is` and `errors.As` look through the wrapping. |
+| `defer f.Close()` | `with` / `finally` | Runs when the surrounding function returns, whichever way it returns. |
+| `*float64` | `Optional[float]` | A pointer can be `nil`. Used here for "no CVSS score", which is different from a score of 0. |
+| `[]string`, `map[string]bool` | `list`, `dict` | Typed. Append with `x = append(x, item)`. |
+| `interface { Ping() error }` | a Protocol | A type satisfies an interface by having the methods. It never says so explicitly. |
+| `go func() {...}()` | starting a thread | Goroutines are cheap; a server runs one per request. |
+| `context.Context` | no direct equivalent | Carries a deadline and a cancel signal down the call chain. When a client disconnects, the database query is cancelled too. |
+| `` `json:"vuln_id"` `` | field aliases | Struct tags tell the JSON encoder what to call each field. |
+
+## Reading order
+
+### 1. `internal/finding/finding.go`: the data model
+
+Everything else exists to produce, store or serve this struct.
+
+Go ideas: structs, named string types as enums, methods, pointer receivers
+(`Normalize` changes the finding, `Fingerprint` only reads it).
+
+- Why is the scanner's name not part of the fingerprint? What would break
+  if it were?
+- Why are severity and title left out of the fingerprint?
+- What is the NUL byte after each field for? Construct two findings that
+  would collide without it.
+- Why does `Normalize` remove NUL bytes and invalid UTF-8? What happens in
+  Postgres if it does not?
+- Why is `CVSS` a `*float64` and not a `float64`?
+
+### 2. `internal/parser/`: one file per scanner
+
+Start with `parser.go` (the registry), then `trivy.go`, `sonarqube.go`,
+`nessus.go`.
+
+Go ideas: `io.Reader` (a stream of bytes, like a file object), function
+types, decoding JSON and XML into structs, type assertions.
+
+- Why do parsers take an `io.Reader` rather than a `[]byte`?
+- In `trivy.go`, the `Secrets` struct has no `Match` field. Why is leaving
+  a field out a security control?
+- Why does Trivy's `UNKNOWN` severity map to medium, not info?
+- Why does the SonarQube parser reject a partial export instead of
+  ingesting what it has?
+- Why does the Nessus parser decode one `<ReportHost>` at a time?
+- What is an XXE attack, and why is this XML parser not exposed to one?
+  (There is a test that proves it.)
+- A Nessus host with only informational items produces no findings. Why
+  must it still appear in `Assets`?
+
+### 3. `internal/store/migrations/001_init.sql`: the schema
+
+Read the SQL before the Go that uses it.
+
+- What is the `sightings` table for? Walk through two scanners reporting
+  the same CVE, then one of them stopping.
+- Why is `idempotency_key` unique but nullable?
+- Which index serves `GET /v1/findings` with default parameters? Which one
+  serves "which assets have CVE-2023-4911"?
+- The `CHECK` constraints repeat validation the Go code already does. Why
+  have both?
+
+### 4. `internal/store/postgres.go`: the core logic
+
+`IngestScan` is the most important function in the project. Read it with
+section 4 of DESIGN.md open beside it.
+
+Go ideas: `database/sql`, transactions, `defer tx.Rollback()`, prepared
+statements, `sql.NullFloat64` for nullable columns, small interfaces
+(`rowScanner`).
+
+- Trace three uploads by hand: first scan, identical rescan, patched
+  rescan. What does each step do to `findings` and `sightings`?
+- Why is `defer tx.Rollback()` safe when the function later commits?
+- What goes wrong without the advisory lock? Why are locks taken in sorted
+  order?
+- Why not deduplicate uploads on the SHA-256 of the body?
+- In `ListFindings`, where does user input enter the query? Why can it not
+  cause SQL injection even though the `WHERE` clause is built from strings?
+- `ON CONFLICT ... DO UPDATE` sets `status = 'open'`. What scenario is that
+  for?
+- The demo prints "scan 1" and then "scan 3". Where did 2 go?
+- A scan with 50,000 findings: how many statements run? How would you cut
+  that down?
+
+### 5. `internal/store/postgres_test.go`: proof that it works
+
+Each test is a scenario from step 4, written down.
+
+- Why do these tests use a real Postgres rather than a mock?
+- `TestConcurrentScansOfOneAsset`: what exactly would it print if the lock
+  were removed? (Try it: in `IngestScan`, replace
+  `pg_advisory_xact_lock(hashtextextended($1, 0))` with
+  `hashtextextended($1, 0)` and run the test.)
+
+### 6. `internal/api/`: the HTTP layer
+
+Order: `server.go` (routes), `middleware.go`, `handlers.go`.
+
+Go ideas: `http.Handler`, middleware as functions that wrap handlers,
+interfaces declared by the consumer (`Store`), `context.WithValue`.
+
+- The `Store` interface is declared in the `api` package, not in `store`.
+  What does that buy?
+- Why does `requireToken` hash both tokens and use `ConstantTimeCompare`?
+  What is a timing attack?
+- Why does a bearer token prove less than mutual TLS does?
+- Why does `/healthz` not check the database, while `/readyz` does?
+- In `handleIngest`, what does `http.MaxBytesReader` prevent? What does
+  `io.TeeReader` do, and why is the body never held in memory as a whole?
+- Why does `internalError` hide the real error from the client?
+- Why is a caller's `X-Request-ID` only accepted if it matches a strict
+  pattern?
+- Which status code does each failure produce: unknown scanner, oversized
+  body, malformed report, report with no asset, database down?
+
+### 7. `cmd/drawbridge-api/main.go`: startup and shutdown
+
+Go ideas: goroutines, channels, `select`, signal handling.
+
+- Why does `main` call `run` instead of doing the work itself?
+- What does each server timeout protect against?
+- What happens to an upload in progress when Kubernetes sends SIGTERM?
+- Why does the server bind to `127.0.0.1` by default?
+
+### 8. `python/drawbridge/`: scoring and the CLI
+
+Order: `scoring.py`, `feeds.py`, `enrich.py`, `client.py`, `cli.py`.
+
+- Explain the risk formula to someone non-technical. Why multiply impact by
+  likelihood instead of adding them?
+- A critical CVE with EPSS 0.001 scores lower than a high CVE with EPSS
+  0.9. Defend that.
+- Why the square root on EPSS? What would you say to someone who calls it
+  arbitrary?
+- Why does a KEV listing override EPSS?
+- Why does the prioritizer call the API instead of writing to Postgres?
+- Why does the client refuse HTTP redirects? Why does it refuse plain HTTP
+  to a remote host?
+- Why is the API token not a command-line flag?
+- What information does Drawbridge send to FIRST when it asks for EPSS
+  scores? Is that a concern, and what is the alternative?
+
+## System design practice
+
+Use the project as rehearsal. Take ten minutes each, out loud:
+
+1. "Design a system that ingests vulnerability scans from many scanners."
+   Draw this architecture from memory, then say what you would change for
+   10,000 assets and 50 million findings (DESIGN.md section 7).
+2. "How do you know a vulnerability is actually fixed?" The sightings
+   model, clean scans, partial reports.
+3. "How would you secure this service?" Walk the threat model table:
+   what is mitigated today, what is not, and which phase closes each gap.
+4. "This endpoint is slow under load. What do you do?" Measure first, then
+   the ordered list in section 7.

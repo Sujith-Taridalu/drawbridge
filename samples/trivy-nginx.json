@@ -1,0 +1,113 @@
+{
+  "SchemaVersion": 2,
+  "CreatedAt": "2026-12-28T10:00:00Z",
+  "ArtifactName": "registry.example.com/web/nginx:stable",
+  "ArtifactType": "container_image",
+  "Metadata": {
+    "ImageID": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "RepoTags": ["registry.example.com/web/nginx:stable"],
+    "RepoDigests": ["registry.example.com/web/nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+  },
+  "Results": [
+    {
+      "Target": "registry.example.com/web/nginx:stable (debian 12.1)",
+      "Class": "os-pkgs",
+      "Type": "debian",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2023-4911",
+          "PkgName": "libc6",
+          "InstalledVersion": "2.36-9+deb12u1",
+          "FixedVersion": "2.36-9+deb12u3",
+          "Severity": "HIGH",
+          "Title": "glibc: buffer overflow in ld.so leading to privilege escalation",
+          "Description": "A buffer overflow was discovered in the GNU C Library's dynamic loader ld.so while processing the GLIBC_TUNABLES environment variable.",
+          "CVSS": {"nvd": {"V3Score": 7.8}, "redhat": {"V3Score": 7.8}}
+        },
+        {
+          "VulnerabilityID": "CVE-2023-44487",
+          "PkgName": "libnghttp2-14",
+          "InstalledVersion": "1.52.0-1",
+          "FixedVersion": "1.52.0-1+deb12u1",
+          "Severity": "HIGH",
+          "Title": "HTTP/2: Multiple HTTP/2 enabled web servers are vulnerable to a DDoS attack (Rapid Reset Attack)",
+          "Description": "The HTTP/2 protocol allows a denial of service because request cancellation can reset many streams quickly.",
+          "CVSS": {"nvd": {"V3Score": 7.5}}
+        },
+        {
+          "VulnerabilityID": "CVE-2023-38545",
+          "PkgName": "libcurl4",
+          "InstalledVersion": "7.88.1-10+deb12u1",
+          "FixedVersion": "7.88.1-10+deb12u4",
+          "Severity": "CRITICAL",
+          "Title": "curl: heap based buffer overflow in the SOCKS5 proxy handshake",
+          "Description": "This flaw makes curl overflow a heap based buffer in the SOCKS5 proxy handshake.",
+          "CVSS": {"nvd": {"V3Score": 9.8}, "redhat": {"V3Score": 8.1}}
+        },
+        {
+          "VulnerabilityID": "CVE-2011-3374",
+          "PkgName": "apt",
+          "InstalledVersion": "2.6.1",
+          "Severity": "LOW",
+          "Title": "It was found that apt-key in apt, all versions, do not correctly validate gpg keys with the master keyring",
+          "CVSS": {"nvd": {"V3Score": 3.7}}
+        }
+      ]
+    },
+    {
+      "Target": "app/requirements.txt",
+      "Class": "lang-pkgs",
+      "Type": "pip",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2023-32681",
+          "PkgName": "requests",
+          "InstalledVersion": "2.28.0",
+          "FixedVersion": "2.31.0",
+          "Severity": "MEDIUM",
+          "Title": "python-requests: Unintended leak of Proxy-Authorization header",
+          "CVSS": {"ghsa": {"V3Score": 6.1}}
+        }
+      ]
+    },
+    {
+      "Target": "Dockerfile",
+      "Class": "config",
+      "Type": "dockerfile",
+      "Misconfigurations": [
+        {
+          "Type": "Dockerfile Security Check",
+          "ID": "DS002",
+          "AVDID": "AVD-DS-0002",
+          "Title": "Image user should not be 'root'",
+          "Description": "Running containers with 'root' user can lead to a container escape situation.",
+          "Severity": "HIGH",
+          "Status": "FAIL"
+        },
+        {
+          "Type": "Dockerfile Security Check",
+          "ID": "DS026",
+          "AVDID": "AVD-DS-0026",
+          "Title": "No HEALTHCHECK defined",
+          "Severity": "LOW",
+          "Status": "PASS"
+        }
+      ]
+    },
+    {
+      "Target": "app/config.py",
+      "Class": "secret",
+      "Secrets": [
+        {
+          "RuleID": "aws-access-key-id",
+          "Category": "AWS",
+          "Severity": "CRITICAL",
+          "Title": "AWS Access Key ID",
+          "StartLine": 12,
+          "EndLine": 12,
+          "Match": "AWS_ACCESS_KEY_ID = \"********************\""
+        }
+      ]
+    }
+  ]
+}

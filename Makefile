@@ -1,0 +1,33 @@
+# Common tasks. Run `make help` to list them.
+
+DB_URL      ?= postgres://drawbridge:drawbridge@127.0.0.1:5432/drawbridge?sslmode=disable
+TEST_DB_URL ?= postgres://drawbridge:drawbridge@127.0.0.1:5432/drawbridge_test?sslmode=disable
+
+.PHONY: help db db-stop run test test-integration fmt
+
+help: ## List the available targets
+	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-18s %s\n", $$1, $$2}'
+
+db: ## Start a throwaway Postgres in Docker, with a second database for tests
+	docker run -d --name drawbridge-db -p 127.0.0.1:5432:5432 \
+		-e POSTGRES_USER=drawbridge -e POSTGRES_PASSWORD=drawbridge -e POSTGRES_DB=drawbridge postgres:16
+	@until docker exec drawbridge-db pg_isready -U drawbridge >/dev/null 2>&1; do sleep 1; done
+	docker exec drawbridge-db createdb -U drawbridge drawbridge_test
+
+db-stop: ## Stop and delete the throwaway Postgres
+	docker rm -f drawbridge-db
+
+run: ## Run the API (needs DRAWBRIDGE_API_TOKEN in the environment)
+	DRAWBRIDGE_DATABASE_URL='$(DB_URL)' go run ./cmd/drawbridge-api
+
+test: ## Run Go and Python tests that need no database
+	go vet ./...
+	go test -race ./...
+	cd python && python3 -m pytest -q
+
+test-integration: ## Run every test, including the SQL against a real Postgres
+	DRAWBRIDGE_TEST_DSN='$(TEST_DB_URL)' go test -race -count=1 ./...
+	cd python && python3 -m pytest -q
+
+fmt: ## Format the Go code
+	gofmt -w .
