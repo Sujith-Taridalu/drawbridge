@@ -148,6 +148,37 @@ loudly is better than silently closing real findings.
 The same hazard exists for filtered scans (`trivy --severity HIGH`), which
 the service cannot detect. It is documented as a known limit.
 
+### Asset names for filesystem scans: the uploader names them
+
+`trivy fs .` and `trivy config .` write the path they were given as the
+`ArtifactName`, so every project scanned from its own directory is called
+`.`. Used as the asset name, that makes all of them one asset, and a clean
+scan of one project resolves the findings of another. The Trivy parser
+therefore refuses a filesystem or repository report whose name is a
+relative path, unless the uploader names the asset with `?asset=`. The
+error says so. An absolute path or a repository URL is accepted as is.
+
+*Alternatives rejected:* derive a name from the git metadata Trivy adds to
+repository scans. It holds the branch and commit, and a remote URL only
+when the checkout has one, which is the case that most needs help. Or use
+the absolute path of the checkout: on CI it changes with the runner, so the
+same repository would become a new asset on every machine. An explicit
+name costs one flag and cannot be wrong in a way nobody notices.
+
+### Parser tests use real scanner output
+
+The files in `samples/` were written by hand for the demo. Checked against
+a real Trivy 0.77 scan, the parser silently dropped CVSS v2 scores (old CVEs
+have nothing else) and accepted `.` as an asset name. Neither showed up in
+tests, because the hand-written files encoded the same assumptions as the
+parser. Trimmed real output now lives in `internal/parser/testdata/`, each
+file with a note on how it was made, and each bug found that way has a test
+that fails without its fix.
+
+*Alternative rejected:* commit full, untrimmed reports. A Trivy image report
+is about 5 MB, mostly package lists the parser ignores, and a reviewer
+cannot see which part a test depends on.
+
 ### Risk score
 
 ```
@@ -156,7 +187,8 @@ score = 100 x (CVSS / 10) x (0.3 + 0.7 x likelihood),  at least 90 if on KEV
 
 - **Impact times likelihood** is the standard definition of risk. CVSS
   measures impact; EPSS estimates the probability of exploitation in the
-  next 30 days.
+  next 30 days. Parsers take the CVSS v3 base score and fall back to v2
+  when that is all there is, as it is for many CVEs from before 2015.
 - **The 0.3 floor** keeps a critical flaw with no known exploitation above
   trivial ones. Likelihood predictions can be wrong, and impact is certain.
 - **Square root of EPSS.** EPSS is heavily skewed: most CVEs score close
@@ -219,7 +251,7 @@ is authenticated. (3) API to database. (4) Prioritizer to external feeds.
 | Token theft at rest | Token comes from the environment, never a flag (process lists, shell history); never logged | Still a long-lived secret. Phase 4 removes it. |
 | Malicious report: resource exhaustion | Body size cap; streaming parsers; cap on findings per scan; field length limits; server timeouts | No per-client rate limit. Phase 5. |
 | Malicious report: injection | All SQL is parameterized; XML parser does not resolve external entities; strings forced to valid UTF-8 without NUL | Report text is returned as JSON. A future web UI must escape it. |
-| Malicious report: false resolution | Partial exports refused; resolution scoped to assets the scan names | Any authenticated uploader can resolve any asset's findings by uploading a clean scan. Phase 4: per-identity authorization. Phase 5: audit log. |
+| Malicious report: false resolution | Partial exports refused; resolution scoped to assets the scan names; Trivy reports that name only a relative path (`.`) are refused unless the uploader names the asset | Any authenticated uploader can resolve any asset's findings by uploading a clean scan. Phase 4: per-identity authorization. Phase 5: audit log. A `trivy config` upload resolves the vulnerabilities and secrets of a `trivy fs` upload for the same asset (open; see README known limits). |
 | Secret leakage through the tool itself | Trivy's matched secret text is never decoded or stored; request bodies and headers are never logged | |
 | Information leak in errors | Internal errors are logged with a request ID and returned as a generic message | |
 | Log forging | Caller-supplied request IDs are accepted only if short and plain | |

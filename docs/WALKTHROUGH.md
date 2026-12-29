@@ -64,6 +64,26 @@ types, decoding JSON and XML into structs, type assertions.
 - A Nessus host with only informational items produces no findings. Why
   must it still appear in `Assets`?
 
+### 2a. `internal/parser/testdata/`: real scanner output
+
+Read `testdata/README.md`, then the `TestTrivyReal...` tests in
+`parser_test.go` and `trivyCVSS` and `isRelativePath` in `trivy.go`.
+
+- The hand-written samples passed every test. Why did they not catch the
+  bugs that real output found?
+- Why does `trivyCVSS` prefer v3 and only then fall back to v2? What would
+  the risk score use for a v2-only CVE without the fallback?
+- Within one CVSS version, why is NVD's score preferred over the highest
+  vendor score? When would you choose the other way?
+- `trivy fs .` names the artifact `.`. Walk through what happens when two
+  teams upload clean scans of their own repositories under that name.
+- Why refuse the upload instead of naming the asset after the absolute path
+  or the git commit?
+- Why is the name given with `?asset=` trusted as is, while Trivy's own
+  name is checked?
+- Trivy masks secrets in its JSON. Why does the parser still leave the
+  `Match` and `Code` fields out of its struct?
+
 ### 3. `internal/store/migrations/001_init.sql`: the schema
 
 Read the SQL before the Go that uses it.

@@ -5,7 +5,10 @@ findings from several scanners, works out which ones matter, and (in later
 phases) decides what is allowed to ship.
 
 **Status: phase 1 of 6.** The findings service, risk prioritizer and CLI are
-built and tested. The deploy gate, workload identity and the rest are on the
+built and tested. The Trivy parser has been checked against real Trivy 0.77
+output (image, filesystem and config scans) and the prioritizer against the
+live EPSS and KEV feeds. The Nessus parser has not yet been checked against
+a real export. The deploy gate, workload identity and the rest are on the
 [roadmap](#roadmap).
 
 ## What phase 1 does
@@ -76,6 +79,10 @@ With your own scanners:
 ```sh
 trivy image --format json -o report.json nginx:1.25
 drawbridge upload --source trivy report.json --idempotency-key "$CI_RUN_ID"
+
+# A filesystem scan of "." does not say which project it was, so name it.
+trivy fs --format json -o report-fs.json .
+drawbridge upload --source trivy report-fs.json --asset github.com/acme/web
 drawbridge enrich          # fetches live EPSS and KEV data
 drawbridge findings --min-risk 80
 ```
@@ -86,7 +93,7 @@ All `/v1` routes need `Authorization: Bearer <token>`.
 
 | Route | Purpose |
 |---|---|
-| `POST /v1/scans?source=trivy\|sonarqube\|nessus` | Upload a raw report. Optional `Idempotency-Key` header makes retries safe. Optional `asset=` names the scanned asset for reports that omit it. |
+| `POST /v1/scans?source=trivy\|sonarqube\|nessus` | Upload a raw report. Optional `Idempotency-Key` header makes retries safe. `asset=` names the scanned asset for reports that do not: required for a clean SonarQube export and for `trivy fs` or `trivy config` of a relative path such as `.`. |
 | `GET /v1/findings` | List findings, riskiest first. Filters: `status`, `severity`, `asset`, `source`, `cve`, `kev`, `min_risk`, `limit`, `offset`. |
 | `GET /v1/findings/{id}` | One finding. |
 | `POST /v1/enrichments` | Attach EPSS, KEV, risk score and deadline to findings. Used by the prioritizer. |
@@ -138,13 +145,21 @@ docs/                   design document and code walkthrough
 
 ## Known limits
 
-- The files in `samples/` are hand-written in each scanner's format. They are
-  not output from real scans, and the EPSS values in `samples/feeds/` are
-  illustrative. Run real scanners before trusting the parsers on your data.
+- The files in `samples/` are hand-written in each scanner's format, for the
+  demo. The EPSS values in `samples/feeds/` are illustrative. Real scanner
+  output for the parser tests is in `internal/parser/testdata/`; so far it
+  covers Trivy only.
 - Authentication is one shared bearer token. It proves the caller knows the
   secret, not who the caller is. Phase 4 replaces it.
 - Uploading a filtered scan (for example `trivy --severity HIGH`) resolves
-  every finding the filter left out. Always upload the full report.
+  every finding the filter left out. Always upload the full report. A
+  `trivy config` report is filtered in this sense: uploaded for the same
+  asset as a `trivy fs` report, it resolves that report's vulnerabilities
+  and leaked secrets, and the next `trivy fs` upload resolves the
+  misconfigurations. Until this is fixed, give the two different asset
+  names.
+- A Windows path such as `C:\src\app` in a Trivy filesystem report is
+  treated as relative and needs `--asset`.
 
 ## Roadmap
 
