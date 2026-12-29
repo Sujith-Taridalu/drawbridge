@@ -38,7 +38,7 @@ type nessusHost struct {
 // document. Go's encoding/xml never fetches external entities or DTDs, so
 // the classic XXE attack against XML parsers does not apply here.
 func ParseNessus(r io.Reader, opts Options) (finding.ScanResult, error) {
-	if err := refuseScanners("nessus", opts); err != nil {
+	if err := refuseTrivyOptions("nessus", opts); err != nil {
 		return finding.ScanResult{}, err
 	}
 	var (

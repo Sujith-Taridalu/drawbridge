@@ -27,6 +27,11 @@ type Options struct {
 	// JSON does not record them, so the uploader has to. Other formats
 	// always cover the same kinds and refuse this option.
 	Scanners []string
+
+	// Digest is the image's registry manifest digest (sha256:...), for Trivy
+	// scans of a local image or OCI layout, whose report holds only the
+	// config digest. It is what a deploy references and what gets signed.
+	Digest string
 }
 
 // Func parses one report. It reads from an io.Reader rather than a byte
@@ -44,11 +49,14 @@ var registry = map[string]Func{
 	"nessus":    ParseNessus,
 }
 
-// refuseScanners rejects the Scanners option for formats whose coverage is
-// fixed. Ignoring it would let a caller believe it had changed something.
-func refuseScanners(format string, opts Options) error {
+// refuseTrivyOptions rejects options that only Trivy reports use. Ignoring
+// them would let a caller believe it had changed something.
+func refuseTrivyOptions(format string, opts Options) error {
 	if len(opts.Scanners) > 0 {
 		return fmt.Errorf("%s: ?scanners= applies only to trivy reports", format)
+	}
+	if opts.Digest != "" {
+		return fmt.Errorf("%s: ?digest= applies only to trivy image reports", format)
 	}
 	return nil
 }

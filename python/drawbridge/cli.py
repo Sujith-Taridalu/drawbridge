@@ -35,7 +35,12 @@ def _client(args: argparse.Namespace) -> Client:
 def cmd_upload(args: argparse.Namespace) -> int:
     report = Path(args.file).read_bytes()
     result = _client(args).upload_scan(
-        args.source, report, idempotency_key=args.idempotency_key, asset=args.asset, scanners=args.scanners
+        args.source,
+        report,
+        idempotency_key=args.idempotency_key,
+        asset=args.asset,
+        scanners=args.scanners,
+        digest=args.digest,
     )
     if result["duplicate"]:
         print(f"scan {result['scan_id']} was already ingested with this idempotency key; nothing changed")
@@ -163,6 +168,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--scanners",
         help="for trivy, required: the value of trivy's --scanners flag for this report, "
         "such as vuln,secret (trivy image and fs) or misconfig (trivy config)",
+    )
+    upload.add_argument(
+        "--digest",
+        help="for a trivy image report: the image's registry manifest digest (sha256:...); needed when "
+        "trivy scanned a local image or OCI layout, whose report holds only the config digest",
     )
     upload.set_defaults(func=cmd_upload)
 

@@ -72,7 +72,11 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	// TeeReader hashes the bytes as the parser consumes them, so the report
 	// is read once and never held in memory as a whole.
 	hasher := sha256.New()
-	opts := parser.Options{DeclaredAsset: q.Get("asset"), Scanners: splitList(q.Get("scanners"))}
+	opts := parser.Options{
+		DeclaredAsset: q.Get("asset"),
+		Scanners:      splitList(q.Get("scanners")),
+		Digest:        q.Get("digest"),
+	}
 	res, err := parse(io.TeeReader(body, hasher), opts)
 	if err == nil {
 		// The parser may stop before the end of the body (trailing

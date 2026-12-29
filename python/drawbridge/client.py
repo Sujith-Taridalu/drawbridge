@@ -100,6 +100,7 @@ class Client:
         idempotency_key: str | None = None,
         asset: str | None = None,
         scanners: str | None = None,
+        digest: str | None = None,
     ) -> dict:
         headers = {"Content-Type": "application/octet-stream"}
         if idempotency_key:
@@ -107,7 +108,7 @@ class Client:
         return self._request(
             "POST",
             "/v1/scans",
-            params={"source": source, "asset": asset, "scanners": scanners},
+            params={"source": source, "asset": asset, "scanners": scanners, "digest": digest},
             data=report,
             headers=headers,
         )

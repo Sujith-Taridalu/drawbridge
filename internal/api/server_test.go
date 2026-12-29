@@ -284,6 +284,31 @@ func TestIngestTrivyScanners(t *testing.T) {
 	}
 }
 
+// ?digest= reaches the stored asset, so phase 3 can look the image up by
+// the digest a deploy references.
+func TestIngestDeclaredDigest(t *testing.T) {
+	body, err := os.ReadFile("../parser/testdata/trivy-image-oci-layout.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &fakeStore{}
+	rec := do(newTestServer(t, st, 0), "POST",
+		"/v1/scans?source=trivy&scanners=vuln,secret&asset=ghcr.io/acme/web&digest=sha256:bab19375fc908d47ff66076750ea7ee1621c55edddb65c350e479806f03f9004", bytes.NewReader(body))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
+	}
+	if got := st.scan.Assets[0].Digest; got != "sha256:bab19375fc908d47ff66076750ea7ee1621c55edddb65c350e479806f03f9004" {
+		t.Errorf("stored digest = %q", got)
+	}
+
+	st = &fakeStore{}
+	rec = do(newTestServer(t, st, 0), "POST",
+		"/v1/scans?source=trivy&scanners=vuln,secret&asset=ghcr.io/acme/web&digest=sha256:nope", bytes.NewReader(body))
+	if rec.Code != http.StatusBadRequest || st.scan.Source != "" {
+		t.Errorf("bad digest: status = %d, want 400", rec.Code)
+	}
+}
+
 // Other formats always cover the same kinds, so a scanners option there is
 // a mistake to point out, not to ignore.
 func TestIngestScannersOnlyForTrivy(t *testing.T) {
