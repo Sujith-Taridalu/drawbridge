@@ -94,6 +94,9 @@ make gate-rescan        # rescan every image the cluster is running (run daily)
 make e2e-kind           # the end-to-end test on a throwaway cluster
 ```
 
+A ten-minute demo to run by hand, with the expected output of every
+command: [docs/DEMO.md](docs/DEMO.md).
+
 ### Verify an image
 
 ```sh
@@ -258,7 +261,7 @@ policy/                 waivers.json, the reviewed list of accepted risks
 scripts/                demo, gate-up, gate-mode, imports, the kind e2e test
 python/drawbridge/      CLI, API client, threat feeds, risk scoring
 samples/                example scanner reports and feed snapshots
-docs/                   design document, code walkthrough, interview questions
+docs/                   design document, code walkthrough, demo script, interview questions
 .github/                CI workflow and Dependabot configuration
 Dockerfile              the image (API and webhook binaries)
 sonar-project.properties  SonarQube Cloud analysis settings
