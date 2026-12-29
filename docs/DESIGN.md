@@ -267,7 +267,9 @@ never pushes a deadline back.
 ### Small dependency footprint
 
 The Go service has one dependency outside the standard library (the
-Postgres driver). The Python tooling has none at runtime. For a security
+Postgres driver). The Python tooling has none at runtime; its test tools
+(pytest, and coverage.py for SonarQube) are pinned by hash in
+`python/requirements-dev.txt` and never ship. For a security
 tool that holds credentials and parses hostile input, every dependency is
 attack surface and patching work.
 
@@ -280,6 +282,166 @@ Simple, and fine at this size. It degrades on deep pages (Postgres still
 walks the skipped rows) and can skip or repeat rows if the data changes
 between requests. Keyset pagination fixes both and is the planned change
 if listings grow large.
+
+### The build pipeline
+
+`.github/workflows/ci.yml` runs five jobs:
+
+    test ──┬── sast ───┐
+           └── build ──┴── gate ── sign (push to main only)
+
+**Build once, push only after the gate.** The build job produces the image
+as an OCI tarball and never pushes it. The gate judges that tarball. Only
+then does the sign job push it and sign it. *Rejected:* push first and scan
+the registry copy. That is simpler (Trivy scans a registry image directly)
+but a rejected image would sit in the registry, pullable by tag, until
+someone deletes it. *Rejected:* rebuild in each job. Two builds of one
+commit need not produce the same digest, so the gate would have judged a
+different image from the one that ships.
+
+**The digest chain.** The thing a deploy references, a registry serves and
+cosign signs is the *manifest* digest. Every job proves it holds the same
+image by that digest:
+
+1. build computes it from the tarball (`drawbridge image-digest`, which
+   reads `index.json`, requires exactly one image manifest and checks that
+   the manifest blob hashes to its digest) and outputs it;
+2. gate checks the tarball against build's output, uploads the Trivy report
+   with `--digest`, judges it, and outputs the digest it judged;
+3. sign checks the tarball against *gate's* output before pushing, pushes
+   with `skopeo copy --preserve-digests` (which fails rather than rewrite
+   the manifest), re-hashes the manifest the registry now serves, and signs
+   only that digest.
+
+*Rejected:* `docker push` of a loaded image. Docker's classic image store
+compresses the layers again on push and writes a new manifest, so the
+pushed digest need not be the one that was scanned. *Rejected:* trusting job outputs
+alone. An artifact can be replaced between jobs; recomputing the hash from
+the bytes costs a second.
+
+The buildx provenance and SBOM attestations are off: they wrap the manifest
+in an image index, and then "the image's digest" has two answers. The SBOM
+is attached with cosign instead, after the gate.
+
+**Record the manifest digest, never Trivy's config digest.** A Trivy scan of
+a local image or OCI layout has no `RepoDigests`; its `ImageID` is the
+config digest, which nothing downstream uses. The parser used to store it.
+Now it never reads `ImageID`. The uploader declares the manifest digest
+with `?digest=`; it must be `sha256:` plus 64 lower-case hex digits, applies
+only to image reports, and is refused if it contradicts the report's own
+`RepoDigests`. Phase 3 looks images up by this digest. *Rejected:* computing
+the digest on the server. The server never sees the image, only a report
+about it.
+
+**Threat feeds down: fail closed, retry the run.** The gate needs live EPSS
+(api.first.org) and KEV (cisa.gov) data, and the build needs Trivy's
+database. Feed fetches retry transient failures (connection errors,
+timeouts, 429 and 5xx) four times with waits of 2, 4 and 8 seconds. If a
+feed is still down, `drawbridge enrich` exits 2, the gate job fails, and the
+run is retried by hand once the feed is back. The gate also treats any
+unscored open finding as a violation, so a skipped or failed enrich cannot
+produce a pass.
+
+*Cost:* an outage at FIRST or CISA blocks publishing from main, and turns
+every pull request red, until it is over. That includes an urgent security
+fix to Drawbridge itself. *Rejected:* fail open (gate on whatever scores
+exist). Then anyone who can make a feed unreachable from the runner (an
+outage, a block, a DNS problem) switches the gate off, and the failure is
+silent. *Rejected:* gate on a snapshot committed to the repository. It
+never fails for feed reasons, but goes stale: a CVE added to KEV this
+morning would not block. If CISA turns out to be unreliable from GitHub's
+runners, the fallback to consider is CISA's own mirror of the catalog on
+GitHub (`cisagov/kev-data`), not a weaker gate.
+
+When there are no open findings, enrich has nothing to score and fetches
+nothing, so a feed outage does not block a clean build.
+
+**Exit codes: 0 pass, 1 policy, 2 error.** CI treats both 1 and 2 as
+failure, but the log says which: "blocked by policy" needs a fix or a
+waiver, "could not decide" needs a retry.
+
+**The gate's policy.** `gate --max-risk 80 --fail-on-kev` fails on any open
+finding scored above 80, on KEV, or not scored at all. Under the current
+scoring, findings without EPSS data (code, misconfigurations) can score at
+most 61.75 (critical impact 0.95 × likelihood factor 0.65), so they never
+trip this gate; SonarQube's own quality gate blocks those. A critical
+leaked secret scores 95 and blocks; a high one scores exactly 80.0 and,
+because the comparison is strict, passes. That boundary is a policy choice
+recorded here, not an accident.
+
+**A per-run API token.** The gate job generates a random token, masks it
+with `::add-mask::` before anything can print it, and starts the API with
+it. It lives only as long as the runner. *Rejected:* a repository secret.
+That would be long-lived, shared across runs, and readable by every
+workflow in the repository, to protect an API that exists for ten minutes.
+
+**The gate runs the built image.** It `docker load`s the tarball and runs it
+with `--network host`, `--read-only`, `--cap-drop ALL` and
+`no-new-privileges`. Host networking keeps the image's loopback default:
+the API is reachable only from inside the runner. *Rejected:* `go run` in
+the gate. It would test the source, not the artifact that ships.
+
+**Keyless signing.** cosign gets a short-lived certificate from Sigstore's
+Fulcio using the job's GitHub OIDC token, signs the digest, and records it
+in the Rekor transparency log. A verifier checks the certificate identity
+(this workflow file, on `refs/heads/main`) and the issuer. *Rejected:* a
+cosign key pair in repository secrets. Long-lived, needs rotation, and
+anyone with the secret can sign as us without a log entry anyone watches.
+
+**Least privilege in CI.** `permissions: {}` at the top; each job asks for
+`contents: read`; only sign gets `packages: write` and `id-token: write`,
+and only on pushes to main. Checkouts do not keep the token
+(`persist-credentials: false`). Every action is pinned to a commit SHA,
+because tags can be moved. The trigger is `pull_request`, never
+`pull_request_target`, so pull request code never runs with secrets; fork
+pull requests get no secrets and skip SonarQube. The workflow is linted
+with actionlint and zizmor.
+
+*Accepted gap:* `SONAR_TOKEN` is a repository secret, not an environment
+secret (zizmor's `secrets-outside-env` in its auditor mode). An environment
+restricted to main would protect it better but would stop pull request
+analysis. The token can only submit analyses to this project.
+
+**Supply chain of the build itself.** Base images are pinned by digest;
+`go mod verify` checks the module downloads. Python test tools are installed
+with `--require-hashes` from `python/requirements-dev.txt`, including
+setuptools, so `--no-build-isolation` can install the CLI without pip
+fetching an unhashed build backend. The gate and sign jobs run the CLI
+from source (`PYTHONPATH=python`) with no third-party Python at all.
+Dependabot proposes updates to actions, base images, Go modules and the
+pinned Python tools, but only for releases at least seven days old.
+
+**Trivy database cache.** The database changes daily, so the cache key is
+the date. Caches written on a pull request are visible only to that pull
+request, so main only restores a database that main downloaded. The Go
+module cache is off: one dependency is not worth a cache entry another run
+could poison.
+
+**Coverage.** SonarQube Cloud's default quality gate requires 80% coverage
+on new code (ignored under 20 new lines). Without coverage reports every
+change would fail it, so CI produces Go (`coverage.out`) and Python
+(`coverage.xml`, from coverage.py, a test-only dependency) reports.
+
+### Waivers (designed, not built)
+
+The gate has no exceptions in phase 2. Sooner or later a finding will
+block main with no fix available; this is how it will be handled.
+
+- **Stored in the API**, as `POST /v1/waivers`: a finding fingerprint (not
+  a finding ID, so the waiver survives re-ingestion), an owner, a reason,
+  and an expiry. Not a file in the repository: anyone who can open a pull
+  request could waive their own finding in it.
+- **Expiry is required**: at most 90 days, 30 for critical or KEV findings.
+  An expired waiver stops applying on its own; there is no "forever".
+- **Lapses early** when the finding is resolved (it does not reapply if
+  the finding comes back) or when its CVE is newly listed in KEV, because
+  the risk the waiver accepted has changed.
+- **Never deleted.** Revoking sets a revoked time; history is the audit.
+- **The gate reports waived findings** separately instead of hiding them.
+- *Known gap until phase 4:* with one shared token, the API cannot tell who
+  granted a waiver, so the owner field is a claim, not an identity.
+  *Rejected:* waivers as comments in scanner config (`.trivyignore`). They
+  never expire, apply to every asset, and bypass Drawbridge's record.
 
 ### Integration tests against real Postgres
 
@@ -297,9 +459,11 @@ deploy, so its integrity matters as much as its confidentiality.
 **Trust boundaries.** (1) Network to API. (2) Scanner report content to the
 parser: reports describe attacker-influenced things (package names, file
 paths, image labels), so their content is untrusted even when the uploader
-is authenticated. (3) API to database. (4) Prioritizer to external feeds.
+is authenticated. (3) API to database. (4) Prioritizer to external feeds. (5) CI: pull request
+code, third-party actions and base images on one side; the registry,
+signing identity and the gate's decision on the other.
 
-| Threat | Mitigation in phase 1 | Gap, and where it closes |
+| Threat | Mitigation so far | Gap, and where it closes |
 |---|---|---|
 | Unauthenticated access | Bearer token on every `/v1` route; server refuses to start with a weak token; constant-time comparison | One shared secret gives no caller identity and no least privilege. Phase 4: mTLS with SPIFFE identities. |
 | Token theft in transit | Server binds to loopback by default; CLI refuses to send the token over plain HTTP to a remote host and refuses redirects | No TLS on the server yet. Phase 4. |
@@ -313,6 +477,15 @@ is authenticated. (3) API to database. (4) Prioritizer to external feeds.
 | Poisoned threat feed | Feeds fetched over HTTPS only; size capped; strict parsing; values range-checked again by the API | A compromised feed could still raise or lower scores within valid ranges. Offline snapshots allow pinning. |
 | Compromised database credentials | Pool is bounded | Static password in an environment variable. Phase 5: short-lived credentials from a broker. |
 | Tampering with history | None | Phase 5: hash-chained audit log. |
+| Image swapped between scan and publish | Built once as an OCI tarball; its manifest digest is recomputed and compared in every job; pushed with `--preserve-digests` and re-hashed from the registry before signing; signed by digest, never by tag | The sign job trusts the artifact store for availability, not integrity. |
+| Unscanned or rejected image published | Nothing is pushed before the gate passes; sign needs gate | A person with write access can still push to the registry by hand. Phase 3: the admission webhook only admits signed digests. |
+| Malicious or hijacked GitHub Action | Every action pinned to a commit SHA; Dependabot updates with a 7-day cooldown; actionlint and zizmor | A pinned action can still be malicious at that SHA; review updates. |
+| Compromised build dependency | Base images pinned by digest; `go mod verify`; Python test tools hash-pinned; no third-party Python in gate or sign | Build tools downloaded by actions (Trivy, cosign, the Sonar scanner) are trusted as the actions verify them. |
+| Pull request code stealing secrets or tokens | `pull_request` trigger only; fork pull requests get no secrets and skip SonarQube; `permissions: {}` by default; checkouts keep no token; `id-token` and `packages` only in sign, only on main | Same-repository branches can read `SONAR_TOKEN`; an environment would narrow it. |
+| Forged signature | Keyless cosign: short-lived certificate bound to this workflow on main, logged in Rekor; verified in the same job | Verification at deploy time arrives in phase 3. |
+| Threat feed unreachable from CI | Bounded retries; then the gate fails closed (exit 2) and unscored findings count as violations | An outage blocks releases until it ends (see "Threat feeds down"). |
+| CI cache poisoning | Trivy cache keyed by date; pull request caches cannot be restored on main; Go module cache off | |
+| CI API token leak | Generated per job, masked before use, never stored, dies with the runner | |
 
 ## 7. What breaks first at scale
 

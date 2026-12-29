@@ -1,6 +1,7 @@
 # Code walkthrough
 
-A guided reading order for the phase 1 code, written for someone who knows
+A guided reading order for the code (phase 1, then the phase 2 pipeline from
+stop 9), written for someone who knows
 Python and security but is new to Go. Each stop lists what to read, the Go
 ideas it introduces, and questions to answer out loud before moving on. If
 you can answer them without looking, you can defend that file in an
@@ -206,6 +207,60 @@ Order: `scoring.py`, `feeds.py`, `enrich.py`, `client.py`, `cli.py`.
 - `scripts/demo.sh` refuses a database that already has findings. Why is
   that a guard against mistakes and not a security control? How does
   `tests/test_demo.py` test a shell script?
+
+### 9. `Dockerfile` and the `healthcheck` mode in `main.go`
+
+Read the Dockerfile top to bottom, then `healthcheck()` in
+`cmd/drawbridge-api/main.go` and its tests in `main_test.go`.
+
+- Why two stages? What is in the final image, and what is deliberately not?
+- Why pin base images by digest, and what keeps the pins from going stale?
+- The image has no shell. How does the Docker health check work anyway, and
+  why does it rewrite `0.0.0.0` to `127.0.0.1`?
+- Why does the image keep the loopback default instead of listening on
+  every interface?
+- Why `USER 65532:65532` as numbers rather than `nonroot`?
+
+### 10. The digest chain: `trivyDigest` in `parser/trivy.go` and `python/drawbridge/oci.py`
+
+Read `trivyDigest` and `TestTrivyImageDigest`, then `manifest_digest` and
+`tests/test_oci.py`.
+
+- What is the difference between a manifest digest and a config digest?
+  Which one did the old code store for a local scan, and why was that wrong?
+- Why refuse a declared digest that contradicts the report's
+  `RepoDigests`, instead of preferring one of them?
+- `manifest_digest` reads the tarball without extracting it. What attack
+  does that avoid?
+- Why refuse an image index, rather than pick the first manifest in it?
+- Walk the digest from the build job to the signature. At which points is
+  it recomputed from bytes, and why not just pass it along?
+
+### 11. `.github/workflows/ci.yml`: the pipeline
+
+Read the header comment, then each job. Keep DESIGN.md "The build pipeline"
+open beside it.
+
+- Why `permissions: {}` at the top, and which job gets `id-token: write`?
+  What could an attacker do with that permission in another job?
+- Why pin actions to SHAs when they have version tags?
+- Why `pull_request` and not `pull_request_target`? What happens on a pull
+  request from a fork?
+- How is the gate's API token created, and why not use a repository
+  secret?
+- Why does the gate run the built image instead of `go run`?
+- A feed is down. Follow the run from `enrich` to the end. What fails,
+  with which exit code, and what does a person do next?
+
+### 12. `cli.py` `gate` and `sonar-export`, `sonar.py`, retries in `feeds.py`
+
+- Why is an unscored finding a gate violation?
+- Why exit 2 for errors instead of 1?
+- Why does `sonar-export` refuse at 10,000 issues, and why check that the
+  total does not change between pages?
+- Which feed failures are retried, which are not, and why is the number of
+  retries bounded?
+- Why does `sonar-export` write to a temporary file and rename it?
 
 ## System design practice
 

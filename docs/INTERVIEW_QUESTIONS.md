@@ -39,3 +39,23 @@ Trivy versions, and the demo refuses a database already in use.
    backfilled value?
 5. Why does a changed misconfiguration ID matter to the lifecycle, and why
    drop the `AVD-` prefix rather than reformat `DS002` into `DS-0002`?
+
+## Task: phase 2, the secure build pipeline
+
+Added: a distroless image with a built-in health check; CI that tests,
+analyses, builds, gates and then signs; manifest digests recorded and
+checked across jobs; `drawbridge gate`, `sonar-export` and `image-digest`;
+feed retries; errors exit 2.
+
+1. The gate judges an image in one job and another job signs it. How do
+   you prove the signed image is the one that was judged, and what would go
+   wrong with `docker push` instead of `skopeo copy --preserve-digests`?
+2. Why did storing Trivy's `ImageID` as the digest break phase 3 before it
+   was written, and why is the digest declared by the uploader rather than
+   worked out by the server?
+3. EPSS is down during a release. What does the pipeline do, what does
+   that cost, and why is failing open worse?
+4. Keyless signing has no key to steal. What does an attacker need to
+   steal or control instead, and what does `--certificate-identity` check?
+5. Under the current scoring, a SonarQube critical finding can never fail
+   `--max-risk 80`. Why, and is that a bug or a policy choice?

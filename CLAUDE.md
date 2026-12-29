@@ -30,6 +30,8 @@ python/drawbridge/      CLI, API client, threat feeds, risk scoring
 samples/                example reports and feed snapshots
 docs/                   DESIGN.md (decisions, threat model), WALKTHROUGH.md,
                         INTERVIEW_QUESTIONS.md
+.github/workflows/      CI: test, sast, build, gate, sign
+Dockerfile              the API image (distroless, non-root)
 ```
 
 ## Commands

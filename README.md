@@ -4,14 +4,14 @@ A security control plane for deployments. Drawbridge collects vulnerability
 findings from several scanners, works out which ones matter, and (in later
 phases) decides what is allowed to ship.
 
-**Status: phase 1 of 6.** The findings service, risk prioritizer and CLI are
-built and tested. The Trivy parser has been checked against real Trivy 0.77
-output (image, filesystem and config scans) and the prioritizer against the
-live EPSS and KEV feeds. A scan resolves only the kinds of finding it looked
-for, so separate Trivy filesystem and config scans of one project can be
-uploaded under one name. The Nessus parser has not yet been checked against
-a real export. The deploy gate, workload identity and the rest are on the
-[roadmap](#roadmap).
+**Status: phase 2 of 6.** Phase 1 (the findings service, risk prioritizer
+and CLI) is built and tested; the Trivy parser has been checked against
+real Trivy 0.77 output and the prioritizer against the live EPSS and KEV
+feeds. The Nessus parser has not yet been checked against a real export.
+Phase 2 (the build pipeline below) is written, linted and dry-run locally;
+it has not run on GitHub Actions yet, so the parts only CI can exercise
+(SonarQube Cloud, the registry push, signing) are unverified. The deploy
+gate, workload identity and the rest are on the [roadmap](#roadmap).
 
 ## What phase 1 does
 
@@ -39,6 +39,63 @@ flowchart LR
 
 The API is the only component that touches the database. Everything else is
 a client of it, which gives one place to authenticate, authorize and audit.
+
+## What phase 2 adds: the build pipeline
+
+Every push and pull request to main runs `.github/workflows/ci.yml`:
+
+    test ──┬── sast ───┐
+           └── build ──┴── gate ── sign (push to main only)
+
+- **test**: Go and Python tests, the SQL against a real Postgres, coverage.
+- **sast**: SonarQube Cloud analysis and its quality gate, then
+  `drawbridge sonar-export` writes every issue into one file.
+- **build**: the image (`Dockerfile`: a static binary on distroless,
+  non-root, bases pinned by digest) as an OCI tarball, its CycloneDX SBOM,
+  and Trivy scans of the image and the repository.
+- **gate**: starts Drawbridge from the image just built, uploads this run's
+  results, scores them live with EPSS and KEV, and runs
+  `drawbridge gate --max-risk 80 --fail-on-kev`.
+- **sign**: pushes the exact digest the gate judged to
+  `ghcr.io/sujith-taridalu/drawbridge`, signs it with keyless cosign and
+  attests the SBOM.
+
+Why it is built this way is in [docs/DESIGN.md](docs/DESIGN.md), "The
+build pipeline".
+
+### Verify an image
+
+```sh
+IMAGE=ghcr.io/sujith-taridalu/drawbridge@sha256:...   # always by digest
+ID=https://github.com/Sujith-Taridalu/drawbridge/.github/workflows/ci.yml@refs/heads/main
+cosign verify --certificate-identity "$ID" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com "$IMAGE"
+cosign verify-attestation --type cyclonedx --certificate-identity "$ID" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com "$IMAGE"
+```
+
+### One-time setup on GitHub
+
+1. **SonarQube Cloud**: import the repository (Free plan). Check that the
+   organization and project keys match `SONAR_ORGANIZATION` and
+   `SONAR_PROJECT_KEY` at the top of `ci.yml`. Under Administration →
+   Analysis Method, turn **Automatic Analysis off** (CI analysis and
+   automatic analysis cannot both run). Set a **new code definition**
+   (for example "Previous version"), or the quality gate shows "Not
+   computed".
+2. Create a SonarQube Cloud token and save it as the repository secret
+   `SONAR_TOKEN`.
+3. After the first push to main, the image appears under the repository's
+   Packages. Packages start private; make it public if you want anyone to
+   pull and verify it.
+4. Once a run on main is green, make the `gate` job a required status check
+   for main.
+
+### Exit codes
+
+The CLI exits 0 on success, 1 when the gate or a digest check fails, and 2
+on any error (bad input, the API or a feed unreachable). CI fails on both,
+but the log says which happened.
 
 ## Quick start
 
@@ -154,6 +211,9 @@ internal/api/           HTTP routes, middleware, input validation
 python/drawbridge/      CLI, API client, threat feeds, risk scoring
 samples/                example scanner reports and feed snapshots
 docs/                   design document, code walkthrough, interview questions
+.github/                CI workflow and Dependabot configuration
+Dockerfile              the API image
+sonar-project.properties  SonarQube Cloud analysis settings
 ```
 
 ## Known limits
@@ -172,14 +232,24 @@ docs/                   design document, code walkthrough, interview questions
   for secrets resolves the asset's open secrets. The API catches the
   opposite mistake (a report holding a kind it did not declare), not this
   one, because the report cannot show what was not looked for.
+- The gate has no waivers yet (designed in DESIGN.md). A finding with no
+  fix that scores above 80, or any KEV finding, blocks publishing until it
+  is fixed.
+- Under the current scoring, code and misconfiguration findings score at
+  most 61.75, so they never trip the CI gate; SonarQube's quality gate
+  covers code. A high-severity leaked secret scores exactly 80.0 and
+  passes `--max-risk 80`.
+- If EPSS or KEV is unreachable from CI after retries, the gate fails
+  (exit 2) and the run has to be retried.
 - A Windows path such as `C:\src\app` in a Trivy filesystem report is
   treated as relative and needs `--asset`.
 
 ## Roadmap
 
 1. **Core** (done): ingest, lifecycle, prioritizer, API, CLI.
-2. **Pipeline**: CI that scans Drawbridge itself with Trivy and SonarQube,
-   builds an SBOM and signs the image.
+2. **Pipeline** (built; first CI run pending): CI that scans Drawbridge
+   itself with Trivy and SonarQube, gates on the results, builds an SBOM
+   and signs the image.
 3. **Deploy gate**: a Kubernetes admission webhook that blocks images that
    are unsigned, unscanned or over policy.
 4. **Zero Trust**: SPIFFE/SPIRE workload identities and mutual TLS between
