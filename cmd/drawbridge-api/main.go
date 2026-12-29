@@ -7,6 +7,8 @@
 //	DRAWBRIDGE_API_TOKEN      bearer token, at least 32 characters (required)
 //	DRAWBRIDGE_ADDR           listen address (default 127.0.0.1:8080)
 //	DRAWBRIDGE_MAX_BODY_MB    largest accepted scan upload in MiB (default 64)
+//	DRAWBRIDGE_MAX_RISK       the gate fails on any finding scored above this (default 80)
+//	DRAWBRIDGE_MAX_SCAN_AGE   the deploy gate refuses scans older than this (default 168h)
 //
 // "drawbridge-api healthcheck" asks a running server on this host whether it
 // is alive and exits 0 or 1. The container image has no shell or curl, so
@@ -27,6 +29,7 @@ import (
 	"time"
 
 	"github.com/Sujith-Taridalu/drawbridge/internal/api"
+	"github.com/Sujith-Taridalu/drawbridge/internal/policy"
 	"github.com/Sujith-Taridalu/drawbridge/internal/store"
 )
 
@@ -61,6 +64,10 @@ func run(log *slog.Logger) error {
 	if err != nil || maxBodyMB < 1 {
 		return errors.New("DRAWBRIDGE_MAX_BODY_MB must be a positive integer")
 	}
+	pol, err := gatePolicy()
+	if err != nil {
+		return err
+	}
 
 	// This context is cancelled on Ctrl-C or SIGTERM, the signal Kubernetes
 	// sends before it stops a pod.
@@ -80,6 +87,7 @@ func run(log *slog.Logger) error {
 		Token:        os.Getenv("DRAWBRIDGE_API_TOKEN"),
 		MaxBodyBytes: maxBodyMB << 20,
 		Logger:       log,
+		Policy:       pol,
 	})
 	if err != nil {
 		return err
@@ -150,6 +158,30 @@ func healthcheck(addr string, timeout time.Duration) error {
 		return fmt.Errorf("/healthz answered %d", resp.StatusCode)
 	}
 	return nil
+}
+
+// gatePolicy reads the gate's numbers. A value that does not parse stops
+// the server: guessing a policy is worse than not starting.
+func gatePolicy() (policy.Policy, error) {
+	p := policy.Default
+	if raw := os.Getenv("DRAWBRIDGE_MAX_RISK"); raw != "" {
+		v, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			return p, errors.New("DRAWBRIDGE_MAX_RISK must be a number")
+		}
+		p.MaxRisk = v
+	}
+	if raw := os.Getenv("DRAWBRIDGE_MAX_SCAN_AGE"); raw != "" {
+		v, err := time.ParseDuration(raw)
+		if err != nil {
+			return p, errors.New("DRAWBRIDGE_MAX_SCAN_AGE must be a duration such as 168h")
+		}
+		p.MaxScanAge = v
+	}
+	if err := p.Validate(); err != nil {
+		return p, fmt.Errorf("gate policy: %w", err)
+	}
+	return p, nil
 }
 
 func envOr(key, fallback string) string {

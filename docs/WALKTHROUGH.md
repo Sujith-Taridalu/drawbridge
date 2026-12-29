@@ -1,7 +1,7 @@
 # Code walkthrough
 
 A guided reading order for the code (phase 1, then the phase 2 pipeline from
-stop 9), written for someone who knows
+stop 9, then the phase 3 deploy gate from stop 13), written for someone who knows
 Python and security but is new to Go. Each stop lists what to read, the Go
 ideas it introduces, and questions to answer out loud before moving on. If
 you can answer them without looking, you can defend that file in an
@@ -258,14 +258,98 @@ open beside it.
 ### 12. `cli.py` `gate` and `sonar-export`, `sonar.py`, retries in `feeds.py`
 
 - Why is an unscored finding a gate violation?
-- A high-severity secret scores exactly 80.0. Why add `--fail-on-secret`
-  instead of changing the comparison to `>=` or raising the score?
+- A high-severity secret scores exactly 80.0. Why do secrets fail by rule
+  (`--fail-on-secret` in phase 2, a rule in `internal/policy` now) instead
+  of changing the comparison to `>=` or raising the score?
 - Why exit 2 for errors instead of 1?
 - Why does `sonar-export` refuse at 10,000 issues, and why check that the
   total does not change between pages?
 - Which feed failures are retried, which are not, and why is the number of
   retries bounded?
 - Why does `sonar-export` write to a temporary file and rename it?
+
+### 13. `internal/policy/policy.go`: one set of rules for both gates
+
+Read `Evaluate` (CI's question: may this build ship?), then `EvaluateImage`
+(the cluster's: may this digest run?), then `Waiver.matches`. Go ideas:
+pure functions that take `now` as an argument so tests control time;
+`slices.Contains`; a full slice expression `rs[:n:n]` so `append` cannot
+overwrite the caller's array.
+
+- Which reasons can a waiver excuse, and which can it never? Why?
+- Why must the latest scan have looked for secrets, not only
+  vulnerabilities, before it can vouch for an image?
+- Why are old scores a reason to deny, separately from old scans?
+- A critical finding has a 60-day waiver. What happens, and why is the
+  limit 30 days?
+- Why does the policy take `now` as a parameter instead of calling
+  `time.Now()`?
+
+### 14. `internal/store/gate.go` and `migrations/003_deploy_gate.sql`
+
+`ImageEvidence` (`DISTINCT ON` picks each digest's latest scan),
+`SyncWaiverFile` (one transaction, one advisory lock), and the CHECK
+constraints on the waivers table. Then `currentImageCondition`, the stale
+filter shared by listings and the summary.
+
+- Why does `ImageEvidence` return an entry for every digest asked about,
+  even unknown ones?
+- `SyncWaiverFile` refuses a key whose content changed. Why not update it?
+- The API validates waiver lengths and dates, and the table checks them
+  again. Why both?
+- What would go wrong if two waiver loads ran at once without the lock?
+- Why did digest-keyed assets need the "current image" filter, and what
+  does that filter get wrong (the blind spot)?
+
+### 15. `internal/api/gate.go`: verdicts and waivers over HTTP
+
+`handleVerdicts`, `handleWaiverFile`, and `decodeJSON`
+(`MaxBytesReader` plus `DisallowUnknownFields`). Tests:
+`internal/api/gate_test.go`, against the fake store.
+
+- Why are unknown JSON fields an error here?
+- Why does every verdict response include the policy it applied?
+- Why can `POST /v1/waivers` not set a file key?
+- Why is the limit 64 digests per request, and where else does 64 appear?
+- An ad-hoc waiver is logged. What does the log line contain, and what
+  must it never contain?
+
+### 16. `internal/admission/` and `cmd/drawbridge-webhook/main.go`
+
+`Images` (three container lists), `Digest` (the regular expression),
+`Decide` (enforce versus audit), `alreadyAdmitted` (updates), and
+`NewAPIClient` (where plain HTTP is allowed). The fixtures in
+`testdata/` are AdmissionReview requests as the API server sends them.
+Go ideas: `json.RawMessage` to decode the pod later; an interface
+(`Verdicts`) so tests can fake the API; `context.WithTimeout`.
+
+- Why write the AdmissionReview structs by hand instead of importing
+  `k8s.io/api`?
+- Why is `name:tag@sha256:…` accepted?
+- Drawbridge is down. What does the deployer see in enforce mode, and in
+  audit mode?
+- Why judge only new images on an UPDATE? What would break otherwise?
+- Why does the client refuse redirects, and why is plain HTTP allowed to
+  `*.svc` but not to an IP address?
+
+### 17. `deploy/kind/` and the scripts: the gate on a cluster
+
+`webhook.yaml` (failure policy, timeout, exempt namespaces),
+`cluster-image-policy.yaml`, `exclude-label-policy.yaml`,
+`drawbridge.yaml` (security contexts, NetworkPolicies), then
+`scripts/gate-up.sh`, `scripts/gate-mode.sh`, `scripts/e2e-kind.sh` and
+`scripts/e2e/replay.py`.
+
+- Why is drawbridge-system exempt from the gate, and what does that
+  exemption cost?
+- Why does the ClusterImagePolicy require two attestations and no plain
+  signature?
+- Walk through a break-glass: who can do it, what changes, and where is
+  it recorded?
+- How does the replay test show that a signature cannot be moved to
+  another image? Why was the "twin" worth adding?
+- The NetworkPolicies key on labels. Who can defeat them, and what
+  replaces labels in phase 4?
 
 ## System design practice
 
@@ -280,3 +364,6 @@ Use the project as rehearsal. Take ten minutes each, out loud:
    what is mitigated today, what is not, and which phase closes each gap.
 4. "This endpoint is slow under load. What do you do?" Measure first, then
    the ordered list in section 7.
+5. "Design a deploy gate for 500 clusters." Where does the policy live,
+   what happens when the gate is down, how do exceptions work, and how
+   do you know what is running?

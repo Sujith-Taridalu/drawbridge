@@ -359,6 +359,9 @@ func (p *Postgres) ListFindings(ctx context.Context, flt Filter) ([]StoredFindin
 	if flt.KEVOnly {
 		conds = append(conds, "f.kev")
 	}
+	if flt.CurrentSince != nil {
+		add(currentImageCondition, *flt.CurrentSince)
+	}
 	where := ""
 	if len(conds) > 0 {
 		where = "WHERE " + strings.Join(conds, " AND ")
@@ -422,7 +425,9 @@ func (p *Postgres) ApplyEnrichment(ctx context.Context, items []Enrichment, at t
 }
 
 // Summary returns the headline counts in a single pass over the table.
-func (p *Postgres) Summary(ctx context.Context, now time.Time) (Summary, error) {
+// With currentSince set, findings on image digests not scanned since then
+// are left out of the counts, and counted as stale images instead.
+func (p *Postgres) Summary(ctx context.Context, now time.Time, currentSince *time.Time) (Summary, error) {
 	s := Summary{OpenBySeverity: make(map[string]int)}
 	var crit, high, med, low, info int
 	err := p.db.QueryRowContext(ctx, `
@@ -438,7 +443,10 @@ func (p *Postgres) Summary(ctx context.Context, now time.Time) (Summary, error) 
 			count(*) FILTER (WHERE status = 'open' AND sla_due < $1),
 			count(*) FILTER (WHERE status = 'open' AND enriched_at IS NULL),
 			count(DISTINCT (asset_type, asset)) FILTER (WHERE status = 'open')
-		FROM findings`, now,
+		FROM findings f
+		WHERE $2::timestamptz IS NULL OR (f.asset_type <> 'image' OR strpos(f.asset, '@') = 0 OR EXISTS (
+			SELECT 1 FROM scan_assets sa JOIN scans s ON s.id = sa.scan_id
+			WHERE sa.asset_type = f.asset_type AND sa.asset = f.asset AND s.received_at >= $2))`, now, currentSince,
 	).Scan(&s.Open, &s.Resolved, &crit, &high, &med, &low, &info, &s.OpenKEV, &s.Overdue, &s.Unenriched, &s.AffectedAssets)
 	if err != nil {
 		return Summary{}, fmt.Errorf("summary: %w", err)
@@ -448,5 +456,10 @@ func (p *Postgres) Summary(ctx context.Context, now time.Time) (Summary, error) 
 	s.OpenBySeverity[string(finding.Medium)] = med
 	s.OpenBySeverity[string(finding.Low)] = low
 	s.OpenBySeverity[string(finding.Info)] = info
+	if currentSince != nil {
+		if s.StaleImageAssets, err = p.staleImageAssets(ctx, *currentSince); err != nil {
+			return Summary{}, err
+		}
+	}
 	return s, nil
 }

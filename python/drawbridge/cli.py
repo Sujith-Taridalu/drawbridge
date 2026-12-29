@@ -4,7 +4,13 @@
     drawbridge enrich
     drawbridge findings --min-risk 80
     drawbridge summary
-    drawbridge gate --max-risk 80 --fail-on-kev --fail-on-secret
+    drawbridge gate
+    drawbridge verdict sha256:...
+    drawbridge waivers-load policy/waivers.json
+    drawbridge waive --repository ghcr.io/acme/web --kind vulnerability --vuln-id CVE-... \
+        --component openssl --owner NAME --reason "..." --expires 2027-01-31
+    drawbridge waivers [--all]
+    drawbridge revoke ID
     drawbridge sonar-export --organization ORG --project KEY --output sonar.json
     drawbridge image-digest image.tar
     drawbridge sbom-label sbom.cdx.json --image ghcr.io/acme/web --digest sha256:...
@@ -24,9 +30,11 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from . import __version__
 from .client import APIError, Client
@@ -112,6 +120,7 @@ def cmd_findings(args: argparse.Namespace) -> int:
         cve=args.cve,
         min_risk=args.min_risk,
         kev="true" if args.kev else None,
+        stale="include" if args.include_stale else None,
     )
     if args.json:
         json.dump(page, sys.stdout, indent=2)
@@ -143,51 +152,145 @@ def _print_table(rows: list[tuple[str, ...]]) -> None:
         print("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())
 
 
-def _gate_reasons(finding: dict, max_risk: float, fail_on_kev: bool, fail_on_secret: bool) -> list[str]:
-    """Why one open finding breaks the policy; empty if it does not."""
-    reasons = []
-    risk = finding.get("risk_score")
-    # Fail closed: a gate that passed unscored findings would pass whenever
-    # the prioritizer had not run.
-    if risk is None:
-        reasons.append("not scored")
-    elif risk > max_risk:
-        reasons.append(f"risk {risk:.1f} > {max_risk:g}")
-    if fail_on_kev and finding.get("kev"):
-        reasons.append("known exploited")
-    # A leaked credential needs no exploit, so its score is beside the point:
-    # a high-severity secret scores exactly 80 and would pass --max-risk 80.
-    if fail_on_secret and finding.get("kind") == "secret":
-        reasons.append("leaked secret")
-    return reasons
+def _risk(value: float | None) -> str:
+    return "-" if value is None else f"{value:.1f}"
 
 
-def cmd_gate(args: argparse.Namespace) -> int:
-    findings = list(_client(args).iter_findings(status="open"))
-    broken = [
-        (f, r) for f in findings if (r := _gate_reasons(f, args.max_risk, args.fail_on_kev, args.fail_on_secret))
-    ]
-    policy = f"max risk {args.max_risk:g}"
-    if args.fail_on_kev:
-        policy += ", fail on KEV"
-    if args.fail_on_secret:
-        policy += ", fail on secrets"
-    if broken:
+def _print_verdict_findings(verdict: dict) -> None:
+    if verdict["violations"]:
         rows = [("ID", "RISK", "SEV", "VULNERABILITY", "COMPONENT", "ASSET", "WHY")]
-        for f, reasons in broken:
+        for v in verdict["violations"]:
             rows.append((
-                str(f["id"]),
-                "-" if f.get("risk_score") is None else f"{f['risk_score']:.1f}",
-                f["severity"],
-                _truncate(f["vuln_id"], 26),
-                _truncate(f["component"], 24),
-                _truncate(f["asset"], 40),
-                ", ".join(reasons),
+                str(v["finding_id"]),
+                _risk(v.get("risk_score")),
+                v["severity"],
+                _truncate(v["vuln_id"], 26),
+                _truncate(v["component"], 24),
+                _truncate(v["asset"], 40),
+                ", ".join(v["reasons"]),
             ))
         _print_table(rows)
         print()
-    print(f"gate: {len(findings)} open findings checked against {policy}: {len(broken)} break it")
-    return 1 if broken else 0
+    # Waived findings are shown, not hidden: a waiver is a decision someone
+    # should be able to see being used.
+    if verdict["waived"]:
+        rows = [("WAIVED", "RISK", "VULNERABILITY", "COMPONENT", "ASSET", "BY", "EXPIRES")]
+        for w in verdict["waived"]:
+            rows.append((
+                str(w["finding_id"]),
+                _risk(w.get("risk_score")),
+                _truncate(w["vuln_id"], 26),
+                _truncate(w["component"], 24),
+                _truncate(w["asset"], 40),
+                w["waiver"],
+                w["expires"][:10],
+            ))
+        _print_table(rows)
+        print()
+
+
+def cmd_gate(args: argparse.Namespace) -> int:
+    # The policy lives in the API (internal/policy), shared with the deploy
+    # gate. This command only asks for the verdict and prints it.
+    result = _client(args).verdict()
+    verdict, policy = result["verdict"], result["policy"]
+    _print_verdict_findings(verdict)
+    print(
+        f"gate: {verdict['checked']} open findings checked against max risk {policy['max_risk']:g} "
+        f"(KEV, secrets and unscored findings always fail): "
+        f"{len(verdict['violations'])} break it, {len(verdict['waived'])} waived"
+    )
+    return 0 if verdict["allowed"] else 1
+
+
+def cmd_verdict(args: argparse.Namespace) -> int:
+    result = _client(args).verdicts(args.digests)
+    denied = 0
+    for v in result["verdicts"]:
+        print(f"{v['digest']}: {'allowed' if v['allowed'] else 'denied'}")
+        for reason in v["reasons"]:
+            print(f"  - {reason}")
+        for w in v["waived"]:
+            print(f"  waived: {w['vuln_id']} in {w['component'] or '-'} by {w['waiver']} until {w['expires'][:10]}")
+        denied += not v["allowed"]
+    return 1 if denied else 0
+
+
+_DATE_ONLY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _instant(value: Any) -> Any:
+    """Turn a YYYY-MM-DD date into midnight UTC; leave anything else for the API to judge."""
+    if isinstance(value, str) and _DATE_ONLY.match(value):
+        return value + "T00:00:00Z"
+    return value
+
+
+_MAX_WAIVER_FILE_BYTES = 1024 * 1024
+
+
+def cmd_waivers_load(args: argparse.Namespace) -> int:
+    path = Path(args.file)
+    if path.stat().st_size > _MAX_WAIVER_FILE_BYTES:
+        raise ValueError(f"{path} is larger than {_MAX_WAIVER_FILE_BYTES} bytes")
+    doc = json.loads(path.read_text())
+    if not isinstance(doc, dict) or not isinstance(doc.get("waivers"), list):
+        raise ValueError(f'{path}: expected {{"waivers": [...]}}')
+    entries = []
+    for i, entry in enumerate(doc["waivers"]):
+        if not isinstance(entry, dict):
+            raise ValueError(f"{path}: waivers[{i}] is not an object")
+        # Every other field goes to the API as written, so a misspelled
+        # field is refused there rather than silently dropped here.
+        entries.append({**entry, "granted": _instant(entry.get("granted")), "expires": _instant(entry.get("expires"))})
+    result = _client(args).load_waiver_file(entries)
+    print(f"{path}: {result['created']} created, {result['unchanged']} unchanged, "
+          f"{result['revoked']} revoked (no longer in the file)")
+    return 0
+
+
+def cmd_waive(args: argparse.Namespace) -> int:
+    waiver = _client(args).create_waiver({
+        "repository": args.repository,
+        "kind": args.kind,
+        "vuln_id": args.vuln_id,
+        "component": args.component,
+        "owner": args.owner,
+        "reason": args.reason,
+        "expires": _instant(args.expires),
+    })
+    print(f"waiver {waiver['id']}: {waiver['vuln_id']} in {waiver['component'] or '-'} on {waiver['repository']} "
+          f"until {waiver['expires'][:10]}")
+    print("ad-hoc waivers bypass review; record lasting ones in policy/waivers.json")
+    return 0
+
+
+def cmd_waivers(args: argparse.Namespace) -> int:
+    ws = _client(args).waivers(include_inactive=args.all)
+    rows = [("ID", "KEY", "REPOSITORY", "VULNERABILITY", "COMPONENT", "OWNER", "EXPIRES", "STATE")]
+    for w in ws:
+        state = "active" if w["active"] else ("revoked" if w.get("revoked_at") else "expired")
+        rows.append((
+            str(w["id"]),
+            w.get("key") or "-",
+            _truncate(w["repository"], 40),
+            _truncate(w["vuln_id"], 26),
+            _truncate(w["component"], 24) or "-",
+            _truncate(w["owner"], 20),
+            w["expires"][:10],
+            state,
+        ))
+    _print_table(rows)
+    print(f"\n{len(ws)} waivers")
+    return 0
+
+
+def cmd_revoke(args: argparse.Namespace) -> int:
+    w = _client(args).revoke_waiver(args.id)
+    print(f"waiver {w['id']} revoked")
+    if w.get("key"):
+        print(f"remove {w['key']} from policy/waivers.json too, or the next load will refuse the file")
+    return 0
 
 
 def cmd_sonar_export(args: argparse.Namespace) -> int:
@@ -234,18 +337,8 @@ def cmd_sbom_label(args: argparse.Namespace) -> int:
     return 0
 
 
-def _score(text: str) -> float:
-    try:
-        value = float(text)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
-    if not 0 <= value <= 100:
-        raise argparse.ArgumentTypeError("a risk score is between 0 and 100")
-    return value
-
-
 def cmd_summary(args: argparse.Namespace) -> int:
-    s = _client(args).summary()
+    s = _client(args).summary(stale="include" if args.include_stale else None)
     if args.json:
         json.dump(s, sys.stdout, indent=2)
         print()
@@ -257,6 +350,9 @@ def cmd_summary(args: argparse.Namespace) -> int:
     print(f"not yet scored:  {s['unenriched']}")
     print(f"affected assets: {s['affected_assets']}")
     print(f"resolved:        {s['resolved']}")
+    if s.get("stale_image_assets"):
+        print(f"stale images:    {s['stale_image_assets']} not scanned within the scan age, left out above "
+              f"(drawbridge findings --include-stale)")
     return 0
 
 
@@ -305,19 +401,46 @@ def build_parser() -> argparse.ArgumentParser:
     findings.add_argument("--cve")
     findings.add_argument("--min-risk", type=float)
     findings.add_argument("--kev", action="store_true", help="only known exploited vulnerabilities")
+    findings.add_argument("--include-stale", action="store_true",
+                          help="include image digests not scanned within the scan age (old releases)")
     findings.add_argument("--limit", type=int, default=25)
     findings.add_argument("--json", action="store_true")
     findings.set_defaults(func=cmd_findings)
 
     summary = sub.add_parser("summary", help="show headline counts")
+    summary.add_argument("--include-stale", action="store_true",
+                         help="count image digests not scanned within the scan age too")
     summary.add_argument("--json", action="store_true")
     summary.set_defaults(func=cmd_summary)
 
-    gate = sub.add_parser("gate", help="fail when an open finding breaks policy")
-    gate.add_argument("--max-risk", type=_score, required=True, help="fail on any open finding scored above this")
-    gate.add_argument("--fail-on-kev", action="store_true", help="also fail on any known exploited vulnerability")
-    gate.add_argument("--fail-on-secret", action="store_true", help="also fail on any leaked secret, whatever its score")
+    gate = sub.add_parser("gate", help="fail when an open finding breaks the API's policy")
     gate.set_defaults(func=cmd_gate)
+
+    verdict = sub.add_parser("verdict", help="ask the deploy gate about image digests")
+    verdict.add_argument("digests", nargs="+", metavar="DIGEST", help="sha256:...")
+    verdict.set_defaults(func=cmd_verdict)
+
+    load = sub.add_parser("waivers-load", help="make the API's file waivers match a reviewed waiver file")
+    load.add_argument("file", help="policy/waivers.json")
+    load.set_defaults(func=cmd_waivers_load)
+
+    waive = sub.add_parser("waive", help="record an ad-hoc waiver (prefer policy/waivers.json)")
+    waive.add_argument("--repository", required=True, help="image repository without tag or digest")
+    waive.add_argument("--kind", required=True, choices=["vulnerability", "misconfiguration", "code"])
+    waive.add_argument("--vuln-id", required=True)
+    waive.add_argument("--component", default="")
+    waive.add_argument("--owner", required=True, help="who accepts the risk (a claim until phase 4)")
+    waive.add_argument("--reason", required=True)
+    waive.add_argument("--expires", required=True, help="YYYY-MM-DD (midnight UTC), at most 90 days away")
+    waive.set_defaults(func=cmd_waive)
+
+    waivers = sub.add_parser("waivers", help="list waivers")
+    waivers.add_argument("--all", action="store_true", help="include expired and revoked waivers")
+    waivers.set_defaults(func=cmd_waivers)
+
+    revoke = sub.add_parser("revoke", help="revoke a waiver now")
+    revoke.add_argument("id", type=int)
+    revoke.set_defaults(func=cmd_revoke)
 
     export = sub.add_parser("sonar-export", help="write every SonarQube issue of a project to one file")
     export.add_argument("--sonar-url", default=SONARCLOUD_URL, help=f"SonarQube base URL (default {SONARCLOUD_URL})")

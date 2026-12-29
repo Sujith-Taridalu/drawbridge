@@ -1,0 +1,33 @@
+{
+  "SchemaVersion": 2,
+  "ArtifactName": "e2e-fixture",
+  "ArtifactType": "container_image",
+  "Metadata": {
+    "OS": {
+      "Family": "debian",
+      "Name": "13.1"
+    }
+  },
+  "Results": [
+    {
+      "Target": "e2e-fixture (debian 13.1)",
+      "Class": "os-pkgs",
+      "Type": "debian",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2023-38545",
+          "PkgName": "libcurl4",
+          "InstalledVersion": "7.88.1-10",
+          "FixedVersion": "7.88.1-10+deb12u4",
+          "Severity": "CRITICAL",
+          "Title": "curl: heap buffer overflow in SOCKS5 proxy handshake",
+          "CVSS": {
+            "nvd": {
+              "V3Score": 9.8
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

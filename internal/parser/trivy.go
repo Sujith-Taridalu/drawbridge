@@ -96,6 +96,13 @@ func ParseTrivy(r io.Reader, opts Options) (finding.ScanResult, error) {
 	if err != nil {
 		return finding.ScanResult{}, err
 	}
+	// Findings belong to an asset name. If every release of
+	// ghcr.io/acme/web shared that name, scanning release B would resolve
+	// release A's findings, and the deploy gate would then admit A as
+	// clean. Named by digest, each release keeps its own findings.
+	if asset.Type == finding.AssetImage && asset.Digest != "" {
+		asset.Name = imageRepository(asset.Name) + "@" + asset.Digest
+	}
 
 	out := finding.ScanResult{Assets: []finding.Asset{asset}, Covered: covered}
 	for _, res := range rep.Results {
@@ -206,6 +213,19 @@ func trivyCoverage(scanners []string) ([]finding.Kind, error) {
 		return nil, errors.New("trivy: ?scanners= names no scanner whose findings are stored (vuln, misconfig, secret)")
 	}
 	return covered, nil
+}
+
+// imageRepository strips the tag and digest from an image reference:
+// "ghcr.io/acme/web:1.2@sha256:..." becomes "ghcr.io/acme/web". A colon
+// before the last slash is a registry port ("localhost:5000/web"), not a tag.
+func imageRepository(ref string) string {
+	if i := strings.Index(ref, "@"); i >= 0 {
+		ref = ref[:i]
+	}
+	if i := strings.LastIndex(ref, ":"); i > strings.LastIndex(ref, "/") {
+		ref = ref[:i]
+	}
+	return ref
 }
 
 // manifestDigest is the form of an OCI manifest digest. Lower-case hex only:

@@ -17,7 +17,8 @@ COPY cmd ./cmd
 COPY internal ./internal
 # CGO_ENABLED=0 gives a static binary that needs no libc in the final image.
 # -trimpath keeps the build machine's paths out of the binary.
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/drawbridge-api ./cmd/drawbridge-api
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/drawbridge-api ./cmd/drawbridge-api && \
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/drawbridge-webhook ./cmd/drawbridge-webhook
 
 # --- final stage -----------------------------------------------------------
 # distroless/static: CA certificates, tzdata and /etc/passwd, nothing else.
@@ -28,7 +29,10 @@ LABEL org.opencontainers.image.source="https://github.com/Sujith-Taridalu/drawbr
       org.opencontainers.image.description="Drawbridge findings API" \
       org.opencontainers.image.licenses="NOASSERTION"
 
+# Both binaries ship in one image: one build, one scan, one signature. The
+# image runs the API; the webhook's Deployment names /drawbridge-webhook.
 COPY --from=build /out/drawbridge-api /drawbridge-api
+COPY --from=build /out/drawbridge-webhook /drawbridge-webhook
 
 # The nonroot image already runs as 65532. Saying so numerically lets
 # Kubernetes' runAsNonRoot check it without reading /etc/passwd.

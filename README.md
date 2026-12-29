@@ -4,14 +4,12 @@ A security control plane for deployments. Drawbridge collects vulnerability
 findings from several scanners, works out which ones matter, and (in later
 phases) decides what is allowed to ship.
 
-**Status: phase 2 of 6.** Phase 1 (the findings service, risk prioritizer
-and CLI) is built and tested; the Trivy parser has been checked against
-real Trivy 0.77 output and the prioritizer against the live EPSS and KEV
-feeds. The Nessus parser has not yet been checked against a real export.
-Phase 2 (the build pipeline below) is written, linted and dry-run locally;
-it has not run on GitHub Actions yet, so the parts only CI can exercise
-(SonarQube Cloud, the registry push, signing) are unverified. The deploy
-gate, workload identity and the rest are on the [roadmap](#roadmap).
+**Status: phase 3 of 6.** Phase 1 (the findings service, risk prioritizer
+and CLI) and phase 2 (the build pipeline) are merged; main's CI is green
+and its images are signed. Phase 3 (the deploy gate below) runs on a local
+kind cluster and passes its end-to-end test there; it has not run on any
+other cluster. The Nessus parser has still not been checked against a real
+export. Workload identity and the rest are on the [roadmap](#roadmap).
 
 ## What phase 1 does
 
@@ -54,14 +52,47 @@ Every push and pull request to main runs `.github/workflows/ci.yml`:
   non-root, bases pinned by digest) as an OCI tarball, its CycloneDX SBOM,
   and Trivy scans of the image and the repository.
 - **gate**: starts Drawbridge from the image just built, uploads this run's
-  results, scores them live with EPSS and KEV, and runs
-  `drawbridge gate --max-risk 80 --fail-on-kev --fail-on-secret`.
+  results, scores them live with EPSS and KEV, loads the reviewed waivers
+  from `policy/waivers.json`, and runs `drawbridge gate`, which asks the
+  API for its verdict (policy: risk above 80, KEV, secrets and unscored
+  findings fail).
 - **sign**: pushes the exact digest the gate judged to
   `ghcr.io/sujith-taridalu/drawbridge`, signs it with keyless cosign and
   attests the SBOM.
 
 Why it is built this way is in [docs/DESIGN.md](docs/DESIGN.md), "The
 build pipeline".
+
+## What phase 3 adds: the deploy gate
+
+On a Kubernetes cluster (a local kind cluster for now), a pod is admitted
+only if every image it names, init and `kubectl debug` containers
+included, is:
+
+1. **referenced by digest**, never a tag;
+2. **signed by this repository's CI on main**: sigstore policy-controller
+   checks the signature and the SBOM attestation (identity, issuer, Rekor);
+3. **known to Drawbridge and within policy**: scanned for vulnerabilities
+   and secrets in the last 7 days, scored, nothing over 80 unless waived,
+   no KEV finding and no secret.
+
+The Drawbridge webhook asks the API (`POST /v1/verdicts`), so CI and the
+cluster apply the same rules (`internal/policy`) and the same waivers
+(`policy/waivers.json`). A pod nobody can judge is denied. Audit mode is
+the rollout mode and the break-glass, and it is recorded. Decisions and
+trade-offs: [docs/DESIGN.md](docs/DESIGN.md), "The deploy gate".
+
+```sh
+make gate-up            # kind cluster, Drawbridge, webhook, policy-controller (needs docker, kind, kubectl, helm)
+scripts/import-image.sh ghcr.io/sujith-taridalu/drawbridge@sha256:...   # Trivy scan into Drawbridge
+kubectl run app --image=ghcr.io/sujith-taridalu/drawbridge@sha256:...   # admitted, or told why not
+scripts/gate-api.sh verdict sha256:...                                  # the same question from the CLI
+make gate-waivers       # load policy/waivers.json
+scripts/gate-mode.sh audit "INC-42: KEV in base image, fix due Friday"  # break-glass, recorded
+scripts/gate-mode.sh enforce "INC-42 closed"
+make gate-rescan        # rescan every image the cluster is running (run daily)
+make e2e-kind           # the end-to-end test on a throwaway cluster
+```
 
 ### Verify an image
 
@@ -127,16 +158,18 @@ database that already has findings unless given `--force`.
 ./scripts/demo.sh
 ```
 
-It uploads three reports, scores the findings, then uploads a scan of the
-rebuilt image and shows four findings being resolved:
+It uploads three reports, scores the findings, uploads a scan of the
+rebuilt image (a new digest, so a new release whose findings are tracked
+separately), then a SonarQube export without the fixed issue, which
+resolves it:
 
 ```
 ID  RISK  SEV       KEV  EPSS   DUE   VULNERABILITY             COMPONENT      ASSET
 10  98.0  critical  yes  0.944  7d    NESSUS-155999             8080/tcp       web01.lab.local
-7   95.0  critical       -      7d    SECRET-aws-access-key-id  app/config.py  registry.example.com/web/nginx:stable
-1   90.0  high      yes  0.710  7d    CVE-2023-4911             libc6          registry.example.com/web/nginx:stable
+7   95.0  critical       -      7d    SECRET-aws-access-key-id  app/config.py  registry.example.com/web/nginx@sha256:a…
+1   90.0  high      yes  0.710  7d    CVE-2023-4911             libc6          registry.example.com/web/nginx@sha256:a…
 ...
-4   12.2  low            0.002  180d  CVE-2011-3374             apt            registry.example.com/web/nginx:stable
+4   12.2  low            0.002  180d  CVE-2011-3374             apt            registry.example.com/web/nginx@sha256:a…
 ```
 
 With your own scanners:
@@ -168,10 +201,14 @@ All `/v1` routes need `Authorization: Bearer <token>`.
 | Route | Purpose |
 |---|---|
 | `POST /v1/scans?source=trivy\|sonarqube\|nessus` | Upload a raw report. For Trivy, `scanners=` is required: the value of trivy's `--scanners` flag (`vuln`, `misconfig`, `secret`, `license`). Optional `Idempotency-Key` header makes retries safe. `asset=` names the scanned asset for reports that do not: required for a clean SonarQube export and for `trivy fs` or `trivy config` of a relative path such as `.`. |
-| `GET /v1/findings` | List findings, riskiest first. Filters: `status`, `severity`, `asset`, `source`, `cve`, `kev`, `min_risk`, `limit`, `offset`. |
+| `GET /v1/findings` | List findings, riskiest first. Filters: `status`, `severity`, `asset`, `source`, `cve`, `kev`, `min_risk`, `limit`, `offset`. Image digests not scanned within the scan age are left out unless `stale=include`. |
 | `GET /v1/findings/{id}` | One finding. |
 | `POST /v1/enrichments` | Attach EPSS, KEV, risk score and deadline to findings. Used by the prioritizer. |
-| `GET /v1/summary` | Headline counts. |
+| `GET /v1/summary` | Headline counts, including `stale_image_assets`. |
+| `GET /v1/verdict` | CI gate: every open finding judged against the policy, with violations and waived findings. |
+| `POST /v1/verdicts` | Deploy gate: `{"digests": [...]}` (at most 64) judged one by one. |
+| `GET`/`POST /v1/waivers`, `POST /v1/waivers/{id}/revoke` | List waivers (`?all=true` includes expired and revoked), create an ad-hoc one, revoke one. |
+| `PUT /v1/waivers/file` | Make the API's file waivers match a reviewed waiver file. |
 | `GET /healthz`, `GET /readyz` | Liveness and readiness probes. No token needed. |
 
 ## How the risk score works
@@ -198,6 +235,7 @@ The reasoning behind them is in [docs/DESIGN.md](docs/DESIGN.md).
 ```sh
 make test               # Go unit tests and Python tests; no database needed
 make test-integration   # also runs the SQL against a real Postgres
+make e2e-kind           # the deploy gate on a throwaway kind cluster
 ```
 
 The store tests run against a real database on purpose: the interesting
@@ -212,11 +250,17 @@ internal/finding/       the normalized finding model and its fingerprint
 internal/parser/        one file per scanner format
 internal/store/         Postgres: schema migrations and all SQL
 internal/api/           HTTP routes, middleware, input validation
+internal/policy/        the gate's rules, shared by CI and the deploy gate
+internal/admission/     the admission webhook: AdmissionReview, images, decision
+cmd/drawbridge-webhook/ the webhook binary: TLS, configuration, shutdown
+deploy/kind/            the kind cluster, Drawbridge manifests, policies
+policy/                 waivers.json, the reviewed list of accepted risks
+scripts/                demo, gate-up, gate-mode, imports, the kind e2e test
 python/drawbridge/      CLI, API client, threat feeds, risk scoring
 samples/                example scanner reports and feed snapshots
 docs/                   design document, code walkthrough, interview questions
 .github/                CI workflow and Dependabot configuration
-Dockerfile              the API image
+Dockerfile              the image (API and webhook binaries)
 sonar-project.properties  SonarQube Cloud analysis settings
 ```
 
@@ -236,9 +280,19 @@ sonar-project.properties  SonarQube Cloud analysis settings
   for secrets resolves the asset's open secrets. The API catches the
   opposite mistake (a report holding a kind it did not declare), not this
   one, because the report cannot show what was not looked for.
-- The gate has no waivers yet (designed in DESIGN.md). A finding with no
-  fix that scores above 80, or any KEV finding, blocks publishing until it
-  is fixed. So does any leaked secret, whatever its score.
+- Waivers excuse only a score above 80. A KEV finding or a leaked secret
+  blocks publishing until it is fixed; at deploy time the only way past
+  one is audit mode (the break-glass).
+- The deploy gate runs on kind only. Drawbridge in the cluster runs an
+  image built from the checkout, because the signed releases predate the
+  webhook binary and are amd64 only. Scans are imported by hand or by
+  `scripts/rescan.sh`; nothing rescans in the cluster yet.
+- The default view hides an image that is still running but has not been
+  rescanned within 7 days (DESIGN.md, "The current-image blind spot").
+- When both admission webhooks deny a pod, which one's message kubectl
+  shows is not fixed.
+- Anyone with the API token can upload a clean scan for any digest, or
+  create a waiver outside review. Phase 4.
 - Under the current scoring, code and misconfiguration findings score at
   most 61.75, so they never trip the CI gate's score limit; SonarQube's
   quality gate covers code.
@@ -250,11 +304,12 @@ sonar-project.properties  SonarQube Cloud analysis settings
 ## Roadmap
 
 1. **Core** (done): ingest, lifecycle, prioritizer, API, CLI.
-2. **Pipeline** (built; first CI run pending): CI that scans Drawbridge
-   itself with Trivy and SonarQube, gates on the results, builds an SBOM
-   and signs the image.
-3. **Deploy gate**: a Kubernetes admission webhook that blocks images that
-   are unsigned, unscanned or over policy.
+2. **Pipeline** (done): CI that scans Drawbridge itself with Trivy and
+   SonarQube, gates on the results, builds an SBOM and signs the image.
+3. **Deploy gate** (built, on kind): a Kubernetes admission webhook that
+   blocks images that are unsigned, unscanned or over policy. Next: a
+   multi-arch release image the cluster can run, rescans inside the
+   cluster, and Drawbridge knowing which digests are running.
 4. **Zero Trust**: SPIFFE/SPIRE workload identities and mutual TLS between
    every component; the bearer token goes away. Revisit the accepted
    SonarQube finding `go:S5332` (plain-HTTP health check): the health

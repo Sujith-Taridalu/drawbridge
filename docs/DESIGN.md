@@ -1,7 +1,8 @@
 # Drawbridge design
 
-This document explains what Drawbridge is for, how phase 1 works, and why it
-is built the way it is. Each decision lists the alternative that was not
+This document explains what Drawbridge is for, how it works (the findings
+service, the build pipeline, and the deploy gate), and why it is built the
+way it is. Each decision lists the alternative that was not
 chosen, because the trade-off is the interesting part.
 
 ## 1. Problem
@@ -43,10 +44,26 @@ EPSS + KEV feeds ──> prioritizer ─┘
 
 | Component | Language | Responsibility |
 |---|---|---|
-| `drawbridge-api` | Go | Parse, validate, store, serve. The only database client. |
-| `drawbridge` CLI | Python | Upload reports, list findings, run the prioritizer. |
+| `drawbridge-api` | Go | Parse, validate, store, serve. Judges verdicts for both gates (`internal/policy`). The only database client. |
+| `drawbridge` CLI | Python | Upload reports, list findings, run the prioritizer, load waivers. |
 | Prioritizer | Python | Join findings with EPSS and KEV, compute score and deadline. |
+| `drawbridge-webhook` | Go | Kubernetes admission: refuse tags, ask the API about each image digest. An API client. |
+| policy-controller | (sigstore) | Kubernetes admission: verify each image's signature and SBOM attestation. |
 | Postgres | | All state. |
+
+The deploy gate, in a cluster:
+
+```
+kubectl apply ──> kube-apiserver ──┬──> drawbridge-webhook ──HTTP──> API ──> Postgres
+                                   │      (digest? scanned? in policy?)
+                                   ├──> policy-controller ──> registry, Sigstore
+                                   │      (signed by ci.yml on main?)
+                                   └──> ValidatingAdmissionPolicy (CEL)
+                                          (no label that turns checks off)
+```
+
+Every admission webhook must allow the pod; the API server calls them in
+parallel.
 
 **Why the API is the only database client.** The prioritizer could write
 scores straight into Postgres, and that would be less code. It would also
@@ -372,22 +389,23 @@ nothing, so a feed outage does not block a clean build.
 failure, but the log says which: "blocked by policy" needs a fix or a
 waiver, "could not decide" needs a retry.
 
-**The gate's policy.** `gate --max-risk 80 --fail-on-kev --fail-on-secret`
-fails on any open finding scored above 80, on KEV, on any leaked secret, or
-on any finding not scored at all. Under the current scoring, findings
+**The gate's policy.** The gate fails on any open finding scored above 80,
+on KEV, on any leaked secret, or on any finding not scored at all. (In
+phase 2 these were the CLI flags `--max-risk 80 --fail-on-kev
+--fail-on-secret`; phase 3 moved the rules into the API, see "The deploy
+gate".) Under the current scoring, findings
 without EPSS data (code, misconfigurations) can score at most 61.75
 (critical impact 0.95 × likelihood factor 0.65), so they never trip the
 score limit; SonarQube's own quality gate blocks those.
 
 **Secrets fail the gate by rule, not by score.** A critical leaked secret
 scores 95, but a high one scores exactly 80.0 and, because the comparison
-is strict, passes `--max-risk 80`. A leaked credential needs no exploit:
+is strict, passes a limit of 80. A leaked credential needs no exploit:
 anyone who can read the image or the repository can use it, so its score
-says little about the risk. `--fail-on-secret` fails on any open secret
-finding whatever its score, the same way `--fail-on-kev` overrides the
-score for known exploitation. *Rejected:* changing the comparison to
+says little about the risk. So any open secret fails, whatever its score,
+the same way KEV overrides the score for known exploitation. *Rejected:* changing the comparison to
 `>=`. That would also block every other finding at exactly 80 and change
-what `--max-risk` means everywhere. *Rejected:* raising the secret score.
+what the limit means everywhere. *Rejected:* raising the secret score.
 The score drives fix deadlines too, and the problem is the gate's policy,
 not the ranking.
 
@@ -447,26 +465,217 @@ on new code (ignored under 20 new lines). Without coverage reports every
 change would fail it, so CI produces Go (`coverage.out`) and Python
 (`coverage.xml`, from coverage.py, a test-only dependency) reports.
 
-### Waivers (designed, not built)
+### The deploy gate
 
-The gate has no exceptions in phase 2. Sooner or later a finding will
-block main with no fix available; this is how it will be handled.
+Phase 3 gates what runs, not only what ships. On a cluster, a pod is
+admitted only if every image it names (containers, init containers,
+ephemeral containers) is (1) referenced by digest, (2) signed by this
+repository's CI workflow on main, and (3) known to Drawbridge, scanned
+recently enough, and within policy, allowing for waivers.
 
-- **Stored in the API**, as `POST /v1/waivers`: a finding fingerprint (not
-  a finding ID, so the waiver survives re-ingestion), an owner, a reason,
-  and an expiry. Not a file in the repository: anyone who can open a pull
-  request could waive their own finding in it.
-- **Expiry is required**: at most 90 days, 30 for critical or KEV findings.
-  An expired waiver stops applying on its own; there is no "forever".
-- **Lapses early** when the finding is resolved (it does not reapply if
-  the finding comes back) or when its CVE is newly listed in KEV, because
-  the risk the waiver accepted has changed.
-- **Never deleted.** Revoking sets a revoked time; history is the audit.
-- **The gate reports waived findings** separately instead of hiding them.
-- *Known gap until phase 4:* with one shared token, the API cannot tell who
-  granted a waiver, so the owner field is a claim, not an identity.
-  *Rejected:* waivers as comments in scanner config (`.trivyignore`). They
-  never expire, apply to every asset, and bypass Drawbridge's record.
+**One policy, in the API.** `internal/policy` holds every rule. Two
+endpoints apply it: `GET /v1/verdict` judges every open finding (CI's
+question: may this build ship?) and `POST /v1/verdicts` judges image
+digests (the cluster's question: may these images run?). `drawbridge gate`
+and the webhook only ask and report. The numbers come from the API's
+configuration (`DRAWBRIDGE_MAX_RISK`, default 80; `DRAWBRIDGE_MAX_SCAN_AGE`,
+default 7 days, at most 30); KEV, secrets and unscored findings always fail
+and have no switch. Each response says which policy it applied.
+*Rejected:* the rules in the webhook, or kept in the CLI. Two copies of a
+policy drift, and the one that drifts is the one nobody tests.
+*Rejected:* OPA Gatekeeper or Kyverno. A second policy language and a
+second component, to evaluate rules that need Drawbridge's data anyway.
+
+**Two webhooks, each doing one job.** Drawbridge's webhook checks digests
+and scans; sigstore policy-controller checks signatures. *Rejected:*
+verifying signatures inside our webhook with sigstore-go. It is the
+right library, but it brings a large dependency tree (TUF, Rekor and
+Fulcio clients, crypto) into a service with one dependency, and it would
+make us the maintainers of the part that is easiest to get subtly wrong.
+policy-controller is Sigstore's own admission controller. The cost: the
+API server calls the webhooks in parallel, so when both deny, which
+message the deployer sees is not fixed; a signature check takes about 1.5
+to 2 seconds, with no cache we could see.
+
+**Attestations, not signatures.** CI signs with cosign v3, which writes
+the signature as a Sigstore bundle. policy-controller v0.15.1 (the first
+release built on cosign v3) verifies bundle-format *attestations* but not
+bundle-format *signatures*: "bundle support for image signatures is not
+yet implemented", in v0.13.1, v0.15.1 and main. A cosign v3 signature is
+itself a DSSE envelope with the predicate type
+`https://sigstore.dev/cosign/sign/v1`, so the ClusterImagePolicy requires
+two attestations from the main identity: that one and the CycloneDX SBOM.
+*Rejected:* signing in the old format in CI. It would undo phase 2's
+choice to follow cosign's current default, to suit one verifier.
+
+**Pinning policy-controller.** Chart 0.10.8 with the image overridden to
+v0.15.1 by digest, whose own signature was checked
+(`release.yaml@refs/tags/v0.15.1`). The chart's lease-cleanup hook used
+the moving tag `latest-dev`; it is pinned too. The chart's pod-mutating
+webhook (`policy.sigstore.dev`) is deleted after install: it rewrites
+tags to digests, so a tag would pass the digest rule while naming whatever
+the tag pointed to at that moment. Reinstalls uninstall first (after
+deleting the policy, so its finalizer is cleared): an upgrade fails on a
+field policy-controller's own webhook manages.
+
+**Signature replay is tested, not only reasoned about.** Reading the
+source showed that the attestation path binds the in-toto statement's
+subject digest to the image being admitted. The end-to-end test checks
+it: in a throwaway local registry it copies our signed release with its
+bundles (admitted), then attaches the same bundles to an older release and
+to a "twin" (the release's layers under a new manifest digest). Both are
+rejected ("provided artifact digest does not match any digest in
+statement"). GHCR has no referrers API, so the bundles live under cosign's
+fallback tag `sha256-<hex>`, which the test rewrites.
+
+**Digests, not tags.** A tag can be moved after the check. Both webhooks
+refuse tags; `name:tag@sha256:…` is accepted because the runtime pulls the
+digest. Scans are keyed by digest too: phase 3 names an image asset
+`repository@sha256:…`, so each release is its own asset.
+
+**Fresh evidence.** A digest needs a scan within the scan age that looked
+for vulnerabilities and secrets (a scan that did not look cannot vouch),
+and scores within the scan age, because a score carries KEV status and an
+old one misses a CVE added to KEV since. The scan age is 7 days:
+`scripts/rescan.sh` rescans what is running.
+
+**Old releases leave the default view.** With digest-keyed assets, every
+release's findings stay open forever: `findings` would list each CVE once
+per release ever scanned, `summary` would count them all as overdue, and
+`enrich` would rescore them all. Listings and the summary now show only
+image digests scanned within the scan age (the same window the deploy
+gate accepts); `--include-stale` (`?stale=include`) shows the rest, and the
+summary counts `stale_image_assets`. *Rejected:* resolving an older
+release's findings when a newer one is scanned. Nothing was fixed, and the
+older release may still be running. *Rejected:* keying images by
+repository, which has the same flaw.
+
+**The current-image blind spot.** "Current" means recently scanned, not
+running. An image that is still running but has not been rescanned drops
+out of the default view while its pods keep running, which is the opposite
+of what an operator needs. Today two things cover it: `scripts/rescan.sh`
+rescans every digest that pods are running, and the summary's
+`stale_image_assets` count says how many digests have fallen out of view.
+What would close it is Drawbridge knowing which digests are running (an
+inventory fed by the cluster), so "current" could mean running. It is in
+the threat model.
+
+**Failure: closed, with a way around.** `failurePolicy: Fail` and a
+5-second timeout; the webhook gives the API 3 seconds, so the deployer
+hears "could not decide: …" from us, not a timeout. Two webhook replicas
+and a disruption budget keep an upgrade from blocking pods. The gate never
+covers kube-system, the other system namespaces, cosign-system or its own
+namespace, or it could not start or restart itself. A pod that is already
+running is not touched by an outage: restarting a container is not an
+admission. New pods (a rollout, a rescheduled pod) are.
+
+**Updates judge only new images.** On a pod UPDATE the webhook judges only
+images that `oldObject` did not have: a `kubectl debug` container, or a
+swapped image. A label change or a controller removing a finalizer (the Job
+controller does) is not re-judged; otherwise a stale scan could leave a pod
+stuck terminating.
+
+**Audit mode, and break-glass.** `DRAWBRIDGE_WEBHOOK_MODE=audit` admits
+what enforce would deny, with a warning to the deployer and audit
+annotations (`gate.drawbridge.dev/decision: would-deny`) on the pod's
+audit event. It is how the gate is rolled out, and it is the break-glass
+for what no waiver covers: a known exploited vulnerability or a leaked
+secret in an image that must run now. `scripts/gate-mode.sh audit "reason"`
+switches the webhook, sets its failurePolicy to Ignore (so even a broken
+gate can be stepped around) and sets the ClusterImagePolicy to warn.
+policy-controller still refuses tags in warn mode. *Who can do it:* anyone
+allowed to patch the webhook Deployment in drawbridge-system, the
+ValidatingWebhookConfiguration and the ClusterImagePolicy, which in this
+setup is cluster-admin. *What it leaves:* the reason, who and when as
+annotations on the webhook configuration; every one of those changes, at
+RequestResponse level, in the API server's audit log (enabled in the kind
+config); a log line per decision from the webhook; the would-deny
+annotation on each pod admitted; and the warning kubectl printed. The
+end-to-end test checks the audit log. Switching back to enforce does not
+evict what was admitted meanwhile. CI has no break-glass: a KEV finding
+blocks publishing until it is fixed, because a build can wait in a way a
+production incident cannot.
+
+**Waivers.** A waiver excuses one vulnerability (by ID, with an optional
+component) in every digest of one image repository, until it expires. It
+excuses only a score above the limit: a KEV finding, a secret or an
+unscored finding fails whatever any waiver says, and secrets cannot be
+waived at all ("rotate the secret"). Expiry is required, at most 90 days,
+and a waiver covers a critical finding only if it runs 30 days or less.
+Waived findings are reported next to the violations, never hidden.
+
+*One source of truth.* `policy/waivers.json` is the reviewed list. CI
+loads it into each run's throwaway database before the gate, and the
+cluster's Drawbridge loads the same file (`make gate-waivers`), so the two
+gates cannot disagree. Loading makes the API's file waivers match the file:
+new keys are created, a key no longer in the file is revoked, and a key
+whose content changed, or a revoked key reused, is refused, so the history
+of a key never changes. `drawbridge waive` still creates ad-hoc waivers
+through the API, for the cluster; they are logged, listed with
+`drawbridge waivers`, and marked as bypassing review.
+
+*How the file is protected, accurately.* This is a one-person repository
+with no required approvals. A `CODEOWNERS` file would enforce nothing
+here, so there is none. The control today is that a change to the file
+reaches main only through a pull request whose required checks pass, and
+git history records who made it. A team would add a `CODEOWNERS` entry
+for `policy/` and require code-owner approval, so nobody waives their own
+finding. Anyone with the API token can also create a waiver outside review
+(threat model).
+
+*Changed from the phase 2 design.* That design kept waivers only in the
+API, keyed by finding fingerprint. Two things changed it: CI's database
+lives for one run, so it cannot hold waivers; and a fingerprint includes
+the asset, which is now a digest, so a fingerprint waiver would need
+renewing for every release. A waiver no longer lapses when its finding is
+resolved: it is matched by vulnerability and component, so it applies again
+if the finding comes back before it expires. The 90-day limit bounds that.
+*Rejected:* `.trivyignore`, for the reasons given then: no expiry, every
+asset, and no record in Drawbridge.
+
+**Webhook TLS.** The API server only calls webhooks over TLS.
+`scripts/webhook-certs.sh` makes a P-256 certificate for the Service name,
+valid 30 days, from a CA made for it whose private key is then deleted, so
+nobody can mint another certificate the API server would trust for this
+webhook. `gate-up.sh` renews it when a week is left. *Rejected:*
+cert-manager: another controller to install and trust, for one
+certificate. *Rejected:* a long-lived certificate, which nobody would
+notice leaking.
+
+**Drawbridge in the cluster.** drawbridge-system runs Postgres (a
+StatefulSet with a volume), the API, and the webhook, under the restricted
+pod security standard, with no service-account tokens and default-deny
+NetworkPolicies: Postgres takes connections only from the API, the API
+only from the webhook (operators use `kubectl port-forward`), and the API
+has no egress beyond Postgres. Secrets are made by `openssl rand` in
+`gate-up.sh` and never printed. The webhook talks plain HTTP to the API's
+Service name: there is no TLS until phase 4, so the webhook's client
+allows plain HTTP only to loopback and `*.svc` names. The images are
+built from the checkout and loaded into kind: the signed releases on main
+predate the webhook binary, and they are amd64 only.
+
+**No Kubernetes libraries.** The webhook reads about ten fields of
+`admission.k8s.io/v1`, a stable API. They are written out as Go structs,
+checked against fixtures and the real API server in the end-to-end test.
+*Rejected:* `k8s.io/api`, which would bring dozens of modules for those
+fields.
+
+**The namespace label that turns checks off.** policy-controller skips any
+namespace labelled `webhooks.knative.dev/exclude`, so whoever can label a
+namespace could turn signature checks off there. A ValidatingAdmissionPolicy
+(CEL, built into the API server, no webhook to fail) refuses the label, and
+`gate-up.sh` refuses to start if a namespace already has it.
+
+**Tests.** Policy rules are unit-tested in `internal/policy`; the SQL
+against real Postgres; the endpoints against the fake store; the webhook
+against AdmissionReview fixtures, and its server over real TLS; the
+replay setup (`scripts/e2e/replay.py`) against fake registries, which is
+why CI measures its coverage with the CLI's. `scripts/e2e-kind.sh` runs 27 checks on a
+throwaway kind cluster against the real API server, policy-controller and
+Sigstore: admitted, tag, unsigned, never scanned, over policy then waived,
+KEV not waivable, break-glass and back, replay, Drawbridge down, init and
+debug containers, ReplicaSet pods, the label policy, the audit log, and
+the NetworkPolicies.
 
 ### Accepted risks
 
@@ -502,7 +711,9 @@ parser: reports describe attacker-influenced things (package names, file
 paths, image labels), so their content is untrusted even when the uploader
 is authenticated. (3) API to database. (4) Prioritizer to external feeds. (5) CI: pull request
 code, third-party actions and base images on one side; the registry,
-signing identity and the gate's decision on the other.
+signing identity and the gate's decision on the other. (6) The cluster:
+whoever creates pods on one side; the kube-apiserver, the two admission
+webhooks and the API behind them on the other.
 
 | Threat | Mitigation so far | Gap, and where it closes |
 |---|---|---|
@@ -519,14 +730,27 @@ signing identity and the gate's decision on the other.
 | Compromised database credentials | Pool is bounded | Static password in an environment variable. Phase 5: short-lived credentials from a broker. |
 | Tampering with history | None | Phase 5: hash-chained audit log. |
 | Image swapped between scan and publish | Built once as an OCI tarball; its manifest digest is recomputed and compared in every job; pushed with `--preserve-digests` and re-hashed from the registry before signing; signed by digest, never by tag | The sign job trusts the artifact store for availability, not integrity. |
-| Unscanned or rejected image published | Nothing is pushed before the gate passes; sign needs gate | A person with write access can still push to the registry by hand. Phase 3: the admission webhook only admits signed digests. |
+| Unscanned or rejected image published | Nothing is pushed before the gate passes; sign needs gate; at deploy time, policy-controller admits only digests signed by ci.yml on main | A person with write access can still push to the registry by hand, but the cluster will not run it. |
 | Malicious or hijacked GitHub Action | Every action pinned to a commit SHA; Dependabot updates with a 7-day cooldown; actionlint and zizmor | A pinned action can still be malicious at that SHA; review updates. |
 | Compromised build dependency | Base images pinned by digest; `go mod verify`; Python test tools hash-pinned; no third-party Python in gate or sign | Build tools downloaded by actions (Trivy, cosign, the Sonar scanner) are trusted as the actions verify them. |
 | Pull request code stealing secrets or tokens | `pull_request` trigger only; fork pull requests get no secrets and skip SonarQube; `permissions: {}` by default; checkouts keep no token; `id-token` and `packages` only in sign, only on main | Same-repository branches can read `SONAR_TOKEN`; an environment would narrow it. |
-| Forged signature | Keyless cosign: short-lived certificate bound to this workflow on main, logged in Rekor; verified in the same job | Verification at deploy time arrives in phase 3. |
+| Forged signature | Keyless cosign: short-lived certificate bound to this workflow on main, logged in Rekor; verified in the same job, and again at admission (identity, issuer, Rekor) | |
 | Threat feed unreachable from CI | Bounded retries; then the gate fails closed (exit 2) and unscored findings count as violations | An outage blocks releases until it ends (see "Threat feeds down"). |
 | CI cache poisoning | Trivy cache keyed by date; pull request caches cannot be restored on main; Go module cache off | |
 | CI API token leak | Generated per job, masked before use, never stored, dies with the runner | |
+| Image moved under a tag after it was checked | Both webhooks refuse tags; scans, verdicts and signatures are all by digest; the tag-rewriting mutating webhook is removed | |
+| Signature replayed onto another image | The attestation's in-toto subject must equal the admitted digest; tested end to end with an older release and a same-layers twin | |
+| Unsigned or unscanned image deployed | Two admission webhooks with `failurePolicy: Fail`: signatures (policy-controller), digests and scan verdicts (Drawbridge); init and ephemeral containers included | Exempt namespaces (kube-system, cosign-system, drawbridge-system and the other system namespaces) are not checked: RBAC must keep workloads out of them. Static pods on a node bypass admission entirely. |
+| Webhook switched off or edited | Only cluster-admin can patch or delete the webhook configurations, the ClusterImagePolicy or the label policy; every change is in the API server audit log with its reason annotation | cluster-admin can turn everything off. The audit log records it; nothing prevents it. |
+| Namespace label turns off signature checks (`webhooks.knative.dev/exclude`) | A ValidatingAdmissionPolicy refuses the label; gate-up refuses to start if a namespace has it | cluster-admin can delete the policy. |
+| Token holder creates a waiver outside review | `drawbridge waive` is logged, listed by `drawbridge waivers`, expires within 90 days, and cannot waive KEV, secrets or unscored findings | Any token holder can do it. Phase 4: per-identity authorization, so only the loader of the reviewed file can create waivers. |
+| Forged clean scan | Uploads need the token; a scan must cover vulnerabilities and secrets to vouch for an image | Any token holder can upload a clean scan for any digest and get it admitted (the e2e test does, with fixtures). Phase 4: only the scanner's identity may upload image scans; later, scans attested by CI. |
+| Drawbridge unavailable | Fail closed ("could not decide"); two webhook replicas and a disruption budget; running pods are unaffected; break-glass to audit mode | While the API is down, no new pod starts outside the exempt namespaces. |
+| API token stolen from the cluster | It lives in one Secret in drawbridge-system, read only by the API and webhook pods; no service-account tokens are mounted | Anyone who can read Secrets in drawbridge-system has full API access. Phase 4 removes the token. |
+| Traffic between webhook and API read on the node network | NetworkPolicies limit who can connect; the client allows plain HTTP only to loopback and `*.svc` names | Plain HTTP inside the cluster. Phase 4: mutual TLS. |
+| A pod impersonates the webhook or API on the network | NetworkPolicies select pods by label | Anyone who can create pods in drawbridge-system can carry those labels (the e2e test shows it). Keep that namespace to cluster-admin; phase 4 replaces labels with workload identity. |
+| Running pods not re-evaluated | Admission judges each pod once; audit-mode admissions are marked would-deny in the audit log | A pod admitted before its image gained a KEV finding keeps running. A periodic report of running pods against current verdicts would close it. |
+| Running image drops out of view (the current-image blind spot) | Listings default to digests scanned within the scan age; `scripts/rescan.sh` rescans what is running; the summary counts `stale_image_assets` | An image running but not rescanned disappears from the default view while its pods run. Closes when Drawbridge knows which digests are running. |
 
 ## 7. What breaks first at scale
 
@@ -542,6 +766,11 @@ signing identity and the gate's decision on the other.
 5. **A single Postgres.** The API is stateless and scales horizontally;
    the database does not. Fix: read replicas for listings, then partition
    findings by asset.
+6. **Admission latency.** Every new pod costs one verdict call (one per
+   pod, not per image) and a signature check of 1.5 to 2 seconds per
+   image, uncached as far as we could see. A rollout of hundreds of pods
+   feels it first. Fix: cache verdicts per digest for seconds in the
+   webhook, and signature results per digest in front of policy-controller.
 
 Phase 5 adds metrics and a load test so these become measurements rather
 than predictions.

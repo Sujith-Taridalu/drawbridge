@@ -206,7 +206,7 @@ func prepareScan(res finding.ScanResult) (store.ScanInput, error) {
 // handleListFindings serves GET /v1/findings with optional filters:
 // status, severity, asset, source, cve, kev, min_risk, limit, offset.
 func (s *Server) handleListFindings(w http.ResponseWriter, r *http.Request) {
-	flt, err := parseFilter(r)
+	flt, err := s.parseFilter(r)
 	if err != nil {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -223,7 +223,7 @@ func (s *Server) handleListFindings(w http.ResponseWriter, r *http.Request) {
 
 // parseFilter turns query parameters into a store.Filter, rejecting anything
 // it does not understand rather than guessing.
-func parseFilter(r *http.Request) (store.Filter, error) {
+func (s *Server) parseFilter(r *http.Request) (store.Filter, error) {
 	q := r.URL.Query()
 	flt := store.Filter{
 		Status: "open", Limit: defaultPageSize,
@@ -276,7 +276,27 @@ func parseFilter(r *http.Request) (store.Filter, error) {
 		}
 		flt.Offset = v
 	}
+	since, err := s.currentSince(r)
+	if err != nil {
+		return flt, err
+	}
+	flt.CurrentSince = since
 	return flt, nil
+}
+
+// currentSince reads ?stale=. By default only current image digests count:
+// those scanned within the policy's maximum scan age, the same window the
+// deploy gate accepts. ?stale=include shows every digest ever scanned.
+func (s *Server) currentSince(r *http.Request) (*time.Time, error) {
+	switch r.URL.Query().Get("stale") {
+	case "":
+		cutoff := s.now().UTC().Add(-s.policy.MaxScanAge)
+		return &cutoff, nil
+	case "include":
+		return nil, nil
+	default:
+		return nil, errors.New("stale must be include, or absent")
+	}
 }
 
 // handleGetFinding serves GET /v1/findings/{id}.
@@ -340,7 +360,12 @@ func (s *Server) handleEnrich(w http.ResponseWriter, r *http.Request) {
 
 // handleSummary serves GET /v1/summary.
 func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
-	sum, err := s.store.Summary(r.Context(), s.now().UTC())
+	since, err := s.currentSince(r)
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	sum, err := s.store.Summary(r.Context(), s.now().UTC(), since)
 	if err != nil {
 		s.internalError(w, r, err)
 		return

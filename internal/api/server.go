@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/Sujith-Taridalu/drawbridge/internal/policy"
 	"github.com/Sujith-Taridalu/drawbridge/internal/store"
 )
 
@@ -23,7 +24,15 @@ type Store interface {
 	ListFindings(ctx context.Context, f store.Filter) ([]store.StoredFinding, int, error)
 	GetFinding(ctx context.Context, id int64) (store.StoredFinding, error)
 	ApplyEnrichment(ctx context.Context, items []store.Enrichment, at time.Time) (int, error)
-	Summary(ctx context.Context, now time.Time) (store.Summary, error)
+	Summary(ctx context.Context, now time.Time, currentSince *time.Time) (store.Summary, error)
+
+	OpenFindings(ctx context.Context) ([]policy.Finding, error)
+	ImageEvidence(ctx context.Context, digests []string) (map[string]policy.ImageEvidence, error)
+	ActiveWaivers(ctx context.Context, now time.Time) ([]policy.Waiver, error)
+	ListWaivers(ctx context.Context, all bool, now time.Time) ([]store.StoredWaiver, error)
+	CreateWaiver(ctx context.Context, in store.WaiverInput, now time.Time) (store.StoredWaiver, error)
+	RevokeWaiver(ctx context.Context, id int64, now time.Time) (store.StoredWaiver, error)
+	SyncWaiverFile(ctx context.Context, entries []store.WaiverInput, now time.Time) (store.WaiverSync, error)
 }
 
 // Config holds everything the server needs besides the store.
@@ -32,6 +41,7 @@ type Config struct {
 	MaxBodyBytes int64        // largest accepted scan upload
 	Logger       *slog.Logger // structured logs
 	Now          func() time.Time
+	Policy       policy.Policy // the gate's numbers; the zero value means policy.Default
 }
 
 // Server wires the routes to the store.
@@ -41,6 +51,7 @@ type Server struct {
 	maxBody int64
 	log     *slog.Logger
 	now     func() time.Time
+	policy  policy.Policy
 }
 
 // MinTokenLength is the shortest API token the server will start with.
@@ -61,7 +72,13 @@ func New(st Store, cfg Config) (*Server, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Server{store: st, token: cfg.Token, maxBody: cfg.MaxBodyBytes, log: cfg.Logger, now: cfg.Now}, nil
+	if cfg.Policy == (policy.Policy{}) {
+		cfg.Policy = policy.Default
+	}
+	if err := cfg.Policy.Validate(); err != nil {
+		return nil, err
+	}
+	return &Server{store: st, token: cfg.Token, maxBody: cfg.MaxBodyBytes, log: cfg.Logger, now: cfg.Now, policy: cfg.Policy}, nil
 }
 
 // Handler returns the full HTTP handler: routes wrapped in middleware.
@@ -79,6 +96,15 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /v1/findings/{id}", s.requireToken(s.handleGetFinding))
 	mux.Handle("POST /v1/enrichments", s.requireToken(s.handleEnrich))
 	mux.Handle("GET /v1/summary", s.requireToken(s.handleSummary))
+
+	// The gate: verdicts for image digests (deploy) and for everything
+	// open (CI), and the waivers both honor.
+	mux.Handle("POST /v1/verdicts", s.requireToken(s.handleVerdicts))
+	mux.Handle("GET /v1/verdict", s.requireToken(s.handleVerdict))
+	mux.Handle("GET /v1/waivers", s.requireToken(s.handleListWaivers))
+	mux.Handle("POST /v1/waivers", s.requireToken(s.handleCreateWaiver))
+	mux.Handle("POST /v1/waivers/{id}/revoke", s.requireToken(s.handleRevokeWaiver))
+	mux.Handle("PUT /v1/waivers/file", s.requireToken(s.handleWaiverFile))
 
 	// Outermost first: a request ID is assigned, then the request is logged,
 	// then panics are caught, then the route runs.
