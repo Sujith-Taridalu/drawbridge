@@ -1,11 +1,33 @@
 #!/usr/bin/env bash
 # Walks through the finding lifecycle using the sample reports.
 #
-# Needs: the API running, DRAWBRIDGE_API_TOKEN exported, and the CLI
-# installed (pip install -e ./python). Uses the offline feed snapshots in
-# samples/feeds so it works without internet access.
+# Needs: the API running against an empty database, DRAWBRIDGE_API_TOKEN
+# exported, and the CLI installed (pip install -e ./python). Uses the
+# offline feed snapshots in samples/feeds so it works without internet
+# access.
+#
+#   ./scripts/demo.sh            refuses a database that already has findings
+#   ./scripts/demo.sh --force    runs anyway
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+force=false
+case "${1:-}" in
+  "") ;;
+  --force) force=true ;;
+  *) echo "usage: $0 [--force]" >&2; exit 2 ;;
+esac
+
+# Step 5 scores every open finding with the sample feeds, which would
+# overwrite live EPSS and KEV data on a database that is in real use. This
+# is a guard against an easy mistake, not a security control: anyone with
+# the token can call the API directly.
+existing=$(drawbridge summary --json | python3 -c 'import json, sys; s = json.load(sys.stdin); print(s["open"] + s["resolved"])')
+if [ "$existing" -gt 0 ] && [ "$force" != true ]; then
+  echo "demo: the API already holds $existing findings; step 5 would rescore all of them" >&2
+  echo "demo: with the offline sample feeds. Use an empty database, or pass --force." >&2
+  exit 1
+fi
 
 # A fresh key per run, so the demo can be repeated.
 run_id="demo-$(date +%s)"
@@ -13,10 +35,13 @@ run_id="demo-$(date +%s)"
 step() { printf '\n\033[1m== %s\033[0m\n' "$1"; }
 
 step "1. Upload a Trivy scan of a container image"
-drawbridge upload --source trivy samples/trivy-nginx.json --idempotency-key "$run_id-trivy"
+# Trivy's report does not say which scanners ran, so the upload says it.
+drawbridge upload --source trivy samples/trivy-nginx.json --scanners vuln,misconfig,secret \
+  --idempotency-key "$run_id-trivy"
 
 step "2. Upload it again with the same idempotency key: nothing changes"
-drawbridge upload --source trivy samples/trivy-nginx.json --idempotency-key "$run_id-trivy"
+drawbridge upload --source trivy samples/trivy-nginx.json --scanners vuln,misconfig,secret \
+  --idempotency-key "$run_id-trivy"
 
 step "3. Upload a SonarQube export and a Nessus host scan"
 drawbridge upload --source sonarqube samples/sonarqube-issues.json
@@ -32,7 +57,8 @@ step "6. The work queue, riskiest first"
 drawbridge findings
 
 step "7. The image is rebuilt with patches and scanned again"
-drawbridge upload --source trivy samples/trivy-nginx-rebuilt.json --idempotency-key "$run_id-rebuilt"
+drawbridge upload --source trivy samples/trivy-nginx-rebuilt.json --scanners vuln,misconfig,secret \
+  --idempotency-key "$run_id-rebuilt"
 
 step "8. Four findings are resolved without anyone closing a ticket"
 drawbridge summary
