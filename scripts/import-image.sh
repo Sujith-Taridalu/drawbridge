@@ -31,9 +31,9 @@ trivy image --quiet --scanners vuln,secret --format json --output "$work/trivy.j
 scripts/gate-api.sh upload "$work/trivy.json" --source trivy --asset "$repo" --digest "$digest" \
   --scanners vuln,secret --idempotency-key "import-${digest:7:16}-$(date +%s)"
 
-if [ -z "${SKIP_ENRICH:-}" ]; then
+if [[ -z "${SKIP_ENRICH:-}" ]]; then
   args=()
-  [ -n "${EPSS_FILE:-}" ] && args+=(--epss-file "$EPSS_FILE")
-  [ -n "${KEV_FILE:-}" ] && args+=(--kev-file "$KEV_FILE")
+  [[ -n "${EPSS_FILE:-}" ]] && args+=(--epss-file "$EPSS_FILE")
+  [[ -n "${KEV_FILE:-}" ]] && args+=(--kev-file "$KEV_FILE")
   scripts/gate-api.sh enrich ${args[@]+"${args[@]}"}
 fi

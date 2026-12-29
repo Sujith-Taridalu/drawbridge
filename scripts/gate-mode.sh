@@ -27,7 +27,7 @@ case "$mode" in
   enforce) failure=Fail; cip=enforce ;;
   *) echo "usage: $0 audit|enforce REASON" >&2; exit 2 ;;
 esac
-if [ -z "$reason" ]; then
+if [[ -z "$reason" ]]; then
   echo "gate-mode: give a reason; it is recorded on the webhook configuration" >&2
   exit 2
 fi
@@ -42,7 +42,7 @@ patch_failure() {
   k patch validatingwebhookconfiguration drawbridge-gate --type=json \
     -p "[{\"op\":\"replace\",\"path\":\"/webhooks/0/failurePolicy\",\"value\":\"$failure\"}]" >/dev/null
 }
-[ "$mode" = audit ] && patch_failure
+[[ "$mode" = audit ]] && patch_failure
 
 k annotate validatingwebhookconfiguration drawbridge-gate --overwrite \
   "drawbridge.dev/mode=$mode" "drawbridge.dev/mode-reason=$reason" \
@@ -51,5 +51,5 @@ k -n drawbridge-system set env deployment/drawbridge-webhook "DRAWBRIDGE_WEBHOOK
 k patch clusterimagepolicy drawbridge-ci-main --type=merge -p "{\"spec\":{\"mode\":\"$cip\"}}" >/dev/null
 k -n drawbridge-system rollout status deployment/drawbridge-webhook --timeout=120s >/dev/null
 
-[ "$mode" = enforce ] && patch_failure
+[[ "$mode" = enforce ]] && patch_failure
 echo "gate: $mode (failurePolicy $failure, signatures $cip), by $who: $reason"

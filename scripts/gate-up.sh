@@ -33,7 +33,7 @@ step "image"
 # exempt from the signature check, so an unsigned local build can run the
 # gate. The signed release images predate the webhook binary.
 image="drawbridge-local:$(git rev-parse --short HEAD)"
-[ -z "$(git status --porcelain)" ] || image="drawbridge-local:dirty-$(date +%s)"
+[[ -z "$(git status --porcelain)" ]] || image="drawbridge-local:dirty-$(date +%s)"
 docker build -q -t "$image" . >/dev/null
 kind load docker-image "$image" --name "$cluster"
 
@@ -57,10 +57,10 @@ fi
 
 renew=true
 if k -n drawbridge-system get secret drawbridge-webhook-tls -o jsonpath='{.data.tls\.crt}' 2>/dev/null | base64 -d > "$work/current.crt" \
-  && [ -s "$work/current.crt" ] && openssl x509 -in "$work/current.crt" -noout -checkend 604800 >/dev/null; then
+  && [[ -s "$work/current.crt" ]] && openssl x509 -in "$work/current.crt" -noout -checkend 604800 >/dev/null; then
   renew=false
 fi
-if [ "$renew" = true ]; then
+if [[ "$renew" = true ]]; then
   echo "issuing a new webhook certificate"
   scripts/webhook-certs.sh "$work"
   k -n drawbridge-system create secret generic drawbridge-webhook-tls --type=kubernetes.io/tls \
@@ -90,7 +90,7 @@ step "policy-controller"
 # ${extra[@]+...} below: macOS ships bash 3.2, where an empty array is
 # "unbound" under set -u.
 extra=()
-if [ -n "${REGISTRY_CA:-}" ]; then
+if [[ -n "${REGISTRY_CA:-}" ]]; then
   k create namespace cosign-system --dry-run=client -o yaml | k apply -f - >/dev/null
   k -n cosign-system create configmap registry-ca --from-file=ca.crt="$REGISTRY_CA" \
     --dry-run=client -o yaml | k apply -f - >/dev/null
@@ -113,12 +113,12 @@ helm --kube-context "kind-$cluster" install policy-controller policy-controller 
 k delete mutatingwebhookconfiguration policy.sigstore.dev --ignore-not-found >/dev/null
 mode=$(k get validatingwebhookconfiguration drawbridge-gate -o jsonpath='{.metadata.annotations.drawbridge\.dev/mode}')
 cip_mode=enforce
-[ "$mode" = audit ] && cip_mode=warn
+[[ "$mode" = audit ]] && cip_mode=warn
 sed "s|mode: enforce|mode: $cip_mode|" deploy/kind/cluster-image-policy.yaml | k apply -f - >/dev/null
 
 step "namespace label policy"
 labelled=$(k get namespaces -l webhooks.knative.dev/exclude -o name)
-if [ -n "$labelled" ]; then
+if [[ -n "$labelled" ]]; then
   echo "gate-up: these namespaces carry webhooks.knative.dev/exclude, which turns off signature checks:" >&2
   echo "$labelled" >&2
   echo "gate-up: remove the label (kubectl label namespace NAME webhooks.knative.dev/exclude-) and run again" >&2

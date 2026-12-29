@@ -27,7 +27,7 @@ run=$(date +%s)
 
 work=$(mktemp -d)
 cleanup() {
-  if [ -z "${KEEP:-}" ]; then
+  if [[ -z "${KEEP:-}" ]]; then
     kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
     docker rm -f "$REGISTRY" >/dev/null 2>&1 || true
   fi
@@ -42,14 +42,14 @@ fail() { printf '  FAIL  %s\n%s\n' "$1" "$2" >&2; exit 1; }
 
 pod_yaml() { # NAME IMAGE [INIT_IMAGE]
   printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s, namespace: e2e}\nspec:\n' "$1"
-  [ -n "${3:-}" ] && printf '  initContainers: [{name: init, image: "%s"}]\n' "$3"
+  [[ -n "${3:-}" ]] && printf '  initContainers: [{name: init, image: "%s"}]\n' "$3"
   printf '  containers: [{name: main, image: "%s"}]\n' "$2"
 }
 try_pod() { # server-side dry run: admission runs, nothing is created
   if out=$(pod_yaml "$@" | k apply --dry-run=server -f - 2>&1); then rc=0; else rc=$?; fi
 }
-admits() { try_pod "$@"; [ "$rc" -eq 0 ]; }
-denies() { local want=$1; shift; try_pod "$@"; [ "$rc" -ne 0 ] && grep -qF -- "$want" <<<"$out"; }
+admits() { try_pod "$@"; [[ "$rc" -eq 0 ]]; }
+denies() { local want=$1; shift; try_pod "$@"; [[ "$rc" -ne 0 ]] && grep -qF -- "$want" <<<"$out"; }
 # Mode changes and new scans reach every webhook replica within seconds,
 # so each check is retried for up to a minute before it fails.
 check() {
