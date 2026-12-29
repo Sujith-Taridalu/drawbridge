@@ -11,6 +11,8 @@ import csv
 import gzip
 import io
 import json
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -25,6 +27,15 @@ EPSS_BATCH_SIZE = 100  # CVEs per API request; keeps the URL comfortably short
 _MAX_FEED_BYTES = 64 * 1024 * 1024
 _TIMEOUT_SECONDS = 30
 
+# A feed that is briefly down or rate limiting should not fail a CI run, but
+# one that stays down must fail it quickly and plainly. Four attempts with
+# waits of 2, 4 and 8 seconds: at most 14 seconds of waiting per request.
+_ATTEMPTS = 4
+_BACKOFF_SECONDS = 2.0
+# Worth retrying: rate limiting and server-side trouble. A 403 or 404 will
+# not change in a few seconds, so those fail at once.
+_RETRY_STATUSES = {429, 500, 502, 503, 504}
+
 
 @dataclass(frozen=True)
 class Epss:
@@ -36,10 +47,31 @@ class FeedError(Exception):
     """A feed could not be fetched or did not have the expected shape."""
 
 
+class _Transient(Exception):
+    """A failure that may go away if the request is repeated."""
+
+
 def _fetch(url: str) -> bytes:
-    """Download a feed over HTTPS, refusing anything else and capping its size."""
+    """Download a feed over HTTPS, refusing anything else and capping its size.
+
+    Transient failures are retried with exponential backoff, a bounded
+    number of times. After that the error is raised: the caller fails
+    closed rather than scoring with missing data.
+    """
     if urllib.parse.urlsplit(url).scheme != "https":
         raise FeedError(f"refusing to fetch a feed over a non-HTTPS URL: {url}")
+    last: Exception | None = None
+    for attempt in range(_ATTEMPTS):
+        if attempt:
+            time.sleep(_BACKOFF_SECONDS * 2 ** (attempt - 1))
+        try:
+            return _fetch_once(url)
+        except _Transient as exc:
+            last = exc
+    raise FeedError(f"could not fetch {url} after {_ATTEMPTS} attempts: {last}")
+
+
+def _fetch_once(url: str) -> bytes:
     request = urllib.request.Request(url, headers={"User-Agent": "drawbridge-cli"})
     try:
         with urllib.request.urlopen(request, timeout=_TIMEOUT_SECONDS) as response:
@@ -47,8 +79,12 @@ def _fetch(url: str) -> bytes:
             if urllib.parse.urlsplit(response.url).scheme != "https":
                 raise FeedError(f"{url} redirected to a non-HTTPS URL")
             data = response.read(_MAX_FEED_BYTES + 1)
-    except OSError as exc:  # URLError and timeouts are both OSErrors
-        raise FeedError(f"could not fetch {url}: {exc}") from exc
+    except urllib.error.HTTPError as exc:  # before OSError: HTTPError is one
+        if exc.code in _RETRY_STATUSES:
+            raise _Transient(f"HTTP {exc.code}") from exc
+        raise FeedError(f"could not fetch {url}: HTTP {exc.code}") from exc
+    except OSError as exc:  # connection failures and timeouts
+        raise _Transient(str(exc)) from exc
     if len(data) > _MAX_FEED_BYTES:
         raise FeedError(f"feed at {url} is larger than {_MAX_FEED_BYTES} bytes")
     return data
