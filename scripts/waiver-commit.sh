@@ -8,7 +8,7 @@
 #   drawbridge waivers-load --commit "$(scripts/waiver-commit.sh policy/waivers.json)" policy/waivers.json
 set -euo pipefail
 
-if [ $# -ne 1 ]; then
+if [[ $# -ne 1 ]]; then
   echo "usage: $0 FILE" >&2
   exit 2
 fi

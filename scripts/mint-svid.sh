@@ -12,7 +12,7 @@
 #   scripts/mint-svid.sh spiffe://drawbridge.internal/operator/NAME DIR 15m
 set -euo pipefail
 
-if [ $# -ne 3 ]; then
+if [[ $# -ne 3 ]]; then
   echo "usage: $0 SPIFFE_ID DIR TTL" >&2
   exit 2
 fi

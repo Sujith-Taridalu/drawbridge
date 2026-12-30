@@ -14,7 +14,7 @@
 # In a cluster SPIRE issues identities; this is for where there is no SPIRE.
 set -euo pipefail
 
-if [ $# -lt 3 ]; then
+if [[ $# -lt 3 ]]; then
   echo "usage: $0 DIR TRUST_DOMAIN NAME=PATH[@DNS] ..." >&2
   exit 2
 fi
@@ -56,12 +56,12 @@ for spec in "$@"; do
     echo "dev-pki: $spec is not NAME=PATH[@DNS]" >&2
     exit 2
   fi
-  if [ -n "$dns" ] && ! [[ $dns =~ ^[a-z0-9.-]+$ ]]; then
+  if [[ -n "$dns" ]] && ! [[ $dns =~ ^[a-z0-9.-]+$ ]]; then
     echo "dev-pki: $dns is not a DNS name" >&2
     exit 2
   fi
   san="URI:spiffe://$td$path"
-  [ -n "$dns" ] && san="$san,DNS:$dns"
+  [[ -n "$dns" ]] && san="$san,DNS:$dns"
   # Both usages, as SPIRE issues them: the same SVID serves and calls.
   cat >"$work/$name.ext" <<EOF
 basicConstraints = critical,CA:FALSE
