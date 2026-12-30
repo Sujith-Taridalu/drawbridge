@@ -22,31 +22,64 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Sujith-Taridalu/drawbridge/internal/mtls"
+	"github.com/Sujith-Taridalu/drawbridge/internal/mtls/mtlstest"
 )
 
 // The webhook refuses to start on a configuration it cannot trust, rather
 // than starting in a mode or against an API nobody chose.
 func TestRunRefusesBadConfiguration(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	token := strings.Repeat("t", 40)
+	ca := mtlstest.NewCA(t, "test CA")
+	setIdentity(t, ca)
+	const api = "https://drawbridge-api.drawbridge-system.svc:8443"
 	cases := map[string]struct {
-		mode, url, cert, want string
+		mode, url, apiID, token, cert, want string
 	}{
-		"no mode":         {"", "http://drawbridge-api.drawbridge-system.svc:8080", "", "MODE must be enforce or audit"},
-		"unknown mode":    {"warn", "http://drawbridge-api.drawbridge-system.svc:8080", "", "MODE must be enforce or audit"},
-		"plain HTTP away": {"enforce", "http://drawbridge.example.com", "", "plain HTTP"},
-		"no certificate":  {"audit", "http://drawbridge-api.drawbridge-system.svc:8080", "/nonexistent/tls.crt", "load TLS certificate"},
+		"no mode":         {"", api, apiID, "", "", "MODE must be enforce or audit"},
+		"unknown mode":    {"warn", api, apiID, "", "", "MODE must be enforce or audit"},
+		"a token is set":  {"enforce", api, apiID, strings.Repeat("t", 40), "", "no longer accepts tokens"},
+		"plain HTTP":      {"enforce", "http://drawbridge-api.drawbridge-system.svc:8080", apiID, "", "", "must be https"},
+		"no API identity": {"enforce", api, "", "", "", "SPIFFE ID"},
+		"no certificate":  {"audit", api, apiID, "", "/nonexistent/tls.crt", "load TLS certificate"},
 	}
 	for name, c := range cases {
 		t.Setenv("DRAWBRIDGE_WEBHOOK_MODE", c.mode)
 		t.Setenv("DRAWBRIDGE_API_URL", c.url)
-		t.Setenv("DRAWBRIDGE_API_TOKEN", token)
+		t.Setenv("DRAWBRIDGE_API_ID", c.apiID)
+		t.Setenv("DRAWBRIDGE_API_TOKEN", c.token)
 		t.Setenv("DRAWBRIDGE_TLS_CERT", c.cert)
 		t.Setenv("DRAWBRIDGE_TLS_KEY", "/nonexistent/tls.key")
 		if err := run(context.Background(), log); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: err = %v, want %q", name, err, c.want)
 		}
 	}
+
+	// Without its own identity the webhook cannot call the API.
+	t.Setenv("DRAWBRIDGE_WEBHOOK_MODE", "enforce")
+	t.Setenv("DRAWBRIDGE_API_URL", api)
+	t.Setenv("DRAWBRIDGE_API_TOKEN", "")
+	t.Setenv("DRAWBRIDGE_SVID_CERT", "")
+	if err := run(context.Background(), log); err == nil || !strings.Contains(err.Error(), "must all be set") {
+		t.Errorf("no SVID: err = %v", err)
+	}
+}
+
+const (
+	trustDomain = "test.drawbridge.internal"
+	apiID       = "spiffe://" + trustDomain + "/api"
+	webhookID   = "spiffe://" + trustDomain + "/webhook"
+)
+
+// setIdentity gives the webhook an SVID from ca, through the environment.
+func setIdentity(t *testing.T, ca *mtlstest.CA) {
+	t.Helper()
+	cert, key, bundle := mtlstest.Write(t, t.TempDir(), ca.Issue(t, webhookID, mtlstest.Options{}), ca)
+	t.Setenv("DRAWBRIDGE_SVID_CERT", cert)
+	t.Setenv("DRAWBRIDGE_SVID_KEY", key)
+	t.Setenv("DRAWBRIDGE_SVID_BUNDLE", bundle)
+	t.Setenv("DRAWBRIDGE_TRUST_DOMAIN", trustDomain)
 }
 
 // selfSigned writes a P-256 certificate for 127.0.0.1 and returns a pool
@@ -89,17 +122,30 @@ func freePort(t *testing.T) string {
 // stand-in API, and a clean shutdown when the context ends.
 func TestRunServesAdmissionOverTLS(t *testing.T) {
 	const digest = "sha256:93b4f29a83bd24e319bb44a1c4a1fd7819a9dd14e419cf27e6ed4ddf5f70da4f"
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// A stand-in API behind mutual TLS, with its own SVID.
+	ca := mtlstest.NewCA(t, "test CA")
+	cert, key, bundle := mtlstest.Write(t, t.TempDir(), ca.Issue(t, apiID, mtlstest.Options{DNS: []string{"localhost"}}), ca)
+	apiIdentity, err := mtls.NewSource(mtls.Files{Cert: cert, Key: key, Bundle: bundle}, trustDomain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var caller string
+	api := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		caller = r.TLS.PeerCertificates[0].URIs[0].String()
 		_, _ = io.WriteString(w, `{"verdicts": [{"digest": "`+digest+`", "allowed": true, "reasons": []}]}`)
 	}))
+	api.TLS = apiIdentity.ServerConfig()
+	api.StartTLS()
 	defer api.Close()
+	setIdentity(t, ca)
 
 	dir := t.TempDir()
 	pool := selfSigned(t, dir)
 	addr := freePort(t)
 	t.Setenv("DRAWBRIDGE_WEBHOOK_MODE", "enforce")
-	t.Setenv("DRAWBRIDGE_API_URL", api.URL)
-	t.Setenv("DRAWBRIDGE_API_TOKEN", strings.Repeat("t", 40))
+	t.Setenv("DRAWBRIDGE_API_URL", strings.Replace(api.URL, "127.0.0.1", "localhost", 1))
+	t.Setenv("DRAWBRIDGE_API_ID", apiID)
+	t.Setenv("DRAWBRIDGE_API_TOKEN", "")
 	t.Setenv("DRAWBRIDGE_WEBHOOK_ADDR", addr)
 	t.Setenv("DRAWBRIDGE_TLS_CERT", filepath.Join(dir, "tls.crt"))
 	t.Setenv("DRAWBRIDGE_TLS_KEY", filepath.Join(dir, "tls.key"))
@@ -110,7 +156,6 @@ func TestRunServesAdmissionOverTLS(t *testing.T) {
 
 	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}
 	var resp *http.Response
-	var err error
 	for i := 0; i < 50; i++ {
 		if resp, err = client.Get("https://" + addr + "/healthz"); err == nil {
 			break
@@ -138,8 +183,8 @@ func TestRunServesAdmissionOverTLS(t *testing.T) {
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&out)
 	resp.Body.Close()
-	if out.Response.UID != "u1" || !out.Response.Allowed {
-		t.Errorf("admission response = %+v", out)
+	if out.Response.UID != "u1" || !out.Response.Allowed || caller != webhookID {
+		t.Errorf("admission response = %+v, API saw caller %q", out, caller)
 	}
 
 	// The API server speaks TLS 1.3; anything older is refused.

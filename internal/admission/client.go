@@ -4,64 +4,42 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/Sujith-Taridalu/drawbridge/internal/mtls"
 )
 
-// APIClient asks the Drawbridge API for verdicts.
+// APIClient asks the Drawbridge API for verdicts, over mutual TLS.
 type APIClient struct {
-	base  string
-	token string
-	http  *http.Client
+	base string
+	http *http.Client
 }
 
 // maxVerdictResponse bounds what the webhook reads from the API.
 const maxVerdictResponse = 4 << 20
 
-// NewAPIClient checks the URL and token before anything is sent.
+// NewAPIClient checks the settings before anything is sent. The webhook
+// presents its own identity (id) and talks only to a server that presents
+// apiID, over https; there is no plain-HTTP or token mode to fall back to.
 //
-// Plain HTTP sends the bearer token in clear text. The CLI allows it only
-// to loopback. The webhook also allows a cluster-internal Service name
-// (*.svc or *.svc.cluster.local): the API has no TLS until phase 4, and
-// that traffic stays on the cluster network, where a NetworkPolicy limits
-// who can reach the API. Any other host needs https.
-func NewAPIClient(base, token string, timeout time.Duration) (*APIClient, error) {
+// The client closes idle connections when id reloads its certificate and
+// retries, once, a request refused because its connection's certificate
+// went stale (see mtls.Source.HTTPClient). Without that, each rotation
+// could turn one admission into a "could not decide" denial.
+func NewAPIClient(base, apiID string, id *mtls.Source, timeout time.Duration) (*APIClient, error) {
 	u, err := url.Parse(base)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		return nil, fmt.Errorf("not an http(s) URL: %q", base)
+	if err != nil || u.Scheme != "https" || u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" {
+		return nil, fmt.Errorf("the API URL must be https://host[:port], got %q", base)
 	}
-	if u.Scheme == "http" && !plainHTTPAllowed(u.Hostname()) {
-		return nil, fmt.Errorf("refusing to send the API token to %s over plain HTTP; use https or a cluster Service name", u.Hostname())
+	if _, err := mtls.ParseID(apiID); err != nil {
+		return nil, fmt.Errorf("the API's SPIFFE ID: %w", err)
 	}
-	if len(token) < 32 {
-		return nil, errors.New("the API token must be at least 32 characters")
-	}
-	return &APIClient{
-		base:  strings.TrimRight(base, "/"),
-		token: token,
-		http: &http.Client{
-			Timeout: timeout,
-			// The API never redirects; following one would send the
-			// token wherever it pointed.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
-	}, nil
-}
-
-func plainHTTPAllowed(host string) bool {
-	if host == "localhost" {
-		return true
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		return ip.IsLoopback()
-	}
-	return strings.HasSuffix(host, ".svc") || strings.HasSuffix(host, ".svc.cluster.local")
+	return &APIClient{base: strings.TrimRight(base, "/"), http: id.HTTPClient(u.Hostname(), apiID, timeout)}, nil
 }
 
 // Verdicts implements Verdicts with POST /v1/verdicts.
@@ -74,11 +52,9 @@ func (c *APIClient) Verdicts(ctx context.Context, digests []string) (map[string]
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {
-		// The error names the URL, never the token.
 		return nil, fmt.Errorf("Drawbridge API unreachable: %w", err)
 	}
 	defer resp.Body.Close()
