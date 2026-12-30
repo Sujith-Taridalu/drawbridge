@@ -115,6 +115,16 @@ def test_verdict_reports_each_digest(api, capsys):
     assert _API.requests[-1][2] == {"digests": [DIGEST, other]}
 
 
+def test_verdict_counts_waived_findings_it_does_not_list(api, capsys):
+    waived = {"vuln_id": "CVE-2026-0001", "component": "openssl", "waiver": "W-0001", "expires": "2027-01-28T00:00:00Z"}
+    _API.responses[("POST", "/v1/verdicts")] = (200, {"policy": POLICY, "verdicts": [
+        {"digest": DIGEST, "allowed": True, "reasons": [], "waived": [waived], "waived_count": 13},
+    ]})
+    assert run(api, "verdict", DIGEST) == 0
+    out = capsys.readouterr().out
+    assert "W-0001" in out and "and 12 more" in out
+
+
 def test_waivers_load_sends_the_file_with_dates_as_instants(api, tmp_path, capsys):
     entry = {"key": "W-0001", "repository": "ghcr.io/acme/web", "kind": "vulnerability", "vuln_id": "CVE-2026-0001",
              "component": "openssl", "owner": "sujith", "reason": "no fix yet",

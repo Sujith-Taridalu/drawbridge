@@ -20,8 +20,10 @@ type APIClient struct {
 	http *http.Client
 }
 
-// maxVerdictResponse bounds what the webhook reads from the API.
-const maxVerdictResponse = 4 << 20
+// MaxVerdictResponse bounds what the webhook reads from the API. The API
+// keeps its answer below it for the largest request it accepts
+// (TestVerdictsFitWhatTheWebhookReads in internal/api).
+const MaxVerdictResponse = 4 << 20
 
 // NewAPIClient checks the settings before anything is sent. The webhook
 // presents its own identity (id) and talks only to a server that presents
@@ -58,7 +60,7 @@ func (c *APIClient) Verdicts(ctx context.Context, digests []string) (map[string]
 		return nil, fmt.Errorf("Drawbridge API unreachable: %w", err)
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxVerdictResponse))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxVerdictResponse))
 	if err != nil {
 		return nil, fmt.Errorf("reading the Drawbridge API's answer: %w", err)
 	}

@@ -19,6 +19,12 @@ const (
 	maxWaiverFileEntries = 1000
 )
 
+// maxListedPerImage bounds the violations and waived findings each image
+// verdict lists; the counts give the rest. Without it, 64 images of 300
+// findings made a 4.7 MB answer, past what the webhook reads, so the pod
+// was denied with "could not decide" instead of its reasons.
+const maxListedPerImage = 10
+
 // commitHash is a git commit: SHA-1 (40 hex) or SHA-256 (64 hex), or empty.
 var commitHash = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})?$`)
 
@@ -91,7 +97,7 @@ func (s *Server) handleVerdicts(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			ev = policy.ImageEvidence{Digest: d}
 		}
-		v := policy.EvaluateImage(s.policy, ev, waivers, now)
+		v := policy.EvaluateImage(s.policy, ev, waivers, now).Brief(maxListedPerImage)
 		verdicts = append(verdicts, v)
 		if v.Allowed {
 			s.metrics.verdicts.Inc("allow")
