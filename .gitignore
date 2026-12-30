@@ -13,6 +13,7 @@ __pycache__/
 .env
 .dev-pki/
 .prometheus/
+.loadtest/
 .DS_Store
 *.nessus
 !samples/*.nessus

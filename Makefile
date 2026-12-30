@@ -4,7 +4,7 @@ DB_URL      ?= postgres://drawbridge:drawbridge@127.0.0.1:5432/drawbridge?sslmod
 TEST_DB_URL ?= postgres://drawbridge:drawbridge@127.0.0.1:5432/drawbridge_test?sslmode=disable
 
 .PHONY: help db db-stop dev-pki run prometheus prom-check test test-integration fmt image lint-ci \
-	gate-up gate-down gate-waivers gate-rescan e2e-kind
+	gate-up gate-down gate-waivers gate-rescan e2e-kind loadtest
 
 help: ## List the available targets
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-18s %s\n", $$1, $$2}'
@@ -41,6 +41,9 @@ prom-check: ## Check the Prometheus configuration and rules, and run the rules' 
 	promtool check config --syntax-only deploy/prometheus/prometheus.yml
 	promtool check rules deploy/prometheus/rules.yml
 	promtool test rules deploy/prometheus/rules_test.yml
+
+loadtest: dev-pki ## Load-test a fresh API on an empty database, results in .loadtest/ (needs make db, vegeta, the venv; ~10 min)
+	scripts/loadtest/run.sh .loadtest
 
 test: ## Run Go and Python tests that need no database
 	go vet ./...
