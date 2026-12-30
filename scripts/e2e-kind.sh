@@ -172,9 +172,12 @@ create_in_audit() {
   k -n e2e delete pod breakglass --ignore-not-found >/dev/null
   out=$(pod_yaml breakglass "$REPO@$OLDER" | k apply -f - 2>&1) && grep -qF "drawbridge (audit mode, would deny)" <<<"$out"
 }
-check "audit mode admits it, with a warning to the deployer" create_in_audit
+# No retries here: when gate-mode.sh returns, the very next pod must get
+# the new mode.
+once() { local desc=$1; shift; if "$@"; then ok "$desc"; else fail "$desc" "$out"; fi; }
+once "audit mode admits it at once, with a warning to the deployer" create_in_audit
 scripts/gate-mode.sh enforce "e2e break-glass $run over" >/dev/null
-check "back in enforce mode it is denied again" denies "known exploited (KEV)" t-kev2 "$REPO@$OLDER"
+once "back in enforce mode it is denied again at once" denies "known exploited (KEV)" t-kev2 "$REPO@$OLDER"
 k -n e2e get pod breakglass >/dev/null || fail "the pod admitted in audit mode is gone" ""
 ok "the pod admitted during audit keeps running: admission is not re-evaluated"
 

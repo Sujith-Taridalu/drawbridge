@@ -134,8 +134,11 @@ statements, `sql.NullFloat64` for nullable columns, small interfaces
 - What goes wrong without the advisory lock? Why are locks taken in sorted
   order?
 - Why not deduplicate uploads on the SHA-256 of the body?
-- In `ListFindings`, where does user input enter the query? Why can it not
-  cause SQL injection even though the `WHERE` clause is built from strings?
+- `ListFindings` builds its `WHERE` clause from fixed fragments; `Summary`
+  and the queries in `gate.go` are single literals, with `$2 IS NULL OR …`
+  for an optional filter. Where does user input enter each? Why can
+  neither form cause SQL injection, and why does the listing keep the
+  assembled form? (DESIGN.md, "Optional filters in SQL")
 - `ON CONFLICT ... DO UPDATE` sets `status = 'open'`. What scenario is that
   for?
 - The demo prints "scan 1" and then "scan 3". Where did 2 go?
@@ -346,6 +349,9 @@ Go ideas: `json.RawMessage` to decode the pod later; an interface
   signature?
 - Walk through a break-glass: who can do it, what changes, and where is
   it recorded?
+- Why does the webhook pod sleep 5 seconds before it stops, and why does
+  `gate-mode.sh` wait for the old pods to be deleted rather than for the
+  rollout to finish? What went wrong in audit mode without both?
 - How does the replay test show that a signature cannot be moved to
   another image? Why was the "twin" worth adding?
 - The NetworkPolicies key on labels. Who can defeat them, and what

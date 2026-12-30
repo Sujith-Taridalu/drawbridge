@@ -273,6 +273,13 @@ spec:
           image: DRAWBRIDGE_IMAGE
           imagePullPolicy: IfNotPresent
           command: [/drawbridge-webhook]
+          # A terminating pod keeps answering for 5 seconds while it is
+          # taken out of the Service; without this, the API server's next
+          # call after a rollout can go to a pod that is already gone and
+          # time out (denied in enforce mode, silently admitted in audit).
+          lifecycle:
+            preStop:
+              sleep: {seconds: 5}
           env:
             - {name: DRAWBRIDGE_API_URL, value: "http://drawbridge-api.drawbridge-system.svc:8080"}
             - name: DRAWBRIDGE_API_TOKEN

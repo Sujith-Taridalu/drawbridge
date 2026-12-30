@@ -136,3 +136,27 @@ signature replay test.
 5. Waivers live in a file in this repository, which has one maintainer
    and no required approvals. What actually protects that file today, and
    what would you change for a team?
+
+## Task: phase 3 follow-ups (optional SQL filters, the hand-run demo)
+
+Changed: DESIGN.md records the two forms of optional SQL filter with
+measured plans; docs/DEMO.md is a ten-minute demo with real output;
+rehearsing it found and fixed a mode-switch race (preStop pause, and
+`gate-mode.sh` waits for old pods) and a gate-up race with
+policy-controller's own webhook.
+
+1. `ListFindings` assembles its `WHERE` clause and `Summary` uses
+   `$2 IS NULL OR …`. Why can neither be injected, and when would the
+   second form hurt performance?
+2. The listing page uses `findings_open_risk_idx` but its total reads the
+   whole table. Read the two plans and explain why; how would you fix the
+   count?
+3. What is the difference between a custom and a generic plan in
+   Postgres, and which one does lib/pq's unnamed statement get?
+4. Right after a mode switch, one request in audit mode was admitted with
+   no warning and no record. Trace exactly why, and why the e2e test did
+   not catch it.
+5. `gate-up` failed to apply the ClusterImagePolicy because
+   policy-controller's webhook was not ready, even though `helm --wait`
+   had returned. What does "ready" mean for a pod, and why is a cluster
+   with no signature policy worse than a failed install?

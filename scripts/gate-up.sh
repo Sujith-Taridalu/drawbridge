@@ -114,7 +114,23 @@ k delete mutatingwebhookconfiguration policy.sigstore.dev --ignore-not-found >/d
 mode=$(k get validatingwebhookconfiguration drawbridge-gate -o jsonpath='{.metadata.annotations.drawbridge\.dev/mode}')
 cip_mode=enforce
 [[ "$mode" = audit ]] && cip_mode=warn
-sed "s|mode: enforce|mode: $cip_mode|" deploy/kind/cluster-image-policy.yaml | k apply -f - >/dev/null
+# helm --wait returns when the pods are ready, which can be a moment
+# before policy-controller's own admission webhook (it defaults and
+# validates the policy) accepts connections. Retry, then give up loudly:
+# without this policy no signature is checked.
+applied=false
+for _ in $(seq 30); do
+  if sed "s|mode: enforce|mode: $cip_mode|" deploy/kind/cluster-image-policy.yaml | k apply -f - >/dev/null 2>"$work/cip.err"; then
+    applied=true
+    break
+  fi
+  sleep 2
+done
+if [[ "$applied" != true ]]; then
+  cat "$work/cip.err" >&2
+  echo "gate-up: could not apply the ClusterImagePolicy; signatures are NOT being checked" >&2
+  exit 1
+fi
 
 step "namespace label policy"
 labelled=$(k get namespaces -l webhooks.knative.dev/exclude -o name)

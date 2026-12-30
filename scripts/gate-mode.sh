@@ -44,12 +44,23 @@ patch_failure() {
 }
 [[ "$mode" = audit ]] && patch_failure
 
+current=$(k -n drawbridge-system get deployment drawbridge-webhook \
+  -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="DRAWBRIDGE_WEBHOOK_MODE")].value}')
+old_pods=$(k -n drawbridge-system get pods -l app=drawbridge-webhook -o name)
+
 k annotate validatingwebhookconfiguration drawbridge-gate --overwrite \
   "drawbridge.dev/mode=$mode" "drawbridge.dev/mode-reason=$reason" \
   "drawbridge.dev/mode-changed-by=$who" "drawbridge.dev/mode-changed-at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >/dev/null
-k -n drawbridge-system set env deployment/drawbridge-webhook "DRAWBRIDGE_WEBHOOK_MODE=$mode" >/dev/null
 k patch clusterimagepolicy drawbridge-ci-main --type=merge -p "{\"spec\":{\"mode\":\"$cip\"}}" >/dev/null
-k -n drawbridge-system rollout status deployment/drawbridge-webhook --timeout=120s >/dev/null
+if [[ "$current" != "$mode" ]]; then
+  k -n drawbridge-system set env deployment/drawbridge-webhook "DRAWBRIDGE_WEBHOOK_MODE=$mode" >/dev/null
+  k -n drawbridge-system rollout status deployment/drawbridge-webhook --timeout=120s >/dev/null
+  # The rollout is "complete" while the old pods still answer during their
+  # preStop pause. Return only once they are gone, so the mode printed
+  # below is the mode every request gets.
+  # shellcheck disable=SC2086 # one pod name per word
+  k -n drawbridge-system wait --for=delete $old_pods --timeout=90s >/dev/null 2>&1 || true
+fi
 
 [[ "$mode" = enforce ]] && patch_failure
 echo "gate: $mode (failurePolicy $failure, signatures $cip), by $who: $reason"
