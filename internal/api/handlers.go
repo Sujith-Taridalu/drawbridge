@@ -106,7 +106,6 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	in.PayloadSHA256 = hex.EncodeToString(hasher.Sum(nil))
 	in.ReceivedAt = s.now().UTC()
 	in.UploadedBy = Caller(r.Context())
-	in.UploadedBy = Caller(r.Context())
 
 	sum, err := s.store.IngestScan(r.Context(), in)
 	if err != nil {

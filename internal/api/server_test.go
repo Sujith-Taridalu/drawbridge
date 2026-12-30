@@ -702,9 +702,14 @@ func TestGetScan(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"uploaded_by":"spiffe://ci.drawbridge.internal/gate-job"`) {
 		t.Errorf("status = %d, body = %s", rec.Code, rec.Body)
 	}
-	for target, want := range map[string]int{"/v1/scans/2": http.StatusNotFound, "/v1/scans/x": http.StatusBadRequest} {
+	for target, want := range map[string]int{"/v1/scans/2": http.StatusNotFound, "/v1/scans/x": http.StatusBadRequest, "/v1/scans/0": http.StatusBadRequest} {
 		if rec := do(h, "GET", target, nil); rec.Code != want {
 			t.Errorf("%s: status = %d, want %d", target, rec.Code, want)
 		}
+	}
+	// A database error is a 500 that does not repeat the error.
+	h = newTestServer(t, &fakeStore{err: errors.New("connection refused to 10.0.0.5")}, 0)
+	if rec := do(h, "GET", "/v1/scans/1", nil); rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "10.0.0.5") {
+		t.Errorf("store error: status = %d, body = %s", rec.Code, rec.Body)
 	}
 }

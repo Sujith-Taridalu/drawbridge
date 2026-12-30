@@ -71,6 +71,28 @@ func TestHealthcheck(t *testing.T) {
 	}
 }
 
+func TestHealthcheckFromEnv(t *testing.T) {
+	ca := mtlstest.NewCA(t, "test CA")
+	cert, key, bundle := mtlstest.Write(t, t.TempDir(), ca.Issue(t, apiID, mtlstest.Options{DNS: []string{"localhost"}}), ca)
+	id, err := mtls.NewSource(mtls.Files{Cert: cert, Key: key, Bundle: bundle}, td)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := serveOnLoopback(t, id, http.StatusOK)
+	t.Setenv("DRAWBRIDGE_SVID_CERT", cert)
+	t.Setenv("DRAWBRIDGE_SVID_KEY", key)
+	t.Setenv("DRAWBRIDGE_SVID_BUNDLE", bundle)
+	t.Setenv("DRAWBRIDGE_TRUST_DOMAIN", td)
+	t.Setenv("DRAWBRIDGE_ADDR", "0.0.0.0:"+port)
+	if err := healthcheckFromEnv(time.Second); err != nil {
+		t.Errorf("healthcheckFromEnv = %v, want nil", err)
+	}
+	t.Setenv("DRAWBRIDGE_TRUST_DOMAIN", "")
+	if err := healthcheckFromEnv(time.Second); err == nil {
+		t.Error("healthcheckFromEnv without a trust domain = nil error")
+	}
+}
+
 func TestHealthcheckFails(t *testing.T) {
 	ca := mtlstest.NewCA(t, "test CA")
 	id := source(t, ca.Issue(t, apiID, mtlstest.Options{DNS: []string{"localhost"}}), ca)

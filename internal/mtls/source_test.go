@@ -3,8 +3,10 @@ package mtls
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -380,5 +382,198 @@ func TestClientDoesNotRetryOtherRefusals(t *testing.T) {
 		if n := calls.Load(); n != 1 {
 			t.Errorf("%s: %d requests, want 1 (no retry)", name, n)
 		}
+	}
+}
+
+func TestFilesFromEnv(t *testing.T) {
+	vars := []string{"DRAWBRIDGE_SVID_CERT", "DRAWBRIDGE_SVID_KEY", "DRAWBRIDGE_SVID_BUNDLE"}
+	for _, v := range vars {
+		t.Setenv(v, "/run/"+v)
+	}
+	f, err := FilesFromEnv()
+	if err != nil || f != (Files{"/run/DRAWBRIDGE_SVID_CERT", "/run/DRAWBRIDGE_SVID_KEY", "/run/DRAWBRIDGE_SVID_BUNDLE"}) {
+		t.Fatalf("FilesFromEnv() = %+v, %v", f, err)
+	}
+	// There is no identity to fall back to, so each one is required.
+	for _, missing := range vars {
+		t.Run(missing, func(t *testing.T) {
+			t.Setenv(missing, "")
+			if _, err := FilesFromEnv(); err == nil {
+				t.Error("FilesFromEnv() = nil error")
+			}
+		})
+	}
+}
+
+func TestNewSource(t *testing.T) {
+	ca := mtlstest.NewCA(t, "ca")
+	cert, key, bundle := mtlstest.Write(t, t.TempDir(), ca.Issue(t, clientID, mtlstest.Options{}), ca)
+	files := Files{Cert: cert, Key: key, Bundle: bundle}
+	s, err := NewSource(files, td)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.ID() != clientID || s.TrustDomain() != td {
+		t.Errorf("ID, TrustDomain = %q, %q; want %q, %q", s.ID(), s.TrustDomain(), clientID, td)
+	}
+	if _, err := NewSource(files, "Test.Drawbridge.Internal"); err == nil {
+		t.Error("NewSource accepted a malformed trust domain")
+	}
+}
+
+func TestACertificateFileMayCarryItsChain(t *testing.T) {
+	// SPIRE writes the SVID followed by any intermediates. Certificates
+	// after the first are offered as intermediates, never trusted as roots.
+	ca, other := mtlstest.NewCA(t, "ca"), mtlstest.NewCA(t, "other")
+	leaf := ca.Issue(t, clientID, mtlstest.Options{})
+	leaf.CertPEM = append(append([]byte{}, leaf.CertPEM...), ca.PEM()...)
+	if s, _ := identity(t, newClock(), leaf, ca); s.ID() != clientID {
+		t.Errorf("ID = %q, want %q", s.ID(), clientID)
+	}
+	cert, key, bundle := mtlstest.Write(t, t.TempDir(), leaf, other)
+	if _, err := newSource(Files{cert, key, bundle}, td, time.Now); err == nil {
+		t.Error("a CA inside the certificate file was trusted")
+	}
+}
+
+func TestVerifyPeer(t *testing.T) {
+	ca, other := mtlstest.NewCA(t, "ca"), mtlstest.NewCA(t, "other")
+	api, _ := identity(t, newClock(), ca.Issue(t, serverID, mtlstest.Options{DNS: []string{"localhost"}}), ca)
+	if _, err := api.VerifyPeer(nil); err == nil {
+		t.Error("VerifyPeer(nil) = nil error")
+	}
+	client := ca.Issue(t, clientID, mtlstest.Options{})
+	if id, err := api.VerifyPeer([]*x509.Certificate{client.Cert, ca.Cert}); err != nil || id != clientID {
+		t.Errorf("VerifyPeer(client) = %q, %v", id, err)
+	}
+	// A peer cannot make its own CA trusted by sending it along.
+	stranger := other.Issue(t, clientID, mtlstest.Options{})
+	if _, err := api.VerifyPeer([]*x509.Certificate{stranger.Cert, other.Cert}); err == nil {
+		t.Error("VerifyPeer trusted a CA the peer sent")
+	}
+}
+
+// syncBuffer is a log destination shared by Watch's goroutine and the test.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.String()
+}
+
+// eventually waits up to two seconds for ok.
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if ok() {
+			return
+		}
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func TestWatch(t *testing.T) {
+	ca := mtlstest.NewCA(t, "ca")
+	first := ca.Issue(t, clientID, mtlstest.Options{})
+	s, dir := identity(t, newClock(), first, ca)
+	var logs syncBuffer
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s.Watch(ctx, 5*time.Millisecond, slog.New(slog.NewTextHandler(&logs, nil)))
+	serial := func() string { return s.Certificate().SerialNumber.Text(16) }
+
+	second := ca.Issue(t, clientID, mtlstest.Options{})
+	mtlstest.Write(t, dir, second, ca)
+	eventually(t, "the renewed certificate", func() bool { return serial() == second.Cert.SerialNumber.Text(16) })
+	eventually(t, "the reload to be logged", func() bool { return strings.Contains(logs.String(), "identity reloaded") })
+
+	// A pair that does not match is logged, and the last good one stays.
+	mark := len(logs.String())
+	third := ca.Issue(t, clientID, mtlstest.Options{})
+	mtlstest.Write(t, dir, mtlstest.Leaf{CertPEM: third.CertPEM, KeyPEM: first.KeyPEM}, ca)
+	eventually(t, "the failure to be logged", func() bool {
+		return strings.Contains(logs.String()[mark:], "identity reload failed")
+	})
+	if serial() != second.Cert.SerialNumber.Text(16) {
+		t.Errorf("serial = %s after a failed reload, want %x", serial(), second.Cert.SerialNumber)
+	}
+
+	// Once the context ends, nothing is reloaded.
+	cancel()
+	time.Sleep(20 * time.Millisecond) // let a tick in progress finish
+	mtlstest.Write(t, dir, ca.Issue(t, clientID, mtlstest.Options{}), ca)
+	time.Sleep(50 * time.Millisecond)
+	if serial() != second.Cert.SerialNumber.Text(16) {
+		t.Error("Watch reloaded after its context ended")
+	}
+}
+
+// alwaysStale answers every request as a stale-certificate refusal and
+// counts them.
+func alwaysStale(t *testing.T, api *Source) (url string, calls *atomic.Int32) {
+	t.Helper()
+	calls = &atomic.Int32{}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set(StaleHeader, StaleValue)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	srv.TLS = api.ServerConfig()
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return strings.Replace(srv.URL, "127.0.0.1", "localhost", 1), calls
+}
+
+func TestClientRetriesAtMostOnce(t *testing.T) {
+	ca := mtlstest.NewCA(t, "ca")
+	c := newClock()
+	api, _ := identity(t, c, ca.Issue(t, serverID, mtlstest.Options{DNS: []string{"localhost"}}), ca)
+	client, _ := identity(t, c, ca.Issue(t, clientID, mtlstest.Options{}), ca)
+	hc := client.HTTPClient("localhost", serverID, 5*time.Second)
+
+	url, calls := alwaysStale(t, api)
+	if code, _ := get(t, hc, url); code != http.StatusUnauthorized || calls.Load() != 2 {
+		t.Errorf("replayable body: %d after %d requests, want 401 after 2", code, calls.Load())
+	}
+
+	// A body that cannot be read twice is not sent twice.
+	url, calls = alwaysStale(t, api)
+	req, err := http.NewRequest("POST", url, io.NopCloser(strings.NewReader("body")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized || calls.Load() != 1 {
+		t.Errorf("one-shot body: %d after %d requests, want 401 after 1", resp.StatusCode, calls.Load())
+	}
+}
+
+func TestClientDoesNotFollowRedirects(t *testing.T) {
+	ca := mtlstest.NewCA(t, "ca")
+	c := newClock()
+	api, _ := identity(t, c, ca.Issue(t, serverID, mtlstest.Options{DNS: []string{"localhost"}}), ca)
+	client, _ := identity(t, c, ca.Issue(t, clientID, mtlstest.Options{}), ca)
+	srv := httptest.NewUnstartedServer(http.RedirectHandler("https://elsewhere.invalid/", http.StatusFound))
+	srv.TLS = api.ServerConfig()
+	srv.StartTLS()
+	defer srv.Close()
+	url := strings.Replace(srv.URL, "127.0.0.1", "localhost", 1)
+	if code, _ := get(t, client.HTTPClient("localhost", serverID, 5*time.Second), url); code != http.StatusFound {
+		t.Errorf("status = %d, want the 302 itself", code)
 	}
 }
