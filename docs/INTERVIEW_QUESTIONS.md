@@ -205,3 +205,20 @@ closed it as fixed on main.
 5. A finding was accepted, then fixed. Why record both in DESIGN.md and
    in the scanner, and how did you confirm "fixed" rather than "still
    accepted"?
+
+## Task: phase 5, metrics and service level objectives
+
+Changed: the API and the webhook expose Prometheus metrics (standard
+library only, behind the `metrics` role and a mutual-TLS allowlist), and
+three service level objectives become tested burn-rate alerts.
+
+1. You wrote the Prometheus exposition yourself instead of using
+   `client_golang`. Defend that, and say when you would switch.
+2. Why count requests by route pattern rather than by path, and what else
+   bounds the number of series?
+3. Walk through a multiwindow burn-rate alert for a 99.9% objective. Where
+   does 14.4 come from, and what do the two windows each prevent?
+4. Most teams leave `/metrics` open. Why did you put it behind mutual TLS
+   and a role, and what does an attacker learn from Drawbridge's metrics?
+5. Prometheus verifies DNS names, not SPIFFE IDs. What did you change so it
+   can verify the webhook at all, and what risk remains?
