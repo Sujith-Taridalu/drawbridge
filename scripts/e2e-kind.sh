@@ -4,13 +4,15 @@
 #
 # Needs: docker, kind, kubectl, helm, openssl, trivy, internet access
 # (GHCR, Sigstore's public Fulcio, Rekor and TUF), and the CLI installed.
-# Takes about five minutes. Deletes its cluster at the end; KEEP=1 keeps it.
+# Takes about ten minutes, four of them watching certificates rotate.
+# Deletes its cluster at the end; KEEP=1 keeps it.
 #
 #   scripts/e2e-kind.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-export CLUSTER=drawbridge-e2e GATE_API_PORT=18081
+# SVIDs live two minutes, so the test sees several rotations.
+export CLUSTER=drawbridge-e2e GATE_API_PORT=18444 SVID_TTL=2m
 k() { kubectl --context "kind-$CLUSTER" "$@"; }
 api() { scripts/gate-api.sh "$@"; }
 
@@ -20,13 +22,22 @@ OLDER=sha256:13d2c7d76d1221167033e79b2930ecadc5bee3217ee542959da9db7d07602326  #
 # Multi-platform, from registry.k8s.io: never signed by our workflow.
 UNSIGNED=registry.k8s.io/pause@sha256:ee6521f290b2168b6e0935a181d4cff9be1ac3f505666ef0e3c98fae8199917a
 BUSYBOX=busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+CURL=curlimages/curl:8.17.0@sha256:935d9100e9ba842cdb060de42472c7ca90cfe9a7c96e4dacb55e79e560b3ff40
+TD=drawbridge.internal
+API_ID=spiffe://$TD/ns/drawbridge-system/sa/drawbridge-api
+WEBHOOK_ID=spiffe://$TD/ns/drawbridge-system/sa/drawbridge-webhook
 REGISTRY=drawbridge-e2e-registry
 REGISTRY_IMAGE=registry:3@sha256:b16f50434f3fc0f545c4b340b166b0d80f229c027859729bff1407396d006586
 FEEDS=(--epss-file scripts/e2e/epss.csv --kev-file samples/feeds/kev-sample.json)
 run=$(date +%s)
 
 work=$(mktemp -d)
+forward=
 cleanup() {
+  if [[ -n "$forward" ]]; then
+    kill "$forward" 2>/dev/null || true
+    wait "$forward" 2>/dev/null || true
+  fi
   if [[ -z "${KEEP:-}" ]]; then
     kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
     docker rm -f "$REGISTRY" >/dev/null 2>&1 || true
@@ -63,6 +74,55 @@ check() {
 upload() { # REPORT ASSET DIGEST
   api upload "$1" --source trivy --asset "$2" --digest "$3" --scanners vuln,secret \
     --idempotency-key "e2e-$run-$(basename "$1" .json)-${3:7:12}" >/dev/null
+}
+# as DIR CLI-ARGS...: the CLI with the SVID in DIR, through the test's own
+# port-forward (started in "identities" below).
+as() {
+  local dir=$1; shift
+  DRAWBRIDGE_API_URL="https://127.0.0.1:18445" DRAWBRIDGE_API_SERVER_NAME=drawbridge-api.drawbridge-system.svc \
+  DRAWBRIDGE_API_ID="$API_ID" DRAWBRIDGE_SVID_CERT="$dir/svid.pem" DRAWBRIDGE_SVID_KEY="$dir/svid_key.pem" \
+  DRAWBRIDGE_SVID_BUNDLE="$dir/bundle.pem" drawbridge "$@"
+}
+# refused WANT CMD...: the command fails and says WANT.
+refused() {
+  local want=$1; shift
+  if out=$("$@" 2>&1); then return 1; fi
+  grep -qF -- "$want" <<<"$out"
+}
+# The serial of the certificate the API presents now.
+# s_client sends no certificate, so the server ends the handshake, but
+# only after sending its own.
+api_serial() {
+  { openssl s_client -connect 127.0.0.1:18445 -servername drawbridge-api.drawbridge-system.svc </dev/null 2>/dev/null || true; } |
+    openssl x509 -noout -serial
+}
+# How many times each webhook replica has logged "identity reloaded".
+reloads() {
+  local logs pod
+  logs=$(k -n drawbridge-system logs -l app=drawbridge-webhook -c webhook --prefix --tail=-1)
+  for pod in $(k -n drawbridge-system get pods -l app=drawbridge-webhook -o name); do
+    printf '%s=%s\n' "${pod#pod/}" "$(grep -F "[${pod}/webhook]" <<<"$logs" | grep -cF '"identity reloaded"' || true)"
+  done
+}
+# A port-forward follows one pod, so it is started again whenever the API
+# pod is replaced.
+start_forward() {
+  if [[ -n "$forward" ]]; then
+    kill "$forward" 2>/dev/null || true
+    wait "$forward" 2>/dev/null || true
+  fi
+  local attempt
+  for attempt in 1 2 3; do
+    k -n drawbridge-system port-forward --address 127.0.0.1 svc/drawbridge-api 18445:8443 >"$work/forward.log" 2>&1 &
+    forward=$!
+    # Ready when the API's certificate comes back through it, not merely
+    # when the local port is open.
+    for _ in $(seq 50); do api_serial >/dev/null 2>&1 && return 0; sleep 0.2; done
+    kill "$forward" 2>/dev/null || true
+    wait "$forward" 2>/dev/null || true
+    echo "port-forward attempt $attempt did not reach the API" >&2
+  done
+  fail "the port-forward to the API did not start" "$(cat "$work/forward.log")"
 }
 day() { python3 -c 'import datetime, sys; print(datetime.date.today() + datetime.timedelta(days=int(sys.argv[1])))' "$1"; }
 
@@ -191,14 +251,88 @@ grep -qF '"gate.drawbridge.dev/decision":"would-deny"' <<<"$pod_events" \
   || fail "the audit log does not mark the pod admitted in audit mode" ""
 ok "the audit log marks the pod admitted in audit mode as would-deny"
 
+section "identities"
+start_forward
+out=$(api scan 1)
+grep -qF "uploaded by: spiffe://$TD/operator/kubernetes-admin" <<<"$out" || fail "scan 1 does not name its uploader" "$out"
+ok "each scan records the identity that uploaded it"
+once "the operator cannot make an ad-hoc waiver (waiver-admin is held by nobody)" refused \
+  "may not call POST /v1/waivers" api waive --repository "$REPO" --kind vulnerability --vuln-id CVE-2026-0001 \
+  --owner e2e --reason e2e --expires "$(day 7)"
+# A certificate with the webhook's identity, minted the way an attacker
+# with exec on the SPIRE server could, shows what that identity may do.
+scripts/mint-svid.sh "$WEBHOOK_ID" "$work/as-webhook" 10m
+as "$work/as-webhook" verdict "$SIGNED" >/dev/null || fail "the webhook's identity cannot ask for verdicts" ""
+ok "the webhook's identity may ask for verdicts"
+once "and may not read findings" refused "may not call GET /v1/summary" as "$work/as-webhook" summary
+once "or upload scans" refused "may not call POST /v1/scans" \
+  as "$work/as-webhook" upload scripts/e2e/trivy-clean.json --source trivy --asset x --scanners vuln,secret
+once "or load waivers" refused "may not call PUT /v1/waivers/file" as "$work/as-webhook" waivers-load "$work/waivers.json"
+scripts/mint-svid.sh "spiffe://$TD/operator/intruder" "$work/as-intruder" 10m
+once "an identity not in policy/identities.json may do nothing" refused "may not call GET /v1/summary" \
+  as "$work/as-intruder" summary
+# The same ID as the operator, from a CA SPIRE never heard of.
+scripts/dev-pki.sh "$work/rogue" "$TD" operator=/operator/kubernetes-admin >/dev/null
+cp "$work/as-webhook/bundle.pem" "$work/rogue/trust.pem"
+mkdir -p "$work/as-rogue"
+cp "$work/rogue/operator.pem" "$work/as-rogue/svid.pem"
+cp "$work/rogue/operator-key.pem" "$work/as-rogue/svid_key.pem"
+cp "$work/rogue/trust.pem" "$work/as-rogue/bundle.pem"
+once "the operator's ID from another CA is refused at the handshake" refused "cannot reach" as "$work/as-rogue" summary
+# Used again after the rotations below, by which time it has expired.
+scripts/mint-svid.sh "spiffe://$TD/operator/kubernetes-admin" "$work/as-short" 1m
+as "$work/as-short" summary >/dev/null || fail "a fresh one-minute certificate was refused" ""
+ok "a fresh one-minute certificate works"
+
 section "failure"
 k -n drawbridge-system scale deployment/drawbridge-api --replicas=0 >/dev/null
+k -n drawbridge-system wait --for=delete pod -l app=drawbridge-api --timeout=120s >/dev/null
 check "with Drawbridge down, pods are denied (fail closed)" denies "could not decide" t-down "$REPO@$SIGNED"
 k -n drawbridge-system scale deployment/drawbridge-api --replicas=1 >/dev/null
 k -n drawbridge-system rollout status deployment/drawbridge-api --timeout=120s >/dev/null
 check "and admitted again once it is back" admits t-up "$REPO@$SIGNED"
+start_forward # the API pod is a new one
+
+section "rotation"
+# The API's and the webhook's SVIDs live two minutes and are renewed at
+# half that. For four minutes, admissions keep coming; every one must get
+# a verdict. A wrongful "could not decide" here would be a pooled
+# connection still using a certificate that has since expired.
+serial_before=$(api_serial) || fail "cannot read the API's certificate" "$(cat "$work/forward.log")"
+reloads_before=$(reloads)
+end=$((SECONDS + 240))
+admitted=0 undecided=0 other=0
+while ((SECONDS < end)); do
+  if try_pod t-rotate "$REPO@$SIGNED" && [[ "$rc" -eq 0 ]]; then
+    admitted=$((admitted + 1))
+  elif grep -qF "could not decide" <<<"$out"; then
+    undecided=$((undecided + 1))
+  else
+    other=$((other + 1))
+  fi
+  sleep 2
+done
+echo "  ($admitted admitted, $undecided could not decide, $other otherwise denied)"
+[[ $undecided -eq 0 && $other -eq 0 && $admitted -gt 0 ]] \
+  || fail "admissions failed while certificates rotated" "$undecided could not decide, $other other, last: $out"
+ok "every admission got a verdict while certificates rotated"
+while IFS='=' read -r pod after; do
+  before=$(grep "^$pod=" <<<"$reloads_before" | cut -d= -f2)
+  [[ $((after - ${before:-0})) -ge 3 ]] \
+    || fail "$pod reloaded its identity $((after - ${before:-0})) times while admissions ran, want at least 3" ""
+done <<<"$(reloads)"
+ok "each webhook replica reloaded its identity at least three times meanwhile"
+serial_after=$(api_serial) || fail "cannot read the API's certificate" "$(cat "$work/forward.log")"
+[[ -n "$serial_before" && "$serial_before" != "$serial_after" ]] \
+  || fail "the API presents the same certificate as four minutes ago" "$serial_before"
+restarts=$(k -n drawbridge-system get pods -l 'app in (drawbridge-api,drawbridge-webhook)' \
+  -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.restartCount}{" "}{end}{end}')
+[[ "$restarts" =~ ^(0 )+$ ]] || fail "a container restarted to pick up a certificate" "$restarts"
+ok "the API's certificate rotated with no restart"
+once "the one-minute certificate, now expired, is refused" refused "cannot reach" as "$work/as-short" summary
 
 section "network"
+# A pod with no SPIFFE identity, in Drawbridge's own namespace.
 cat <<EOF | k apply -f - >/dev/null
 apiVersion: v1
 kind: Pod
@@ -208,24 +342,66 @@ spec:
   securityContext: {runAsNonRoot: true, runAsUser: 65534, seccompProfile: {type: RuntimeDefault}}
   containers:
     - name: probe
+      image: $CURL
+      command: [sleep, "600"]
+      securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+    - name: nc
       image: $BUSYBOX
       command: [sleep, "600"]
       securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
 EOF
 k -n drawbridge-system wait --for=condition=Ready pod/netprobe --timeout=120s >/dev/null
-if out=$(k -n drawbridge-system exec netprobe -- wget -q -T 3 -O- http://drawbridge-api:8080/healthz 2>&1); then
-  fail "a pod that is not the webhook reached the API" "$out"
-fi
+# curl's exit code tells the two refusals apart: 28 is a timeout (the
+# network policy dropped it), 35 or 56 a TLS handshake the server refused.
+probe() {
+  if out=$(k -n drawbridge-system exec netprobe -c probe -- \
+    curl -sS -k --connect-timeout 3 -m 5 https://drawbridge-api:8443/healthz 2>&1); then rc=0; else rc=$?; fi
+}
+probe
+[[ $rc -eq 28 ]] || fail "a pod that is not the webhook reached the API (curl exit $rc)" "$out"
 ok "a pod that is not the webhook cannot reach the API"
-if out=$(k -n drawbridge-system exec netprobe -- nc -z -w 3 drawbridge-db 5432 2>&1); then
+if out=$(k -n drawbridge-system exec netprobe -c nc -- nc -z -w 3 drawbridge-db 5432 2>&1); then
   fail "a pod that is not the API reached Postgres" "$out"
 fi
 ok "a pod that is not the API cannot reach Postgres"
-# The control: the same pod, labelled as the webhook, gets through. The
-# policies key on labels, so creating pods in drawbridge-system is as
-# good as being the webhook (see the threat model).
+# The network policies key on labels, so the same pod labelled as the
+# webhook gets through them. It still has no certificate, so the API
+# refuses it at the handshake: the label buys a TCP connection, nothing more.
 k -n drawbridge-system label pod netprobe app=drawbridge-webhook --overwrite >/dev/null
-reach() { out=$(k -n drawbridge-system exec netprobe -- wget -q -T 3 -O- http://drawbridge-api:8080/healthz 2>&1); }
-check "the same pod labelled as the webhook can (the policies are label-based)" reach
+reach_but_refused() { probe; [[ $rc -eq 35 || $rc -eq 56 ]]; }
+check "labelled as the webhook it gets through the network policy, and the API refuses its handshake" \
+  reach_but_refused
+# And copying the label does not get it an identity: SPIRE issues the
+# webhook's only to pods running as the webhook's service account.
+cat <<EOF | k apply -f - >/dev/null
+apiVersion: v1
+kind: Pod
+metadata: {name: impostor, namespace: drawbridge-system, labels: {app: drawbridge-webhook}}
+spec:
+  serviceAccountName: default
+  automountServiceAccountToken: false
+  securityContext: {runAsNonRoot: true, runAsUser: 65532, fsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
+  initContainers:
+    - name: spiffe-helper
+      image: $(k -n drawbridge-system get deployment drawbridge-webhook -o jsonpath='{.spec.template.spec.initContainers[0].image}')
+      restartPolicy: Always
+      args: [-config, /etc/helper/helper.conf]
+      securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+      volumeMounts:
+        - {name: workload-api, mountPath: /spiffe-workload-api, readOnly: true}
+        - {name: certs, mountPath: /certs}
+        - {name: helper-conf, mountPath: /etc/helper, readOnly: true}
+  containers:
+    - name: main
+      image: $BUSYBOX
+      command: [sleep, "600"]
+      securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+  volumes:
+    - {name: workload-api, csi: {driver: csi.spiffe.io, readOnly: true}}
+    - {name: certs, emptyDir: {medium: Memory}}
+    - {name: helper-conf, configMap: {name: spiffe-helper}}
+EOF
+no_identity() { out=$(k -n drawbridge-system logs impostor -c spiffe-helper 2>&1); grep -qi "no identity issued" <<<"$out"; }
+check "a pod with the webhook's label but another service account gets no identity from SPIRE" no_identity
 
 printf '\nall %d checks passed\n' "$passed"
