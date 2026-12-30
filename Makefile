@@ -3,7 +3,7 @@
 DB_URL      ?= postgres://drawbridge:drawbridge@127.0.0.1:5432/drawbridge?sslmode=disable
 TEST_DB_URL ?= postgres://drawbridge:drawbridge@127.0.0.1:5432/drawbridge_test?sslmode=disable
 
-.PHONY: help db db-stop run test test-integration fmt image lint-ci \
+.PHONY: help db db-stop dev-pki run test test-integration fmt image lint-ci \
 	gate-up gate-down gate-waivers gate-rescan e2e-kind
 
 help: ## List the available targets
@@ -18,8 +18,20 @@ db: ## Start a throwaway Postgres in Docker, with a second database for tests
 db-stop: ## Stop and delete the throwaway Postgres
 	docker rm -f drawbridge-db
 
-run: ## Run the API (needs DRAWBRIDGE_API_TOKEN in the environment)
-	DRAWBRIDGE_DATABASE_URL='$(DB_URL)' go run ./cmd/drawbridge-api
+# Development identities, in the trust domain policy/identities.json gives
+# the development operator's roles in.
+DEV_PKI := .dev-pki
+DEV_TD  := dev.drawbridge.internal
+
+dev-pki: ## Make throwaway development certificates in .dev-pki/ (valid one day)
+	scripts/dev-pki.sh $(DEV_PKI) $(DEV_TD) api=/api@localhost operator=/operator
+
+run: dev-pki ## Run the API over mutual TLS with fresh dev certificates (then: . scripts/dev-env.sh)
+	DRAWBRIDGE_DATABASE_URL='$(DB_URL)' \
+	DRAWBRIDGE_SVID_CERT=$(DEV_PKI)/api.pem DRAWBRIDGE_SVID_KEY=$(DEV_PKI)/api-key.pem \
+	DRAWBRIDGE_SVID_BUNDLE=$(DEV_PKI)/bundle.pem DRAWBRIDGE_TRUST_DOMAIN=$(DEV_TD) \
+	DRAWBRIDGE_IDENTITIES=policy/identities.json \
+	go run ./cmd/drawbridge-api
 
 test: ## Run Go and Python tests that need no database
 	go vet ./...

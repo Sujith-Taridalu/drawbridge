@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Walks through the finding lifecycle using the sample reports.
 #
-# Needs: the API running against an empty database, DRAWBRIDGE_API_TOKEN
-# exported, and the CLI installed (pip install -e ./python). Uses the
-# offline feed snapshots in samples/feeds so it works without internet
-# access.
+# Needs: the API running against an empty database (make run), the CLI's
+# identity in the environment (. scripts/dev-env.sh), and the CLI installed
+# (pip install -e ./python). Uses the offline feed snapshots in
+# samples/feeds so it works without internet access.
 #
 #   ./scripts/demo.sh            refuses a database that already has findings
 #   ./scripts/demo.sh --force    runs anyway
@@ -20,8 +20,8 @@ esac
 
 # Step 5 scores every open finding with the sample feeds, which would
 # overwrite live EPSS and KEV data on a database that is in real use. This
-# is a guard against an easy mistake, not a security control: anyone with
-# the token can call the API directly.
+# is a guard against an easy mistake, not a security control: any identity
+# with the uploader and prioritizer roles can call the API directly.
 existing=$(drawbridge summary --json | python3 -c 'import json, sys; s = json.load(sys.stdin); print(s["open"] + s["resolved"])')
 if [ "$existing" -gt 0 ] && [ "$force" != true ]; then
   echo "demo: the API already holds $existing findings; step 5 would rescore all of them" >&2
@@ -36,8 +36,10 @@ step() { printf '\n\033[1m== %s\033[0m\n' "$1"; }
 
 step "1. Upload a Trivy scan of a container image"
 # Trivy's report does not say which scanners ran, so the upload says it.
-drawbridge upload --source trivy samples/trivy-nginx.json --scanners vuln,misconfig,secret \
-  --idempotency-key "$run_id-trivy"
+first=$(drawbridge upload --source trivy samples/trivy-nginx.json --scanners vuln,misconfig,secret \
+  --idempotency-key "$run_id-trivy")
+echo "$first"
+first_scan=$(sed -n 's/^scan \([0-9]*\):.*/\1/p' <<<"$first")
 
 step "2. Upload it again with the same idempotency key: nothing changes"
 drawbridge upload --source trivy samples/trivy-nginx.json --scanners vuln,misconfig,secret \
@@ -68,3 +70,6 @@ drawbridge findings --asset "registry.example.com/web/nginx@sha256:$(printf 'b%.
 step "8. The hard-coded password is fixed: resolved without anyone closing a ticket"
 drawbridge upload --source sonarqube samples/sonarqube-issues-fixed.json
 drawbridge summary
+
+step "9. Every scan records the identity that uploaded it"
+drawbridge scan "$first_scan"

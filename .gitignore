@@ -11,6 +11,8 @@ __pycache__/
 
 # Local secrets and scanner output: never commit these
 .env
+.dev-pki/
+.DS_Store
 *.nessus
 !samples/*.nessus
 report*.json
