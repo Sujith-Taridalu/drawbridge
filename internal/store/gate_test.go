@@ -121,11 +121,11 @@ func adhoc() WaiverInput {
 func TestWaiverLifecycle(t *testing.T) {
 	p := testStore(t)
 	ctx := context.Background()
-	w, err := p.CreateWaiver(ctx, adhoc(), t0)
+	w, err := p.CreateWaiver(ctx, adhoc(), operator, t0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if w.ID == 0 || w.Source != "api" || !w.Active || !w.CreatedAt.Equal(t0) {
+	if w.ID == 0 || w.Source != "api" || !w.Active || !w.CreatedAt.Equal(t0) || w.CreatedBy != operator {
 		t.Fatalf("created = %+v", w)
 	}
 	if ws, _ := p.ActiveWaivers(ctx, t0.Add(time.Hour)); len(ws) != 1 || ws[0].VulnID != "CVE-2023-4911" {
@@ -136,15 +136,15 @@ func TestWaiverLifecycle(t *testing.T) {
 		t.Errorf("an expired waiver is active: %+v", ws)
 	}
 
-	r, err := p.RevokeWaiver(ctx, w.ID, t0.Add(2*time.Hour))
-	if err != nil || r.RevokedAt == nil || r.Active {
+	r, err := p.RevokeWaiver(ctx, w.ID, operator, t0.Add(2*time.Hour))
+	if err != nil || r.RevokedAt == nil || r.Active || r.RevokedBy != operator {
 		t.Fatalf("revoke = %+v, %v", r, err)
 	}
-	again, _ := p.RevokeWaiver(ctx, w.ID, t0.Add(3*time.Hour))
-	if !again.RevokedAt.Equal(*r.RevokedAt) {
-		t.Error("revoking twice moved the revocation time")
+	again, _ := p.RevokeWaiver(ctx, w.ID, "spiffe://td/someone-else", t0.Add(3*time.Hour))
+	if !again.RevokedAt.Equal(*r.RevokedAt) || again.RevokedBy != operator {
+		t.Errorf("revoking twice changed the record: %v by %s", again.RevokedAt, again.RevokedBy)
 	}
-	if _, err := p.RevokeWaiver(ctx, 999, t0); !errors.Is(err, ErrNotFound) {
+	if _, err := p.RevokeWaiver(ctx, 999, operator, t0); !errors.Is(err, ErrNotFound) {
 		t.Errorf("revoke unknown = %v", err)
 	}
 	if ws, _ := p.ListWaivers(ctx, false, t0.Add(4*time.Hour)); len(ws) != 0 {
@@ -165,9 +165,62 @@ func TestWaiverTableConstraints(t *testing.T) {
 	long := adhoc()
 	long.Expires = long.Granted.AddDate(0, 0, 91)
 	for name, in := range map[string]WaiverInput{"secret": secret, "91 days": long} {
-		if _, err := p.CreateWaiver(ctx, in, t0); err == nil {
+		if _, err := p.CreateWaiver(ctx, in, operator, t0); err == nil {
 			t.Errorf("%s: the database accepted it", name)
 		}
+	}
+}
+
+const (
+	operator = "spiffe://drawbridge.internal/operator/kubernetes-admin"
+	loader   = "spiffe://ci.drawbridge.internal/gate-job"
+)
+
+var (
+	commitA = strings.Repeat("a", 40)
+	commitB = strings.Repeat("b", 40)
+)
+
+func loadedFrom(commit string) WaiverFileSource { return WaiverFileSource{By: loader, Commit: commit} }
+
+func TestWaiverFileProvenance(t *testing.T) {
+	p := testStore(t)
+	ctx := context.Background()
+	w1, w2 := fileWaiver("W-0001", "CVE-2023-4911"), fileWaiver("W-0002", "CVE-2023-38545")
+	if _, err := p.SyncWaiverFile(ctx, []WaiverInput{w1}, loadedFrom(commitA), t0); err != nil {
+		t.Fatal(err)
+	}
+	// A later commit adds W-0002 and keeps W-0001 as it was.
+	if _, err := p.SyncWaiverFile(ctx, []WaiverInput{w1, w2}, loadedFrom(commitB), t0.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	ws, _ := p.ListWaivers(ctx, true, t0.Add(time.Hour))
+	got := map[string]string{}
+	for _, w := range ws {
+		if w.CreatedBy != loader {
+			t.Errorf("%s created_by = %q, want the loader", w.Key, w.CreatedBy)
+		}
+		got[w.Key] = w.SourceCommit
+	}
+	// Each waiver traces to the commit it arrived in, not the latest load.
+	if got["W-0001"] != commitA || got["W-0002"] != commitB {
+		t.Errorf("source commits = %v", got)
+	}
+
+	// Dropping W-0001 from the file revokes it, recorded against the loader.
+	other := WaiverFileSource{By: "spiffe://drawbridge.internal/operator/someone", Commit: ""}
+	if _, err := p.SyncWaiverFile(ctx, []WaiverInput{w2}, other, t0.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	ws, _ = p.ListWaivers(ctx, true, t0.Add(2*time.Hour))
+	if ws[0].Key != "W-0001" || ws[0].RevokedBy != other.By {
+		t.Errorf("revoked waiver = %+v", ws[0])
+	}
+
+	// The database refuses anything that is not a commit hash.
+	bad := WaiverFileSource{By: loader, Commit: "main; DROP TABLE waivers"}
+	if _, err := p.SyncWaiverFile(ctx, []WaiverInput{w2, fileWaiver("W-0003", "CVE-2024-1")}, bad, t0.Add(3*time.Hour)); err == nil {
+		t.Error("a non-hash source commit was stored")
 	}
 }
 
@@ -182,13 +235,13 @@ func TestSyncWaiverFile(t *testing.T) {
 	ctx := context.Background()
 	file := []WaiverInput{fileWaiver("W-0001", "CVE-2023-4911"), fileWaiver("W-0002", "CVE-2023-38545")}
 
-	res, err := p.SyncWaiverFile(ctx, file, t0)
+	res, err := p.SyncWaiverFile(ctx, file, loadedFrom(commitA), t0)
 	if err != nil || res != (WaiverSync{Created: 2}) {
 		t.Fatalf("first load = %+v, %v", res, err)
 	}
 	// Loading the same file again changes nothing: CI and the cluster load
 	// it on every run.
-	if res, err := p.SyncWaiverFile(ctx, file, t0.Add(time.Hour)); err != nil || res != (WaiverSync{Unchanged: 2}) {
+	if res, err := p.SyncWaiverFile(ctx, file, loadedFrom(commitA), t0.Add(time.Hour)); err != nil || res != (WaiverSync{Unchanged: 2}) {
 		t.Fatalf("reload = %+v, %v", res, err)
 	}
 
@@ -196,7 +249,7 @@ func TestSyncWaiverFile(t *testing.T) {
 	edited := append([]WaiverInput{}, file...)
 	edited[1].Expires = edited[1].Expires.AddDate(0, 0, 30)
 	edited = append(edited, fileWaiver("W-0003", "CVE-2011-3374"))
-	if _, err := p.SyncWaiverFile(ctx, edited, t0.Add(2*time.Hour)); !errors.Is(err, ErrConflict) {
+	if _, err := p.SyncWaiverFile(ctx, edited, loadedFrom(commitA), t0.Add(2*time.Hour)); !errors.Is(err, ErrConflict) {
 		t.Fatalf("edited waiver: err = %v, want a conflict", err)
 	}
 	if ws, _ := p.ListWaivers(ctx, true, t0); len(ws) != 2 {
@@ -204,19 +257,19 @@ func TestSyncWaiverFile(t *testing.T) {
 	}
 
 	// Removing an entry revokes it.
-	res, err = p.SyncWaiverFile(ctx, file[:1], t0.Add(3*time.Hour))
+	res, err = p.SyncWaiverFile(ctx, file[:1], loadedFrom(commitA), t0.Add(3*time.Hour))
 	if err != nil || res != (WaiverSync{Unchanged: 1, Revoked: 1}) {
 		t.Fatalf("removal = %+v, %v", res, err)
 	}
 	// Ad-hoc waivers are not the file's to revoke.
-	if _, err := p.CreateWaiver(ctx, adhoc(), t0); err != nil {
+	if _, err := p.CreateWaiver(ctx, adhoc(), operator, t0); err != nil {
 		t.Fatal(err)
 	}
-	if res, _ := p.SyncWaiverFile(ctx, file[:1], t0.Add(4*time.Hour)); res.Revoked != 0 {
+	if res, _ := p.SyncWaiverFile(ctx, file[:1], loadedFrom(commitA), t0.Add(4*time.Hour)); res.Revoked != 0 {
 		t.Error("loading the file revoked an ad-hoc waiver")
 	}
 	// A revoked key cannot come back.
-	if _, err := p.SyncWaiverFile(ctx, file, t0.Add(5*time.Hour)); !errors.Is(err, ErrConflict) {
+	if _, err := p.SyncWaiverFile(ctx, file, loadedFrom(commitA), t0.Add(5*time.Hour)); !errors.Is(err, ErrConflict) {
 		t.Errorf("re-added revoked key: err = %v, want a conflict", err)
 	}
 }

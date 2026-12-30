@@ -41,7 +41,9 @@ type fakeStore struct {
 	waivers      []policy.Waiver
 	created      *store.WaiverInput
 	synced       []store.WaiverInput
+	syncSource   store.WaiverFileSource
 	syncErr      error
+	by           string // the caller the last waiver write was recorded against
 }
 
 func (f *fakeStore) Ping(context.Context) error { return f.err }
@@ -92,20 +94,23 @@ func (f *fakeStore) ListWaivers(context.Context, bool, time.Time) ([]store.Store
 	return []store.StoredWaiver{}, f.err
 }
 
-func (f *fakeStore) CreateWaiver(_ context.Context, in store.WaiverInput, now time.Time) (store.StoredWaiver, error) {
+func (f *fakeStore) CreateWaiver(_ context.Context, in store.WaiverInput, by string, now time.Time) (store.StoredWaiver, error) {
 	f.created = &in
-	return store.StoredWaiver{ID: 1, WaiverInput: in, Source: "api", CreatedAt: now, Active: true}, f.err
+	f.by = by
+	return store.StoredWaiver{ID: 1, WaiverInput: in, Source: "api", CreatedAt: now, Active: true, CreatedBy: by}, f.err
 }
 
-func (f *fakeStore) RevokeWaiver(_ context.Context, id int64, now time.Time) (store.StoredWaiver, error) {
+func (f *fakeStore) RevokeWaiver(_ context.Context, id int64, by string, now time.Time) (store.StoredWaiver, error) {
+	f.by = by
 	if id != 1 {
 		return store.StoredWaiver{}, store.ErrNotFound
 	}
 	return store.StoredWaiver{ID: 1, RevokedAt: &now}, f.err
 }
 
-func (f *fakeStore) SyncWaiverFile(_ context.Context, in []store.WaiverInput, _ time.Time) (store.WaiverSync, error) {
+func (f *fakeStore) SyncWaiverFile(_ context.Context, in []store.WaiverInput, src store.WaiverFileSource, _ time.Time) (store.WaiverSync, error) {
 	f.synced = in
+	f.syncSource = src
 	return store.WaiverSync{Created: len(in)}, f.syncErr
 }
 

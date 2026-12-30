@@ -135,7 +135,7 @@ func (s *Server) handleCreateWaiver(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "expires is in the past")
 		return
 	}
-	wv, err := s.store.CreateWaiver(r.Context(), in, now)
+	wv, err := s.store.CreateWaiver(r.Context(), in, "", now)
 	if err != nil {
 		s.internalError(w, r, err)
 		return
@@ -175,7 +175,7 @@ func (s *Server) handleRevokeWaiver(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "waiver id must be a positive integer")
 		return
 	}
-	wv, err := s.store.RevokeWaiver(r.Context(), id, s.now().UTC())
+	wv, err := s.store.RevokeWaiver(r.Context(), id, "", s.now().UTC())
 	if errors.Is(err, store.ErrNotFound) {
 		s.writeError(w, http.StatusNotFound, "no such waiver")
 		return
@@ -223,7 +223,7 @@ func (s *Server) handleWaiverFile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	res, err := s.store.SyncWaiverFile(r.Context(), req.Waivers, now)
+	res, err := s.store.SyncWaiverFile(r.Context(), req.Waivers, store.WaiverFileSource{}, now)
 	if errors.Is(err, store.ErrConflict) {
 		s.writeError(w, http.StatusConflict, err.Error())
 		return

@@ -30,9 +30,9 @@ type Store interface {
 	ImageEvidence(ctx context.Context, digests []string) (map[string]policy.ImageEvidence, error)
 	ActiveWaivers(ctx context.Context, now time.Time) ([]policy.Waiver, error)
 	ListWaivers(ctx context.Context, all bool, now time.Time) ([]store.StoredWaiver, error)
-	CreateWaiver(ctx context.Context, in store.WaiverInput, now time.Time) (store.StoredWaiver, error)
-	RevokeWaiver(ctx context.Context, id int64, now time.Time) (store.StoredWaiver, error)
-	SyncWaiverFile(ctx context.Context, entries []store.WaiverInput, now time.Time) (store.WaiverSync, error)
+	CreateWaiver(ctx context.Context, in store.WaiverInput, by string, now time.Time) (store.StoredWaiver, error)
+	RevokeWaiver(ctx context.Context, id int64, by string, now time.Time) (store.StoredWaiver, error)
+	SyncWaiverFile(ctx context.Context, entries []store.WaiverInput, src store.WaiverFileSource, now time.Time) (store.WaiverSync, error)
 }
 
 // Config holds everything the server needs besides the store.

@@ -488,3 +488,28 @@ func TestMigrateIsRepeatable(t *testing.T) {
 		}
 	}
 }
+
+func TestScanRecordsItsUploader(t *testing.T) {
+	p := testStore(t)
+	ctx := context.Background()
+	in := ScanInput{
+		Source: "trivy", IdempotencyKey: "ci-run-1", PayloadSHA256: "abc", ReceivedAt: t0,
+		Assets: []finding.Asset{image}, Covered: vulnsOnly, UploadedBy: "spiffe://ci.drawbridge.internal/gate-job",
+	}
+	sum, err := p.IngestScan(ctx, in)
+	if err != nil || sum.UploadedBy != in.UploadedBy {
+		t.Fatalf("ingest = %+v, %v", sum, err)
+	}
+	got, err := p.GetScan(ctx, sum.ScanID)
+	if err != nil || got.UploadedBy != in.UploadedBy || got.Source != "trivy" || !got.ReceivedAt.Equal(t0) {
+		t.Fatalf("GetScan = %+v, %v", got, err)
+	}
+	// A retry by someone else reports the original upload and uploader.
+	in.UploadedBy = "spiffe://drawbridge.internal/operator/someone"
+	if dup, _ := p.IngestScan(ctx, in); !dup.Duplicate || dup.UploadedBy != "spiffe://ci.drawbridge.internal/gate-job" {
+		t.Errorf("duplicate = %+v", dup)
+	}
+	if _, err := p.GetScan(ctx, 999); !errors.Is(err, ErrNotFound) {
+		t.Errorf("GetScan(999) = %v, want ErrNotFound", err)
+	}
+}
