@@ -113,7 +113,10 @@ start_forward() {
   fi
   local attempt
   for attempt in 1 2 3; do
-    k -n drawbridge-system port-forward --address 127.0.0.1 svc/drawbridge-api 18445:8443 >"$work/forward.log" 2>&1 &
+    # kubectl itself, not k: $! of a backgrounded function is a subshell,
+    # and killing that would leave the port-forward holding the port.
+    kubectl --context "kind-$CLUSTER" -n drawbridge-system port-forward --address 127.0.0.1 \
+      svc/drawbridge-api 18445:8443 >"$work/forward.log" 2>&1 &
     forward=$!
     # Ready when the API's certificate comes back through it, not merely
     # when the local port is open.
@@ -132,14 +135,18 @@ scrape() {
     --connect-to "$2:$3:127.0.0.1:$4" "https://$2:$3/metrics"
 }
 # webhook_metrics DIR: each webhook replica's metrics, one after the other,
-# each checked by promtool. A port-forward reaches one pod at a time.
+# each checked by promtool. A port-forward reaches one pod at a time, and
+# each pod gets its own local port, so a forward that outlived its turn
+# could not answer for the next pod.
 webhook_metrics() {
-  local pod pf rc=0
+  local pod pf port=18446 rc=0
   for pod in $(k -n drawbridge-system get pods -l app=drawbridge-webhook -o name); do
-    k -n drawbridge-system port-forward --address 127.0.0.1 "$pod" 18446:9443 >"$work/wforward.log" 2>&1 &
+    port=$((port + 1))
+    kubectl --context "kind-$CLUSTER" -n drawbridge-system port-forward --address 127.0.0.1 \
+      "$pod" "$port:9443" >"$work/wforward.log" 2>&1 &
     pf=$!
-    for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/18446) 2>/dev/null && break; sleep 0.1; done
-    scrape "$1" drawbridge-webhook-metrics.drawbridge-system.svc 9443 18446 >"$work/one.txt" 2>&1 || rc=$?
+    for _ in $(seq 50); do (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break; sleep 0.1; done
+    scrape "$1" drawbridge-webhook-metrics.drawbridge-system.svc 9443 "$port" >"$work/one.txt" 2>&1 || rc=$?
     kill "$pf" 2>/dev/null || true
     wait "$pf" 2>/dev/null || true
     cat "$work/one.txt"

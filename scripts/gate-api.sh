@@ -40,7 +40,10 @@ trap cleanup EXIT
 
 scripts/mint-svid.sh "$id" "$dir" 15m
 
-k -n drawbridge-system port-forward --address 127.0.0.1 svc/drawbridge-api "$port:8443" >/dev/null 2>&1 &
+# kubectl itself, not the k function: $! of a backgrounded function is a
+# subshell, and killing it would leave the port-forward running.
+kubectl --context "kind-$cluster" -n drawbridge-system port-forward --address 127.0.0.1 \
+  svc/drawbridge-api "$port:8443" >/dev/null 2>&1 &
 forward=$!
 for _ in $(seq 100); do
   (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break
