@@ -264,13 +264,23 @@ jobs:
           python3 -m drawbridge image-digest "$RUNNER_TEMP/build/image.tar" --expect "$DIGEST"
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
-      # A token made here, for this job's API only. It is masked before
-      # anything can print it, and it dies with the runner.
-      - name: Generate the API token
+      # Identities made here, for this job's API only: a throwaway CA, an
+      # SVID for the API and one for this job's CLI, in the trust domain
+      # policy/identities.json gives the job its roles in. The CA key is
+      # deleted once they are signed, the private keys are mode-600 files
+      # nothing prints, and all of it dies with the runner. (GitHub's OIDC
+      # tokens could replace this; see the roadmap.)
+      - name: Make this run's identities
         run: |
-          token="$(openssl rand -hex 32)"
-          echo "::add-mask::$token"
-          echo "DRAWBRIDGE_API_TOKEN=$token" >> "$GITHUB_ENV"
+          pki="$RUNNER_TEMP/pki"
+          scripts/dev-pki.sh "$pki" ci.drawbridge.internal api=/api@localhost gate-job=/gate-job
+          {
+            echo "DRAWBRIDGE_API_URL=https://localhost:8443"
+            echo "DRAWBRIDGE_API_ID=spiffe://ci.drawbridge.internal/api"
+            echo "DRAWBRIDGE_SVID_CERT=$pki/gate-job.pem"
+            echo "DRAWBRIDGE_SVID_KEY=$pki/gate-job-key.pem"
+            echo "DRAWBRIDGE_SVID_BUNDLE=$pki/bundle.pem"
+          } >> "$GITHUB_ENV"
 
       # The image built above, not a fresh build: the gate tests what ships.
       # The runner's Docker uses the classic image store, whose docker load
@@ -278,7 +288,9 @@ jobs:
       # into the daemon. The classic store keeps no manifest, so the check
       # is that the loaded image is the config the gated manifest names.
       # Host networking keeps the image's loopback default; the API is
-      # reachable only from this runner.
+      # reachable only from this runner, and only over mutual TLS. The
+      # container runs as the runner's user so it can read the mode-600 key
+      # it is given read-only; it is still not root.
       - name: Start Drawbridge from the built image
         run: |
           tarball="$RUNNER_TEMP/build/image.tar"
@@ -289,14 +301,19 @@ jobs:
             echo "::error::loaded image $loaded is not config $config of manifest $DIGEST"
             exit 1
           fi
-          docker run --detach --name drawbridge --network host \
+          docker run --detach --name drawbridge --network host --user "$(id -u):$(id -g)" \
             --read-only --cap-drop ALL --security-opt no-new-privileges \
-            --env DRAWBRIDGE_API_TOKEN \
+            --volume "$RUNNER_TEMP/pki:/pki:ro" \
+            --volume "$GITHUB_WORKSPACE/policy/identities.json:/policy/identities.json:ro" \
+            --env DRAWBRIDGE_SVID_CERT=/pki/api.pem --env DRAWBRIDGE_SVID_KEY=/pki/api-key.pem \
+            --env DRAWBRIDGE_SVID_BUNDLE=/pki/bundle.pem --env DRAWBRIDGE_TRUST_DOMAIN=ci.drawbridge.internal \
+            --env DRAWBRIDGE_IDENTITIES=/policy/identities.json \
             --env "DRAWBRIDGE_MAX_RISK=$MAX_RISK" \
             --env "DRAWBRIDGE_DATABASE_URL=postgres://drawbridge:drawbridge@127.0.0.1:5432/drawbridge?sslmode=disable" \
             drawbridge-api:ci
+          # The image has no curl; its own healthcheck speaks mutual TLS.
           for _ in $(seq 30); do
-            if curl -fsS http://127.0.0.1:8080/healthz > /dev/null; then exit 0; fi
+            if docker exec drawbridge /drawbridge-api healthcheck 2> /dev/null; then exit 0; fi
             sleep 1
           done
           docker logs drawbridge
@@ -323,9 +340,12 @@ jobs:
         run: python3 -m drawbridge enrich
 
       # The reviewed waiver file, the same one the cluster's Drawbridge
-      # loads. Loading it into this run's empty database creates them all.
+      # loads. Loading it into this run's empty database creates them all,
+      # each recorded with the commit under test.
       - name: Load the waivers
-        run: python3 -m drawbridge waivers-load policy/waivers.json
+        run: |
+          python3 -m drawbridge waivers-load --commit "$(scripts/waiver-commit.sh policy/waivers.json)" \
+            policy/waivers.json
 
       # The policy lives in the API (internal/policy), shared with the
       # deploy gate; MAX_RISK reaches it through DRAWBRIDGE_MAX_RISK above.
