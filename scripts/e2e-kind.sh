@@ -2,7 +2,7 @@
 # End-to-end test of the deploy gate on a throwaway kind cluster. Every
 # check runs against a real API server, policy-controller and Drawbridge.
 #
-# Needs: docker, kind, kubectl, helm, openssl, trivy, internet access
+# Needs: docker, kind, kubectl, helm, openssl, trivy, promtool, internet access
 # (GHCR, Sigstore's public Fulcio, Rekor and TUF), and the CLI installed.
 # Takes about ten minutes, four of them watching certificates rotate.
 # Deletes its cluster at the end; KEEP=1 keeps it.
@@ -123,6 +123,29 @@ start_forward() {
     echo "port-forward attempt $attempt did not reach the API" >&2
   done
   fail "the port-forward to the API did not start" "$(cat "$work/forward.log")"
+}
+# scrape DIR NAME PORT LOCAL: GET /metrics as the SVID in DIR, through a
+# port-forward on LOCAL, checking the server's certificate for NAME the way
+# Prometheus does (by DNS name: it cannot check a SPIFFE ID).
+scrape() {
+  curl -sS --fail-with-body --max-time 10 --cacert "$1/bundle.pem" --cert "$1/svid.pem" --key "$1/svid_key.pem" \
+    --connect-to "$2:$3:127.0.0.1:$4" "https://$2:$3/metrics"
+}
+# webhook_metrics DIR: each webhook replica's metrics, one after the other,
+# each checked by promtool. A port-forward reaches one pod at a time.
+webhook_metrics() {
+  local pod pf rc=0
+  for pod in $(k -n drawbridge-system get pods -l app=drawbridge-webhook -o name); do
+    k -n drawbridge-system port-forward --address 127.0.0.1 "$pod" 18446:9443 >"$work/wforward.log" 2>&1 &
+    pf=$!
+    for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/18446) 2>/dev/null && break; sleep 0.1; done
+    scrape "$1" drawbridge-webhook-metrics.drawbridge-system.svc 9443 18446 >"$work/one.txt" 2>&1 || rc=$?
+    kill "$pf" 2>/dev/null || true
+    wait "$pf" 2>/dev/null || true
+    cat "$work/one.txt"
+    [[ $rc -eq 0 ]] || return "$rc"
+    promtool check metrics <"$work/one.txt" >&2 || return 1
+  done
 }
 day() { python3 -c 'import datetime, sys; print(datetime.date.today() + datetime.timedelta(days=int(sys.argv[1])))' "$1"; }
 
@@ -331,6 +354,30 @@ restarts=$(k -n drawbridge-system get pods -l 'app in (drawbridge-api,drawbridge
 ok "the API's certificate rotated with no restart"
 once "the one-minute certificate, now expired, is refused" refused "cannot reach" as "$work/as-short" summary
 
+section "metrics"
+PROM_ID=spiffe://$TD/ns/monitoring/sa/prometheus
+scripts/mint-svid.sh "$PROM_ID" "$work/as-prom" 10m
+# Fresh ones: those minted under "identities" may have expired by now.
+scripts/mint-svid.sh "$WEBHOOK_ID" "$work/as-webhook" 10m
+scripts/mint-svid.sh "spiffe://$TD/operator/intruder" "$work/as-intruder" 10m
+out=$(scrape "$work/as-prom" drawbridge-api.drawbridge-system.svc 8443 18445 2>&1) ||
+  fail "the scraper cannot read the API's metrics" "$out"
+grep -qF 'drawbridge_http_requests_total{route="POST /v1/verdicts",code="200"}' <<<"$out" ||
+  fail "the API's metrics do not count verdict requests" "$out"
+promtool check metrics <<<"$out" || fail "the API's metrics do not pass promtool check metrics" "$out"
+ok "the scraper reads the API's metrics, and they pass promtool"
+once "the scraper may not read findings" refused "may not call GET /v1/summary" as "$work/as-prom" summary
+once "the webhook's identity may not read the API's metrics" refused "may not call GET /metrics" \
+  scrape "$work/as-webhook" drawbridge-api.drawbridge-system.svc 8443 18445
+out=$(webhook_metrics "$work/as-prom" 2>&1) || fail "the scraper cannot read the webhook's metrics" "$out"
+grep -qF 'drawbridge_webhook_admissions_total{decision="deny",mode="enforce"}' <<<"$out" ||
+  fail "the webhooks' metrics do not count denials" "$out"
+# The API was down in "failure" above: those were verdicts not given.
+grep -qE '^drawbridge_webhook_verdict_requests_total\{result="error"\} [1-9]' <<<"$out" ||
+  fail "the webhooks' metrics do not count the verdicts they could not get" "$out"
+ok "the scraper reads every webhook replica's metrics, which count denials and failed verdict requests"
+once "an identity not on the webhook's metrics allowlist is refused" refused "forbidden" webhook_metrics "$work/as-intruder"
+
 section "network"
 # A pod with no SPIFFE identity, in Drawbridge's own namespace.
 cat <<EOF | k apply -f - >/dev/null
@@ -364,6 +411,10 @@ if out=$(k -n drawbridge-system exec netprobe -c nc -- nc -z -w 3 drawbridge-db 
   fail "a pod that is not the API reached Postgres" "$out"
 fi
 ok "a pod that is not the API cannot reach Postgres"
+if out=$(k -n drawbridge-system exec netprobe -c probe -- \
+  curl -sS -k --connect-timeout 3 -m 5 https://drawbridge-webhook-metrics:9443/metrics 2>&1); then rc=0; else rc=$?; fi
+[[ $rc -eq 28 ]] || fail "a pod outside the monitoring namespace reached the webhook's metrics port (curl exit $rc)" "$out"
+ok "a pod outside the monitoring namespace cannot reach the webhook's metrics port"
 # The network policies key on labels, so the same pod labelled as the
 # webhook gets through them. It still has no certificate, so the API
 # refuses it at the handshake: the label buys a TCP connection, nothing more.
