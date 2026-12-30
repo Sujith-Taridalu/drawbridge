@@ -18,6 +18,7 @@ type Handler struct {
 	Mode     Mode
 	Timeout  time.Duration // for the API call; must fit in the webhook's timeoutSeconds
 	Log      *slog.Logger
+	Metrics  *Metrics // optional; give Verdicts through Metrics.Instrument to time the API calls too
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -41,6 +42,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	req := review.Request
 	d := Decide(ctx, req, h.Verdicts, h.Mode)
+	h.Metrics.decided(d, h.Mode)
 
 	// One line per decision. In audit mode this is the record of every pod
 	// that would have been denied.
