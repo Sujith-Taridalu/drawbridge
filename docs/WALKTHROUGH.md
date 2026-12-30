@@ -1,13 +1,15 @@
 # Code walkthrough
 
 A guided reading order for the code (phase 1, then the phase 2 pipeline from
-stop 9, then the phase 3 deploy gate from stop 13), written for someone who knows
+stop 9, then the phase 3 deploy gate from stop 13, then phase 4's identities from
+stop 18), written for someone who knows
 Python and security but is new to Go. Each stop lists what to read, the Go
 ideas it introduces, and questions to answer out loud before moving on. If
 you can answer them without looking, you can defend that file in an
 interview.
 
-Before you start, run the demo once (`./scripts/demo.sh`) so you have seen
+Before you start, run the demo once (`make run`, then `. scripts/dev-env.sh`
+and `./scripts/demo.sh` in another terminal) so you have seen
 the behavior the code produces.
 
 ## Go for a Python programmer
@@ -162,16 +164,15 @@ Each test is a scenario from step 4, written down.
 
 ### 6. `internal/api/`: the HTTP layer
 
-Order: `server.go` (routes), `middleware.go`, `handlers.go`.
+Order: `server.go`, `auth.go` (routes and roles), `middleware.go`, `handlers.go`.
 
 Go ideas: `http.Handler`, middleware as functions that wrap handlers,
 interfaces declared by the consumer (`Store`), `context.WithValue`.
 
 - The `Store` interface is declared in the `api` package, not in `store`.
   What does that buy?
-- Why does `requireToken` hash both tokens and use `ConstantTimeCompare`?
-  What is a timing attack?
-- Why does a bearer token prove less than mutual TLS does?
+- Why does a bearer token prove less than mutual TLS does? (Phase 4
+  replaced the token; stop 19 has the rest.)
 - Why does `/healthz` not check the database, while `/readyz` does?
 - In `handleIngest`, what does `http.MaxBytesReader` prevent? What does
   `io.TeeReader` do, and why is the body never held in memory as a whole?
@@ -189,6 +190,8 @@ Go ideas: goroutines, channels, `select`, signal handling.
 - What does each server timeout protect against?
 - What happens to an upload in progress when Kubernetes sends SIGTERM?
 - Why does the server bind to `127.0.0.1` by default?
+- Why does the server refuse to start when `DRAWBRIDGE_API_TOKEN` is set,
+  instead of ignoring it?
 
 ### 8. `python/drawbridge/`: scoring and the CLI
 
@@ -202,9 +205,8 @@ Order: `scoring.py`, `feeds.py`, `enrich.py`, `client.py`, `cli.py`.
   arbitrary?
 - Why does a KEV listing override EPSS?
 - Why does the prioritizer call the API instead of writing to Postgres?
-- Why does the client refuse HTTP redirects? Why does it refuse plain HTTP
-  to a remote host?
-- Why is the API token not a command-line flag?
+- Why does the client refuse anything but `https://`, even on loopback?
+  (Stop 20 has the rest of the client.)
 - What information does Drawbridge send to FIRST when it asks for EPSS
   scores? Is that a concern, and what is the alternative?
 - `scripts/demo.sh` refuses a database that already has findings. Why is
@@ -219,7 +221,9 @@ Read the Dockerfile top to bottom, then `healthcheck()` in
 - Why two stages? What is in the final image, and what is deliberately not?
 - Why pin base images by digest, and what keeps the pins from going stale?
 - The image has no shell. How does the Docker health check work anyway, and
-  why does it rewrite `0.0.0.0` to `127.0.0.1`?
+  why does it rewrite `0.0.0.0` to `127.0.0.1`? Since phase 4 it speaks
+  mutual TLS: whose certificate does it present, and what does it expect
+  the server to be?
 - Why does the image keep the loopback default instead of listening on
   every interface?
 - Why `USER 65532:65532` as numbers rather than `nonroot`?
@@ -252,8 +256,9 @@ open beside it.
 - Why pin actions to SHAs when they have version tags?
 - Why `pull_request` and not `pull_request_target`? What happens on a pull
   request from a fork?
-- How is the gate's API token created, and why not use a repository
-  secret?
+- How does the gate job get identities for its API and CLI, why is the CA
+  key deleted, and why not a repository secret? Why does the container
+  run as the runner's user?
 - Why does the gate run the built image instead of `go run`?
 - A feed is down. Follow the run from `enrich` to the end. What fails,
   with which exit code, and what does a person do next?
@@ -321,7 +326,7 @@ filter shared by listings and the summary.
 
 `Images` (three container lists), `Digest` (the regular expression),
 `Decide` (enforce versus audit), `alreadyAdmitted` (updates), and
-`NewAPIClient` (where plain HTTP is allowed). The fixtures in
+`NewAPIClient` (https only, and the API's SPIFFE ID). The fixtures in
 `testdata/` are AdmissionReview requests as the API server sends them.
 Go ideas: `json.RawMessage` to decode the pod later; an interface
 (`Verdicts`) so tests can fake the API; `context.WithTimeout`.
@@ -332,8 +337,8 @@ Go ideas: `json.RawMessage` to decode the pod later; an interface
 - Drawbridge is down. What does the deployer see in enforce mode, and in
   audit mode?
 - Why judge only new images on an UPDATE? What would break otherwise?
-- Why does the client refuse redirects, and why is plain HTTP allowed to
-  `*.svc` but not to an IP address?
+- Why does the client refuse redirects? What does it check about the
+  server besides its DNS name?
 
 ### 17. `deploy/kind/` and the scripts: the gate on a cluster
 
@@ -356,6 +361,73 @@ Go ideas: `json.RawMessage` to decode the pod later; an interface
   another image? Why was the "twin" worth adding?
 - The NetworkPolicies key on labels. Who can defeat them, and what
   replaces labels in phase 4?
+
+### 18. `internal/mtls/`: identities from files
+
+Order: `id.go` (what a SPIFFE ID is, and `IDFromCert`), `source.go`
+(`Source`, `Reload`, `Watch`, `VerifyPeer`, `ServerConfig`,
+`clientConfig`), `http.go` (`HTTPClient`, `retryStale`), then
+`source_test.go` and the certificate factory in `mtlstest/`.
+Go ideas: `atomic.Pointer` to swap a value other goroutines read;
+`tls.Config.GetConfigForClient` and `VerifyConnection`; a custom
+`http.RoundTripper`.
+
+- Why must an X.509-SVID have exactly one URI SAN? What could a
+  certificate with two do?
+- `Reload` loads, verifies and only then swaps. What happens to a
+  half-written renewal, and why is that the right behavior?
+- Why is the server's TLS configuration built per handshake?
+- The handshake already verified the client. Why does `VerifyPeer` check
+  the chain again on every request? Describe the keep-alive finding.
+- Why are session tickets off, given that the test shows Go refuses to
+  resume with an expired certificate?
+- Why does a reload close idle connections, and why is that not enough on
+  its own? Why is a stale refusal safe to retry, and why only that one?
+- `TestClientRetriesAStaleConnectionOnce` issues a second request while
+  the first is held. Why was that needed to make the test fail without
+  the retry?
+
+### 19. `internal/api/auth.go` and `policy/identities.json`: who may call what
+
+`routes()`, `authorize`, `withAuthentication`, `LoadIdentities`; then
+`TestRouteAccess` and `wantAccess` in `server_test.go`, and the
+`fakePeers` that stands in for TLS there.
+
+- What does "deny by default" mean here, concretely? Show where a new
+  endpoint with no access decision would fail.
+- Why are roles in a reviewed file rather than in the certificate?
+- Why does the webhook hold `gate` alone? Why may readers also ask for
+  verdicts?
+- Who holds `waiver-admin`, and why?
+- Why does `LoadIdentities` refuse an entry with no `why`?
+- The identities file lists IDs from three trust domains. Can CI's
+  identity call the cluster's API? Why not?
+- Which status does each failure get: no certificate, a stale one, a
+  valid identity without the role?
+
+### 20. The callers: `python/drawbridge/client.py`, the scripts, and `deploy/kind/`
+
+`Identity.context`, `_Connection.connect`, `Client._request`; then
+`scripts/dev-pki.sh`, `scripts/mint-svid.sh`, `scripts/gate-api.sh`,
+`deploy/kind/spire-values.yaml`, `spire-identities.yaml`, and the
+spiffe-helper sidecars in `drawbridge.yaml`. Tests:
+`python/tests/conftest.py` (a TLS stand-in API), `test_client.py`, and
+the "identities", "rotation" and "network" sections of
+`scripts/e2e-kind.sh`.
+
+- Why does the Python client open a new connection for every request?
+  What does that cost, and why is it fine for a CLI?
+- Through a port-forward the URL says `127.0.0.1`. How does the client
+  still check the server's name, and why not turn the hostname check off?
+- What does `dev-pki.sh` do with the CA key, and why?
+- Who can mint the operator's certificate, and what else could they mint?
+- How does SPIRE decide a pod is the webhook? Why can copying its label
+  not get a pod the webhook's identity?
+- Why is spire-mgmt exempt from both admission webhooks?
+- The e2e test sends admissions for four minutes while two-minute
+  certificates rotate. What failure is it looking for, and why would it
+  show up as "could not decide"?
+- Why is the readiness probe an exec probe now?
 
 ## System design practice
 
