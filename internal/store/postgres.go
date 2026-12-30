@@ -23,10 +23,28 @@ type Postgres struct {
 
 // Open connects to Postgres and verifies the connection works.
 func Open(ctx context.Context, dsn string) (*Postgres, error) {
-	db, err := sql.Open("postgres", dsn)
+	cfg, err := pq.NewConfig(dsn)
+	if err != nil {
+		// Not wrapped: a parse error can quote the URL, password and all,
+		// and this error is logged.
+		return nil, errors.New("the database URL does not parse")
+	}
+	// No JIT compilation in this service's sessions. Postgres compiles a
+	// query to machine code when its estimated cost passes jit_above_cost;
+	// the default listing's count passed it at 200,000 findings and spent
+	// 150 ms of 280 compiling, on every request (docs/LOADTEST.md). Every
+	// query here is short and indexed, which is where JIT costs more than it
+	// saves. A runtime parameter travels in each connection's startup
+	// message, so it holds for every connection the pool opens.
+	if cfg.Runtime == nil {
+		cfg.Runtime = map[string]string{}
+	}
+	cfg.Runtime["jit"] = "off"
+	connector, err := pq.NewConnectorConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
+	db := sql.OpenDB(connector)
 	// Bound the pool so a traffic spike queues inside this service instead
 	// of exhausting the database's connection limit for everyone else.
 	db.SetMaxOpenConns(20)
