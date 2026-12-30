@@ -31,6 +31,7 @@ type ScanInput struct {
 	Assets         []finding.Asset
 	Findings       []finding.Finding // normalized, validated, one per fingerprint
 	Covered        []finding.Kind    // kinds the scan looked for; only these are resolved
+	UploadedBy     string            // the caller's SPIFFE ID
 }
 
 // ScanSummary reports what ingesting a scan changed.
@@ -45,6 +46,8 @@ type ScanSummary struct {
 	Reopened   int       `json:"reopened"`  // was resolved, is back
 	Resolved   int       `json:"resolved"`  // no scanner reports it any more
 	Duplicate  bool      `json:"duplicate"` // true when the idempotency key was already used
+	// The SPIFFE ID that uploaded it; "" for scans from before phase 4.
+	UploadedBy string `json:"uploaded_by"`
 }
 
 // StoredFinding is a finding plus everything the system has learned about it.
@@ -208,6 +211,17 @@ type StoredWaiver struct {
 	CreatedAt time.Time  `json:"created_at"`
 	RevokedAt *time.Time `json:"revoked_at,omitempty"`
 	Active    bool       `json:"active"`
+	// The SPIFFE IDs that created and revoked it ("" before phase 4), and
+	// for file waivers the commit the file was loaded from.
+	CreatedBy    string `json:"created_by"`
+	RevokedBy    string `json:"revoked_by,omitempty"`
+	SourceCommit string `json:"source_commit,omitempty"`
+}
+
+// WaiverFileSource says who loaded the waiver file and from which commit.
+type WaiverFileSource struct {
+	By     string // the loader's SPIFFE ID
+	Commit string // a git commit hash, or "" if the file was not committed
 }
 
 // WaiverSync reports what loading the waiver file changed.

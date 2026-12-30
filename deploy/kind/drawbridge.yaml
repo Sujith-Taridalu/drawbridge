@@ -2,8 +2,14 @@
 # in drawbridge-system. The namespace is exempt from both admission
 # webhooks, or the gate could not start (or restart) itself.
 #
-# scripts/gate-up.sh creates the Secrets (drawbridge-db, drawbridge-api,
-# drawbridge-webhook-tls) and replaces DRAWBRIDGE_IMAGE before applying.
+# scripts/gate-up.sh creates the Secrets (drawbridge-db,
+# drawbridge-webhook-tls) and the drawbridge-identities ConfigMap (from
+# policy/identities.json), and replaces DRAWBRIDGE_IMAGE before applying.
+#
+# The API and the webhook get their identities from SPIRE: a spiffe-helper
+# sidecar fetches the pod's X.509-SVID from the SPIRE agent's socket and
+# writes it, renewed at half its lifetime, to an in-memory volume that the
+# main container reads. The API accepts only mutual TLS.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -61,6 +67,8 @@ spec:
 # The API takes connections only from the webhook (operators reach it with
 # kubectl port-forward, which NetworkPolicy does not see) and talks only
 # to Postgres. It needs no internet: the CLI fetches the threat feeds.
+# This policy keys on a label anyone who can create pods here can copy;
+# the API's mutual TLS is what decides who the caller is.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -75,7 +83,7 @@ spec:
         - podSelector:
             matchLabels: {app: drawbridge-webhook}
       ports:
-        - {protocol: TCP, port: 8080}
+        - {protocol: TCP, port: 8443}
   egress:
     - to:
         - podSelector:
@@ -103,10 +111,32 @@ spec:
         - podSelector:
             matchLabels: {app: drawbridge-api}
       ports:
-        - {protocol: TCP, port: 8080}
+        - {protocol: TCP, port: 8443}
+---
+# spiffe-helper's configuration, shared by the API and the webhook. It
+# keeps the pod's SVID, key and trust bundle in /certs, and reports ready
+# once the first SVID is written, which holds back the main container.
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: spiffe-helper, namespace: drawbridge-system}
+data:
+  helper.conf: |
+    agent_address = "/spiffe-workload-api/spire-agent.sock"
+    cert_dir = "/certs"
+    daemon_mode = true
+    svid_file_name = "svid.pem"
+    svid_key_file_name = "svid_key.pem"
+    svid_bundle_file_name = "svid_bundle.pem"
+    health_checks {
+      listener_enabled = true
+      bind_port = 8081
+      liveness_path = "/live"
+      readiness_path = "/ready"
+    }
 ---
 # One service account per component, none with any RBAC role and none
-# with a mounted token: nothing here calls the Kubernetes API.
+# with a mounted token: nothing here calls the Kubernetes API. The API's
+# and the webhook's are also their SPIFFE identities.
 apiVersion: v1
 kind: ServiceAccount
 metadata: {name: drawbridge-db, namespace: drawbridge-system}
@@ -193,7 +223,7 @@ metadata: {name: drawbridge-api, namespace: drawbridge-system}
 spec:
   selector: {app: drawbridge-api}
   ports:
-    - {name: http, port: 8080, targetPort: 8080}
+    - {name: https, port: 8443, targetPort: 8443}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -211,28 +241,61 @@ spec:
         runAsNonRoot: true
         runAsUser: 65532 # distroless nonroot
         runAsGroup: 65532
+        fsGroup: 65532 # so both containers can read the SVID files
         seccompProfile: {type: RuntimeDefault}
+      # A native sidecar: started first, kept running, and the main
+      # container waits until its startup probe (an SVID is on disk) passes.
+      initContainers:
+        - name: spiffe-helper
+          image: ghcr.io/spiffe/spiffe-helper:0.12.4@sha256:8c63bb63f61c00ab79080fd7dea80cecb47558989c2b8d84f6a6d0dc7a1fba32
+          restartPolicy: Always
+          args: [-config, /etc/helper/helper.conf]
+          startupProbe:
+            httpGet: {path: /ready, port: 8081}
+            periodSeconds: 1
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: {path: /live, port: 8081}
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          volumeMounts:
+            - {name: workload-api, mountPath: /spiffe-workload-api, readOnly: true}
+            - {name: certs, mountPath: /certs}
+            - {name: helper-conf, mountPath: /etc/helper, readOnly: true}
       containers:
         - name: api
           image: DRAWBRIDGE_IMAGE
           imagePullPolicy: IfNotPresent
           env:
-            # Inside a pod the API must listen beyond loopback; the
-            # NetworkPolicy above decides who may connect.
-            - {name: DRAWBRIDGE_ADDR, value: "0.0.0.0:8080"}
+            # Inside a pod the API must listen beyond loopback; mutual TLS
+            # and policy/identities.json decide who may call what.
+            - {name: DRAWBRIDGE_ADDR, value: "0.0.0.0:8443"}
             - name: DRAWBRIDGE_DATABASE_URL
               valueFrom:
                 secretKeyRef: {name: drawbridge-db, key: url}
-            - name: DRAWBRIDGE_API_TOKEN
-              valueFrom:
-                secretKeyRef: {name: drawbridge-api, key: token}
+            - {name: DRAWBRIDGE_SVID_CERT, value: /certs/svid.pem}
+            - {name: DRAWBRIDGE_SVID_KEY, value: /certs/svid_key.pem}
+            - {name: DRAWBRIDGE_SVID_BUNDLE, value: /certs/svid_bundle.pem}
+            - {name: DRAWBRIDGE_TRUST_DOMAIN, value: drawbridge.internal}
+            - {name: DRAWBRIDGE_IDENTITIES, value: /etc/drawbridge/identities.json}
             - {name: DRAWBRIDGE_MAX_RISK, value: "80"}
             - {name: DRAWBRIDGE_MAX_SCAN_AGE, value: 168h}
           ports:
-            - containerPort: 8080
+            - containerPort: 8443
+          # The kubelet cannot present an SVID, so the probe runs the
+          # binary's own healthcheck, which calls /healthz over mutual TLS
+          # as the API itself.
           readinessProbe:
-            httpGet: {path: /healthz, port: 8080}
+            exec:
+              command: [/drawbridge-api, healthcheck]
             periodSeconds: 5
+            timeoutSeconds: 4
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -240,6 +303,20 @@ spec:
           resources:
             requests: {cpu: 50m, memory: 64Mi}
             limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: certs, mountPath: /certs, readOnly: true}
+            - {name: identities, mountPath: /etc/drawbridge, readOnly: true}
+      volumes:
+        # The SPIRE agent's Workload API socket, through SPIRE's CSI driver.
+        - name: workload-api
+          csi: {driver: csi.spiffe.io, readOnly: true}
+        # The SVID and its key, in memory only.
+        - name: certs
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        - name: helper-conf
+          configMap: {name: spiffe-helper}
+        - name: identities
+          configMap: {name: drawbridge-identities}
 ---
 apiVersion: v1
 kind: Service
@@ -267,7 +344,33 @@ spec:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
+        fsGroup: 65532
         seccompProfile: {type: RuntimeDefault}
+      # A native sidecar: started first, kept running, and the main
+      # container waits until its startup probe (an SVID is on disk) passes.
+      initContainers:
+        - name: spiffe-helper
+          image: ghcr.io/spiffe/spiffe-helper:0.12.4@sha256:8c63bb63f61c00ab79080fd7dea80cecb47558989c2b8d84f6a6d0dc7a1fba32
+          restartPolicy: Always
+          args: [-config, /etc/helper/helper.conf]
+          startupProbe:
+            httpGet: {path: /ready, port: 8081}
+            periodSeconds: 1
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: {path: /live, port: 8081}
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          volumeMounts:
+            - {name: workload-api, mountPath: /spiffe-workload-api, readOnly: true}
+            - {name: certs, mountPath: /certs}
+            - {name: helper-conf, mountPath: /etc/helper, readOnly: true}
       containers:
         - name: webhook
           image: DRAWBRIDGE_IMAGE
@@ -281,10 +384,12 @@ spec:
             preStop:
               sleep: {seconds: 5}
           env:
-            - {name: DRAWBRIDGE_API_URL, value: "http://drawbridge-api.drawbridge-system.svc:8080"}
-            - name: DRAWBRIDGE_API_TOKEN
-              valueFrom:
-                secretKeyRef: {name: drawbridge-api, key: token}
+            - {name: DRAWBRIDGE_API_URL, value: "https://drawbridge-api.drawbridge-system.svc:8443"}
+            - {name: DRAWBRIDGE_API_ID, value: "spiffe://drawbridge.internal/ns/drawbridge-system/sa/drawbridge-api"}
+            - {name: DRAWBRIDGE_SVID_CERT, value: /certs/svid.pem}
+            - {name: DRAWBRIDGE_SVID_KEY, value: /certs/svid_key.pem}
+            - {name: DRAWBRIDGE_SVID_BUNDLE, value: /certs/svid_bundle.pem}
+            - {name: DRAWBRIDGE_TRUST_DOMAIN, value: drawbridge.internal}
             # scripts/gate-mode.sh changes this, with a reason.
             - {name: DRAWBRIDGE_WEBHOOK_MODE, value: enforce}
           ports:
@@ -300,10 +405,21 @@ spec:
             requests: {cpu: 50m, memory: 32Mi}
             limits: {memory: 128Mi}
           volumeMounts:
+            # The serving certificate the kube-apiserver checks...
             - {name: tls, mountPath: /tls, readOnly: true}
+            # ...and the SPIFFE identity the webhook calls the API with.
+            - {name: certs, mountPath: /certs, readOnly: true}
       volumes:
         - name: tls
           secret: {secretName: drawbridge-webhook-tls}
+        # The SPIRE agent's Workload API socket, through SPIRE's CSI driver.
+        - name: workload-api
+          csi: {driver: csi.spiffe.io, readOnly: true}
+        # The SVID and its key, in memory only.
+        - name: certs
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        - name: helper-conf
+          configMap: {name: spiffe-helper}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

@@ -9,12 +9,11 @@ impossible or the data changed while it was being read.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import urllib.error
 import urllib.parse
 import urllib.request
-
-from .client import _is_loopback, _NoRedirect
 
 SONARCLOUD_URL = "https://sonarcloud.io"
 PAGE_SIZE = 500        # the largest page the search API allows
@@ -25,6 +24,26 @@ _TIMEOUT_SECONDS = 60
 
 class SonarError(Exception):
     """The export could not be made complete."""
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects.
+
+    urllib would otherwise follow one and resend the Authorization header,
+    with the SonarQube token, to wherever it points.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def _get(opener, url: str, token: str) -> dict:

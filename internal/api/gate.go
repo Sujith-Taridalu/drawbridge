@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
 
 	"github.com/Sujith-Taridalu/drawbridge/internal/policy"
@@ -17,6 +18,9 @@ const (
 	maxWaiverFileBody    = 1 << 20
 	maxWaiverFileEntries = 1000
 )
+
+// commitHash is a git commit: SHA-1 (40 hex) or SHA-256 (64 hex), or empty.
+var commitHash = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})?$`)
 
 // decodeJSON reads a size-capped JSON body into v and answers the client
 // itself when it cannot. A misspelled field is an error, not a no-op.
@@ -135,16 +139,16 @@ func (s *Server) handleCreateWaiver(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "expires is in the past")
 		return
 	}
-	wv, err := s.store.CreateWaiver(r.Context(), in, now)
+	wv, err := s.store.CreateWaiver(r.Context(), in, Caller(r.Context()), now)
 	if err != nil {
 		s.internalError(w, r, err)
 		return
 	}
-	// Waivers change what the gate admits, so each change is logged. The
-	// owner is whatever the caller claimed (see the threat model).
+	// Waivers change what the gate admits, so each change is logged, with
+	// the caller who made it. The owner is whatever the caller claimed.
 	s.log.Info("waiver created", "waiver_id", wv.ID, "repository", wv.Repository, "kind", wv.Kind,
 		"vuln_id", wv.VulnID, "component", wv.Component, "owner", wv.Owner, "expires", wv.Expires,
-		"request_id", requestID(r.Context()))
+		"caller", wv.CreatedBy, "request_id", requestID(r.Context()))
 	s.writeJSON(w, http.StatusCreated, wv)
 }
 
@@ -175,7 +179,7 @@ func (s *Server) handleRevokeWaiver(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "waiver id must be a positive integer")
 		return
 	}
-	wv, err := s.store.RevokeWaiver(r.Context(), id, s.now().UTC())
+	wv, err := s.store.RevokeWaiver(r.Context(), id, Caller(r.Context()), s.now().UTC())
 	if errors.Is(err, store.ErrNotFound) {
 		s.writeError(w, http.StatusNotFound, "no such waiver")
 		return
@@ -184,7 +188,8 @@ func (s *Server) handleRevokeWaiver(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
-	s.log.Info("waiver revoked", "waiver_id", wv.ID, "key", wv.Key, "request_id", requestID(r.Context()))
+	s.log.Info("waiver revoked", "waiver_id", wv.ID, "key", wv.Key, "caller", Caller(r.Context()),
+		"request_id", requestID(r.Context()))
 	s.writeJSON(w, http.StatusOK, wv)
 }
 
@@ -194,8 +199,15 @@ func (s *Server) handleRevokeWaiver(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleWaiverFile(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Waivers []store.WaiverInput `json:"waivers"`
+		// The git commit the file was loaded from, or "" if it was not a
+		// clean, committed copy. The loader's claim; see store.WaiverFileSource.
+		Commit string `json:"commit"`
 	}
 	if !s.decodeJSON(w, r, maxWaiverFileBody, &req) {
+		return
+	}
+	if !commitHash.MatchString(req.Commit) {
+		s.writeError(w, http.StatusBadRequest, "commit must be a 40 or 64 character lower-case hex git hash, or empty")
 		return
 	}
 	if req.Waivers == nil {
@@ -223,7 +235,7 @@ func (s *Server) handleWaiverFile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	res, err := s.store.SyncWaiverFile(r.Context(), req.Waivers, now)
+	res, err := s.store.SyncWaiverFile(r.Context(), req.Waivers, store.WaiverFileSource{By: Caller(r.Context()), Commit: req.Commit}, now)
 	if errors.Is(err, store.ErrConflict) {
 		s.writeError(w, http.StatusConflict, err.Error())
 		return
@@ -233,6 +245,6 @@ func (s *Server) handleWaiverFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log.Info("waiver file loaded", "created", res.Created, "unchanged", res.Unchanged, "revoked", res.Revoked,
-		"request_id", requestID(r.Context()))
+		"commit", req.Commit, "caller", Caller(r.Context()), "request_id", requestID(r.Context()))
 	s.writeJSON(w, http.StatusOK, res)
 }

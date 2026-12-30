@@ -1,64 +1,158 @@
-"""A small HTTP client for the Drawbridge API, built on the standard library."""
+"""A small client for the Drawbridge API, over mutual TLS, built on the standard library.
+
+The client proves who it is with an X.509-SVID (a certificate whose one URI
+SAN is a SPIFFE ID) and checks that the server presents the API's SPIFFE ID.
+There is no token and no plain-HTTP mode.
+
+Every request opens a new connection, with a TLS context built from the
+files as they are at that moment. So a certificate renewed on disk is used
+by the next request, and no connection made with an old certificate is
+ever reused. A CLI makes a handful of requests, so the extra handshakes
+cost little.
+"""
 
 from __future__ import annotations
 
-import ipaddress
+import http.client
 import json
-import urllib.error
+import os
+import re
+import socket
+import ssl
 import urllib.parse
-import urllib.request
+from dataclasses import dataclass
 from typing import Any, Iterator
 
 PAGE_SIZE = 200
 
+# The API's refusal of a certificate that has gone stale since the
+# connection's handshake (internal/mtls/http.go). It comes before any
+# handler runs, so one retry on a new connection is safe.
+STALE_HEADER = "Drawbridge-Auth"
+STALE_VALUE = "stale-certificate"
+
+# Bounds what the client reads from one response.
+_MAX_RESPONSE = 64 * 1024 * 1024
+
+# A SPIFFE ID with a path, as the API's identities are written. The server's
+# ID is compared for equality, so this only catches typos early.
+_SPIFFE_ID = re.compile(r"^spiffe://[a-z0-9._-]{1,255}(/[A-Za-z0-9._-]+)+$")
+
 
 class APIError(Exception):
-    """The API answered with an error status."""
+    """The API answered with an error status, or could not be reached (status 0)."""
 
     def __init__(self, status: int, message: str):
-        super().__init__(f"HTTP {status}: {message}")
+        super().__init__(f"HTTP {status}: {message}" if status else message)
         self.status = status
         self.message = message
 
 
-def _is_loopback(host: str) -> bool:
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
+@dataclass(frozen=True)
+class Identity:
+    """The files that make up the caller's identity."""
+
+    cert: str  # the X.509-SVID, then any intermediates (PEM)
+    key: str  # its private key (PEM)
+    bundle: str  # the trust domain's CA certificates (PEM)
+
+    @classmethod
+    def from_env(cls) -> Identity:
+        names = ("DRAWBRIDGE_SVID_CERT", "DRAWBRIDGE_SVID_KEY", "DRAWBRIDGE_SVID_BUNDLE")
+        values = [os.environ.get(n, "") for n in names]
+        if not all(values):
+            raise ValueError(
+                f"set {', '.join(names)} to this caller's certificate, key and trust bundle "
+                "(scripts/dev-pki.sh makes a development set; scripts/gate-api.sh mints one for kind)"
+            )
+        return cls(*values)
+
+    def context(self) -> ssl.SSLContext:
+        """A TLS context from the files as they are now."""
+        ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=self.bundle)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        ctx.load_cert_chain(self.cert, self.key)
+        return ctx
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Refuse HTTP redirects.
+def _spiffe_ids(cert: dict) -> list[str]:
+    return [value for kind, value in cert.get("subjectAltName", ()) if kind == "URI"]
 
-    The API never redirects. urllib would otherwise follow one and resend the
-    Authorization header to wherever it points, handing the token to another
-    host.
+
+class _Connection(http.client.HTTPSConnection):
+    """One HTTPS connection that checks the server's SPIFFE ID.
+
+    It connects to host but checks the certificate against server_name,
+    which differs when the API is reached through a port-forward. The
+    hostname check stays on; the SPIFFE ID check is added to it.
     """
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+    def __init__(self, host: str, port: int, *, server_name: str, server_id: str,
+                 context: ssl.SSLContext, timeout: float):
+        super().__init__(host, port, timeout=timeout, context=context)
+        self._tls = context
+        self._server_name = server_name
+        self._server_id = server_id
+
+    def connect(self) -> None:
+        raw = socket.create_connection((self.host, self.port), self.timeout)
+        try:
+            self.sock = self._tls.wrap_socket(raw, server_hostname=self._server_name)
+        except BaseException:
+            raw.close()
+            raise
+        ids = _spiffe_ids(self.sock.getpeercert() or {})
+        if ids != [self._server_id]:
+            self.sock.close()
+            raise APIError(0, f"{self._server_name} presented {ids or 'no SPIFFE ID'}, not {self._server_id}")
 
 
 class Client:
-    def __init__(self, base_url: str, token: str, *, timeout: float = 60.0):
+    def __init__(self, base_url: str, identity: Identity, server_id: str, *,
+                 server_name: str | None = None, timeout: float = 60.0):
         parts = urllib.parse.urlsplit(base_url)
-        if parts.scheme not in ("http", "https") or not parts.hostname:
-            raise ValueError(f"not an http(s) URL: {base_url!r}")
-        # Plain HTTP sends the bearer token in clear text. That is acceptable
-        # on the loopback interface and nowhere else.
-        if parts.scheme == "http" and not _is_loopback(parts.hostname):
-            raise ValueError(
-                f"refusing to send the API token to {parts.hostname} over plain HTTP; use https://"
-            )
-        if not token:
-            raise ValueError("no API token; set DRAWBRIDGE_API_TOKEN")
-        self._base = base_url.rstrip("/")
-        self._token = token
+        try:
+            port = parts.port or 443
+        except ValueError:
+            raise ValueError(f"bad port in {base_url!r}") from None
+        if (parts.scheme != "https" or not parts.hostname or parts.username or parts.password
+                or parts.path not in ("", "/") or parts.query or parts.fragment):
+            raise ValueError(f"the API URL must be https://host[:port]; got {base_url!r} "
+                             "(the API speaks only mutual TLS)")
+        if not _SPIFFE_ID.match(server_id or ""):
+            raise ValueError(f"the API's SPIFFE ID must look like spiffe://trust-domain/path; got {server_id!r} "
+                             "(set DRAWBRIDGE_API_ID)")
+        self._base = f"https://{parts.netloc}"
+        self._host, self._port = parts.hostname, port
+        self._server_name = server_name or parts.hostname
+        self._server_id = server_id
+        self._identity = identity
         self._timeout = timeout
-        self._opener = urllib.request.build_opener(_NoRedirect)
+
+    def _send(self, method: str, target: str, data: bytes | None,
+              headers: dict[str, str]) -> tuple[int, str, Any, bytes]:
+        try:
+            ctx = self._identity.context()
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"cannot load this caller's identity: {exc}") from None
+        conn = _Connection(self._host, self._port, server_name=self._server_name, server_id=self._server_id,
+                           context=ctx, timeout=self._timeout)
+        try:
+            # http.client never follows redirects, so a 3xx is just an answer.
+            # No "Connection: close": with it, Go's server skips reading
+            # the rest of a body it refused unread and resets the
+            # connection, which kills a kubectl port-forward. The
+            # connection is closed below either way.
+            conn.request(method, target, body=data, headers=headers)
+            resp = conn.getresponse()
+            body = resp.read(_MAX_RESPONSE + 1)
+            if len(body) > _MAX_RESPONSE:
+                raise APIError(resp.status, f"response larger than {_MAX_RESPONSE} bytes")
+            return resp.status, resp.reason, resp.headers, body
+        except (OSError, http.client.HTTPException) as exc:
+            raise APIError(0, f"cannot reach {self._base}: {exc}") from None
+        finally:
+            conn.close()
 
     def _request(
         self,
@@ -69,28 +163,26 @@ class Client:
         data: bytes | None = None,
         headers: dict[str, str] | None = None,
     ) -> Any:
-        url = self._base + path
+        target = path
         if params:
             # Drop unset filters; urlencode escapes the rest.
             query = {k: v for k, v in params.items() if v not in (None, "")}
             if query:
-                url += "?" + urllib.parse.urlencode(query)
-        request = urllib.request.Request(url, data=data, method=method)
-        request.add_header("Authorization", f"Bearer {self._token}")
-        for name, value in (headers or {}).items():
-            request.add_header(name, value)
+                target += "?" + urllib.parse.urlencode(query)
+        status, reason, resp_headers, body = self._send(method, target, data, headers or {})
+        if status == 401 and resp_headers.get(STALE_HEADER) == STALE_VALUE:
+            # The certificate went stale between handshake and request. The
+            # retry builds a new context, so it uses whatever is on disk now.
+            # Only this refusal is retried, and only once.
+            status, reason, resp_headers, body = self._send(method, target, data, headers or {})
+        if 200 <= status < 300:
+            return json.loads(body)
+        # The API reports errors as {"error": "..."}.
         try:
-            with self._opener.open(request, timeout=self._timeout) as response:
-                return json.loads(response.read())
-        except urllib.error.HTTPError as exc:
-            # The API reports errors as {"error": "..."}.
-            try:
-                message = json.loads(exc.read())["error"]
-            except (ValueError, KeyError, TypeError):
-                message = exc.reason
-            raise APIError(exc.code, str(message)) from None
-        except urllib.error.URLError as exc:
-            raise APIError(0, f"cannot reach {self._base}: {exc.reason}") from None
+            message = json.loads(body)["error"]
+        except (ValueError, KeyError, TypeError):
+            message = reason
+        raise APIError(status, str(message))
 
     def upload_scan(
         self,
@@ -112,6 +204,9 @@ class Client:
             data=report,
             headers=headers,
         )
+
+    def scan(self, scan_id: int) -> dict:
+        return self._request("GET", f"/v1/scans/{int(scan_id)}")
 
     def findings_page(self, *, limit: int = 50, offset: int = 0, **filters: Any) -> dict:
         return self._request("GET", "/v1/findings", params={**filters, "limit": limit, "offset": offset})
@@ -157,5 +252,5 @@ class Client:
     def revoke_waiver(self, waiver_id: int) -> dict:
         return self._request("POST", f"/v1/waivers/{int(waiver_id)}/revoke")
 
-    def load_waiver_file(self, waivers: list[dict]) -> dict:
-        return self._send_json("PUT", "/v1/waivers/file", {"waivers": waivers})
+    def load_waiver_file(self, waivers: list[dict], *, commit: str = "") -> dict:
+        return self._send_json("PUT", "/v1/waivers/file", {"waivers": waivers, "commit": commit})

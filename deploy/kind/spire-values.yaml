@@ -1,0 +1,59 @@
+# SPIRE, from the hardened Helm charts (spiffe/spire 0.31.2: SPIRE 1.16.1),
+# installed by scripts/gate-up.sh in spire-mgmt. It gives Drawbridge's pods
+# their identities: an X.509-SVID for each service account that a
+# ClusterSPIFFEID in deploy/kind/spire-identities.yaml names, and nothing
+# for any other pod. See docs/DESIGN.md.
+global:
+  spire:
+    trustDomain: drawbridge.internal
+    clusterName: drawbridge
+
+spire-server:
+  # The chart's default CA is "C=ARPA, O=Example, CN=example.org" on an
+  # RSA-2048 key. ZZ is the ISO 3166 code for no particular country.
+  caSubject:
+    country: ZZ
+    organization: Drawbridge
+    commonName: drawbridge.internal SPIRE CA
+  caKeyType: ec-p256
+  caTTL: 24h
+  # A default only: each ClusterSPIFFEID sets its own lifetime (SVID_TTL in
+  # gate-up.sh). The chart's default is 4h.
+  defaultX509SvidTTL: 1h
+  image:
+    tag: sha256:8b10b89e4bde50ffb6ea9c0881e0a9de43d44cbfab597ef438c864801a2bafff # 1.16.1
+  controllerManager:
+    image:
+      tag: sha256:4d2e7d0f46535190a0fb6b276db44b8b3fd9376b9f42e58c643ba407a3e5e15e # 0.8.1
+    identities:
+      clusterSPIFFEIDs:
+        # The default entry gives every pod in the cluster an identity.
+        # Identities are issued only where a ClusterSPIFFEID asks.
+        default:
+          enabled: false
+        oidc-discovery-provider:
+          enabled: false
+        test-keys:
+          enabled: false
+  tools:
+    busybox:
+      image:
+        tag: sha256:b2e35951f72501f6a99f1bf45bcfe6d4795be08c518c2f97d0ed2fe776958a3b # 1.38.0-uclibc
+    kubectl:
+      image:
+        tag: sha256:5ed410ebac5dc976cc717098994dcdb29bbbd38f6bd65f582311f5be4ba719cf # v1.37.0
+
+spire-agent:
+  image:
+    tag: sha256:9b3cc5ecf69dfb4ae942a5910614600d5ec6aff4a86e1eb71662949bf9a80c7a # 1.16.1
+
+spiffe-csi-driver:
+  image:
+    tag: sha256:c8852e1fd48421aae805847abb083abf50e709bce373476ef1bb86e6039f73a4 # 0.4.0
+  nodeDriverRegistrar:
+    image:
+      tag: sha256:f847fb218cdf1d0f0fa79772ca6f46e11d25635eb49c06efb5dccd00b5245ef5 # v2.18.1
+
+# JWT-SVIDs and OIDC federation are not used.
+spiffe-oidc-discovery-provider:
+  enabled: false

@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 cluster=${CLUSTER:-drawbridge}
-exempt=" kube-system kube-public kube-node-lease local-path-storage cosign-system drawbridge-system "
+exempt=" kube-system kube-public kube-node-lease local-path-storage cosign-system spire-mgmt drawbridge-system "
 
 images=$(kubectl --context "kind-$cluster" get pods -A -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{range .spec.initContainers[*]}{.image}{" "}{end}{range .spec.containers[*]}{.image}{" "}{end}{range .spec.ephemeralContainers[*]}{.image}{" "}{end}{"\n"}{end}' |
   while read -r ns refs; do

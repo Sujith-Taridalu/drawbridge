@@ -1,12 +1,10 @@
 import json
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import pytest
 
 from drawbridge import cli
 
-TOKEN = "t" * 40
 DIGEST = "sha256:" + "a" * 64
 
 
@@ -34,13 +32,9 @@ class _API(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def api(monkeypatch):
+def api(tls_server, cli_env):
     _API.responses, _API.requests = {}, []
-    server = HTTPServer(("127.0.0.1", 0), _API)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    monkeypatch.setenv("DRAWBRIDGE_API_TOKEN", TOKEN)
-    yield f"http://127.0.0.1:{server.server_port}"
-    server.shutdown()
+    yield tls_server(_API).url
 
 
 def run(url, *args):
@@ -86,9 +80,20 @@ def test_waived_findings_are_shown_not_hidden(api, capsys):
     assert "W-0001" in out and "CVE-2026-0003" in out and "1 waived" in out
 
 
-def test_an_unreachable_api_is_exit_2(monkeypatch):
-    monkeypatch.setenv("DRAWBRIDGE_API_TOKEN", TOKEN)
-    assert run("http://127.0.0.1:1", "gate") == 2
+def test_an_unreachable_api_is_exit_2(cli_env):
+    assert run("https://127.0.0.1:1", "gate") == 2
+
+
+def test_a_plain_http_url_is_exit_2(cli_env, capsys):
+    assert run("http://127.0.0.1:8443", "gate") == 2
+    assert "https" in capsys.readouterr().err
+
+
+def test_no_identity_is_exit_2(api, monkeypatch, capsys):
+    monkeypatch.delenv("DRAWBRIDGE_SVID_KEY")
+    assert run(api, "gate") == 2
+    assert "DRAWBRIDGE_SVID_KEY" in capsys.readouterr().err
+    assert _API.requests == []
 
 
 def test_the_old_policy_flags_are_gone(api):
@@ -120,8 +125,38 @@ def test_waivers_load_sends_the_file_with_dates_as_instants(api, tmp_path, capsy
     assert run(api, "waivers-load", str(path)) == 0
     method, _, body = _API.requests[-1]
     assert method == "PUT"
-    assert body == {"waivers": [{**entry, "granted": "2026-12-29T00:00:00Z", "expires": "2027-01-28T00:00:00Z"}]}
-    assert "1 created" in capsys.readouterr().out
+    assert body == {"waivers": [{**entry, "granted": "2026-12-29T00:00:00Z", "expires": "2027-01-28T00:00:00Z"}],
+                    "commit": ""}
+    out = capsys.readouterr().out
+    assert "1 created" in out and "no commit recorded" in out
+
+
+def test_waivers_load_sends_the_commit(api, tmp_path, capsys):
+    path = tmp_path / "waivers.json"
+    path.write_text('{"waivers": []}')
+    _API.responses[("PUT", "/v1/waivers/file")] = (200, {"created": 0, "unchanged": 0, "revoked": 0})
+    commit = "0123456789abcdef0123456789abcdef01234567"
+    assert run(api, "waivers-load", "--commit", commit, str(path)) == 0
+    assert _API.requests[-1][2]["commit"] == commit
+    assert commit in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("commit", ["HEAD", "main", "0123456", "A" * 40])
+def test_waivers_load_refuses_a_commit_that_is_not_a_full_hash(api, tmp_path, commit):
+    path = tmp_path / "waivers.json"
+    path.write_text('{"waivers": []}')
+    assert run(api, "waivers-load", "--commit", commit, str(path)) == 2
+    assert _API.requests == []
+
+
+def test_scan_shows_who_uploaded_it(api, capsys):
+    _API.responses[("GET", "/v1/scans/4")] = (200, {
+        "scan_id": 4, "source": "trivy", "received_at": "2026-12-30T10:00:00Z", "assets": 1, "findings": 7,
+        "covered": ["vulnerability", "secret"], "new": 7, "reopened": 0, "resolved": 0, "duplicate": False,
+        "uploaded_by": "spiffe://ci.drawbridge.internal/gate-job"})
+    assert run(api, "scan", "4") == 0
+    out = capsys.readouterr().out
+    assert "spiffe://ci.drawbridge.internal/gate-job" in out and "7 new" in out
 
 
 @pytest.mark.parametrize("content", ['[]', '{"waiver": []}', '{"waivers": ["W-1"]}', "not json"])

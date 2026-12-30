@@ -160,3 +160,28 @@ policy-controller's own webhook.
    policy-controller's webhook was not ready, even though `helm --wait`
    had returned. What does "ready" mean for a pod, and why is a cluster
    with no signature policy worse than a failed install?
+
+## Task: phase 4, Zero Trust (identities instead of a token)
+
+Changed: the bearer token is gone. Every caller of the API presents a
+SPIFFE X.509-SVID over mutual TLS 1.3 (from SPIRE in the cluster, minted
+per run in CI, from dev-pki locally). The API allows each identity only
+the routes its roles in `policy/identities.json` cover, checks the
+certificate again on every request, and records who uploaded each scan,
+who changed each waiver and which commit a waiver file came from. Clients
+drop old connections on reload and retry once on a stale refusal, and the
+health check moved to TLS.
+
+1. The handshake verified the client certificate. Why does the API verify
+   it again on every request, and what did that change force on the
+   clients? Walk through what the webhook would do wrong without it.
+2. Why is "deny by default" a property of the route table and not of each
+   handler? How does `TestRouteAccess` keep a new endpoint from being
+   open to everyone?
+3. A pod copies the webhook's labels. What does it get past, and what
+   stops it? Who could still get the webhook's identity?
+4. CI has no SPIRE. How does the gate job get identities, why delete the
+   CA key, and what would GitHub OIDC give you that this does not?
+5. A refused upload killed a kubectl port-forward. Explain the chain from
+   `Connection: close` to a TCP reset, and why the fix belongs in the
+   client and not in a larger server-side read.

@@ -4,12 +4,15 @@ A security control plane for deployments. Drawbridge collects vulnerability
 findings from several scanners, works out which ones matter, and (in later
 phases) decides what is allowed to ship.
 
-**Status: phase 3 of 6.** Phase 1 (the findings service, risk prioritizer
-and CLI) and phase 2 (the build pipeline) are merged; main's CI is green
-and its images are signed. Phase 3 (the deploy gate below) runs on a local
-kind cluster and passes its end-to-end test there; it has not run on any
-other cluster. The Nessus parser has still not been checked against a real
-export. Workload identity and the rest are on the [roadmap](#roadmap).
+**Status: phase 4 of 6.** Phases 1 to 3 (the findings service and CLI,
+the build pipeline, the deploy gate) are merged; main's CI is green and its
+images are signed. Phase 4 (below: no more shared token; every caller has a
+SPIFFE identity, all traffic to the API is mutual TLS, and each identity
+may call only what it needs) passes its tests locally and its end-to-end
+test on a local kind cluster; it is on a branch, not yet merged. The
+deploy gate has not run on any cluster but kind. The Nessus parser has
+still not been checked against a real export. The rest is on the
+[roadmap](#roadmap).
 
 ## What phase 1 does
 
@@ -97,6 +100,37 @@ make e2e-kind           # the end-to-end test on a throwaway cluster
 A ten-minute demo to run by hand, with the expected output of every
 command: [docs/DEMO.md](docs/DEMO.md).
 
+## What phase 4 adds: identities instead of a token
+
+There is no shared secret any more. Every caller of the API presents an
+X.509-SVID, a short-lived certificate naming its SPIFFE ID, over mutual
+TLS 1.3, and the API allows each identity only the routes its roles
+cover. Roles are assigned in `policy/identities.json`, which is reviewed
+like the waiver file. Anything not listed is refused.
+
+| Caller | Identity | Roles |
+|---|---|---|
+| The webhook, in the cluster | from SPIRE, by service account | `gate`: ask for verdicts, nothing else |
+| An operator, through `scripts/gate-api.sh` | minted by SPIRE for 15 minutes, named after the kubectl user | `reader`, `uploader`, `prioritizer`, `waiver-loader` |
+| CI's gate job | a throwaway CA and SVIDs made for that run | the same four |
+| `make run`, tests, the demo | `scripts/dev-pki.sh` | the same four |
+| Ad-hoc waivers (`waiver-admin`) | nobody | |
+
+- **Rotation without restarts.** SVIDs live an hour in the cluster.
+  spiffe-helper renews them on disk and the API and webhook reload them.
+  The end-to-end test runs with two-minute certificates and checks that
+  every admission still gets a verdict across several rotations.
+- **No stale connections.** The API checks the caller's certificate again
+  on every request, not only at the handshake, so a long-lived connection
+  cannot outlive its certificate. Clients drop old connections when they
+  reload, and retry once when the API says the connection went stale.
+- **Accountability.** Every request is logged with its caller. Each scan
+  records who uploaded it (`drawbridge scan ID`), each waiver who created
+  and who revoked it, and each file waiver the commit it came from.
+- **The health check uses TLS too**, with the server's own identity.
+
+Decisions and trade-offs: [docs/DESIGN.md](docs/DESIGN.md), "Zero Trust".
+
 ### Verify an image
 
 ```sh
@@ -143,13 +177,14 @@ You need Go 1.23+, Python 3.11+ and a Postgres 14+ database.
 # 1. A database. Any Postgres works; this starts a throwaway one in Docker.
 make db
 
-# 2. The API. It refuses to start without a token of at least 32 characters.
-export DRAWBRIDGE_DATABASE_URL='postgres://drawbridge:drawbridge@127.0.0.1:5432/drawbridge?sslmode=disable'
-export DRAWBRIDGE_API_TOKEN=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
-go run ./cmd/drawbridge-api
+# 2. The API, over mutual TLS only. make run first makes throwaway
+#    development certificates in .dev-pki/ (scripts/dev-pki.sh, valid a day).
+make run
 
-# 3. In a second terminal (export the same token there), install the CLI.
+# 3. In a second terminal, from the repository root: install the CLI and
+#    give it the development operator's identity.
 pip install -e ./python
+. scripts/dev-env.sh
 ```
 
 Then run the demo, which walks through the whole lifecycle with the sample
@@ -199,20 +234,24 @@ drawbridge findings --min-risk 80
 
 ## API
 
-All `/v1` routes need `Authorization: Bearer <token>`.
+Every route needs mutual TLS: a client certificate from the trust bundle
+whose one URI SAN is a SPIFFE ID in the server's trust domain. Each route
+also needs one of the roles shown, given to the caller's ID in
+`policy/identities.json`; anything else gets 403.
 
-| Route | Purpose |
-|---|---|
-| `POST /v1/scans?source=trivy\|sonarqube\|nessus` | Upload a raw report. For Trivy, `scanners=` is required: the value of trivy's `--scanners` flag (`vuln`, `misconfig`, `secret`, `license`). Optional `Idempotency-Key` header makes retries safe. `asset=` names the scanned asset for reports that do not: required for a clean SonarQube export and for `trivy fs` or `trivy config` of a relative path such as `.`. |
-| `GET /v1/findings` | List findings, riskiest first. Filters: `status`, `severity`, `asset`, `source`, `cve`, `kev`, `min_risk`, `limit`, `offset`. Image digests not scanned within the scan age are left out unless `stale=include`. |
-| `GET /v1/findings/{id}` | One finding. |
-| `POST /v1/enrichments` | Attach EPSS, KEV, risk score and deadline to findings. Used by the prioritizer. |
-| `GET /v1/summary` | Headline counts, including `stale_image_assets`. |
-| `GET /v1/verdict` | CI gate: every open finding judged against the policy, with violations and waived findings. |
-| `POST /v1/verdicts` | Deploy gate: `{"digests": [...]}` (at most 64) judged one by one. |
-| `GET`/`POST /v1/waivers`, `POST /v1/waivers/{id}/revoke` | List waivers (`?all=true` includes expired and revoked), create an ad-hoc one, revoke one. |
-| `PUT /v1/waivers/file` | Make the API's file waivers match a reviewed waiver file. |
-| `GET /healthz`, `GET /readyz` | Liveness and readiness probes. No token needed. |
+| Route | Role | Purpose |
+|---|---|---|
+| `POST /v1/scans?source=trivy\|sonarqube\|nessus` | uploader | Upload a raw report. For Trivy, `scanners=` is required: the value of trivy's `--scanners` flag (`vuln`, `misconfig`, `secret`, `license`). Optional `Idempotency-Key` header makes retries safe. `asset=` names the scanned asset for reports that do not: required for a clean SonarQube export and for `trivy fs` or `trivy config` of a relative path such as `.`. |
+| `GET /v1/scans/{id}` | reader | One scan: what it found and changed, and who uploaded it. |
+| `GET /v1/findings` | reader | List findings, riskiest first. Filters: `status`, `severity`, `asset`, `source`, `cve`, `kev`, `min_risk`, `limit`, `offset`. Image digests not scanned within the scan age are left out unless `stale=include`. |
+| `GET /v1/findings/{id}` | reader | One finding. |
+| `POST /v1/enrichments` | prioritizer | Attach EPSS, KEV, risk score and deadline to findings. Used by the prioritizer. |
+| `GET /v1/summary` | reader | Headline counts, including `stale_image_assets`. |
+| `GET /v1/verdict` | reader | CI gate: every open finding judged against the policy, with violations and waived findings. |
+| `POST /v1/verdicts` | gate, reader | Deploy gate: `{"digests": [...]}` (at most 64) judged one by one. |
+| `GET`/`POST /v1/waivers`, `POST /v1/waivers/{id}/revoke` | reader / waiver-admin | List waivers (`?all=true` includes expired and revoked); create an ad-hoc one or revoke one (waiver-admin, held by nobody). |
+| `PUT /v1/waivers/file` | waiver-loader | Make the API's file waivers match a reviewed waiver file; `commit` names the git commit it came from. |
+| `GET /healthz`, `GET /readyz` | any identity | Liveness and readiness probes, for any authenticated identity. |
 
 ## How the risk score works
 
@@ -254,11 +293,12 @@ internal/parser/        one file per scanner format
 internal/store/         Postgres: schema migrations and all SQL
 internal/api/           HTTP routes, middleware, input validation
 internal/policy/        the gate's rules, shared by CI and the deploy gate
+internal/mtls/          SPIFFE identities from files: mutual TLS, reloads, per-request checks
 internal/admission/     the admission webhook: AdmissionReview, images, decision
 cmd/drawbridge-webhook/ the webhook binary: TLS, configuration, shutdown
 deploy/kind/            the kind cluster, Drawbridge manifests, policies
-policy/                 waivers.json, the reviewed list of accepted risks
-scripts/                demo, gate-up, gate-mode, imports, the kind e2e test
+policy/                 waivers.json (accepted risks) and identities.json (who may call what)
+scripts/                demo, dev-pki, gate-up, gate-api, gate-mode, imports, the kind e2e test
 python/drawbridge/      CLI, API client, threat feeds, risk scoring
 samples/                example scanner reports and feed snapshots
 docs/                   design document, code walkthrough, demo script, interview questions
@@ -273,8 +313,9 @@ sonar-project.properties  SonarQube Cloud analysis settings
   demo. The EPSS values in `samples/feeds/` are illustrative. Real scanner
   output for the parser tests is in `internal/parser/testdata/`; so far it
   covers Trivy only.
-- Authentication is one shared bearer token. It proves the caller knows the
-  secret, not who the caller is. Phase 4 replaces it.
+- Whoever can exec into the SPIRE server can mint any identity, the
+  webhook's included; that is how `gate-api.sh` gets the operator's.
+- A waiver's recorded commit is what the loader says, not a proof.
 - Uploading a scan filtered by severity (for example
   `trivy --severity HIGH`) resolves every finding the filter left out.
   Always upload the full report. Filtering by scanner is safe as long as
@@ -294,8 +335,10 @@ sonar-project.properties  SonarQube Cloud analysis settings
   rescanned within 7 days (DESIGN.md, "The current-image blind spot").
 - When both admission webhooks deny a pod, which one's message kubectl
   shows is not fixed.
-- Anyone with the API token can upload a clean scan for any digest, or
-  create a waiver outside review. Phase 4.
+- An identity with the uploader role (the operator, CI) can upload a clean
+  scan for any digest. The scan records who did it.
+- The webhook's serving certificate (checked by the kube-apiserver) is
+  still made by `gate-up.sh`, and Postgres still uses a password.
 - Under the current scoring, code and misconfiguration findings score at
   most 61.75, so they never trip the CI gate's score limit; SonarQube's
   quality gate covers code.
@@ -313,11 +356,12 @@ sonar-project.properties  SonarQube Cloud analysis settings
    blocks images that are unsigned, unscanned or over policy. Next: a
    multi-arch release image the cluster can run, rescans inside the
    cluster, and Drawbridge knowing which digests are running.
-4. **Zero Trust**: SPIFFE/SPIRE workload identities and mutual TLS between
-   every component; the bearer token goes away. Revisit the accepted
-   SonarQube finding `go:S5332` (plain-HTTP health check): the health
-   check moves to TLS and the acceptance is removed (DESIGN.md, "Accepted
-   risks").
+4. **Zero Trust** (built, on a branch): SPIFFE/SPIRE workload identities,
+   mutual TLS to the API, deny-by-default roles, and no bearer token; the
+   health check moved to TLS, so the accepted SonarQube finding `go:S5332`
+   can be removed. Next: GitHub OIDC for CI calling a long-lived
+   Drawbridge, and scans attested by CI so an uploader cannot vouch for
+   an image alone.
 5. **Hardening**: short-lived database credentials, tamper-evident audit
    log, metrics, load tests.
 6. **Stretch**: attestation checks before secrets are released (simulated).

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,16 +14,44 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Sujith-Taridalu/drawbridge/internal/mtls"
 	"github.com/Sujith-Taridalu/drawbridge/internal/policy"
 	"github.com/Sujith-Taridalu/drawbridge/internal/store"
 )
 
-const testToken = "test-token-0123456789abcdef0123456789abcdef"
+// testCaller holds every role, so the handler tests below exercise
+// handlers; who may call what is TestRouteAccess's job.
+const testCaller = "spiffe://test.internal/admin"
+
+var testIdentities = Identities{
+	testCaller: {RoleReader, RoleUploader, RolePrioritizer, RoleGate, RoleWaiverLoader, RoleWaiverAdmin},
+}
+
+// fakePeers stands in for the TLS layer's per-request check: the caller is
+// whatever the leaf's URI SAN says, unless the test marked that ID stale.
+type fakePeers struct{ stale map[string]bool }
+
+func (p fakePeers) VerifyPeer(chain []*x509.Certificate) (string, error) {
+	id := chain[0].URIs[0].String()
+	if p.stale[id] {
+		return "", errors.New("x509: certificate has expired")
+	}
+	return id, nil
+}
+
+// as makes req arrive over a TLS connection whose client presented id.
+func as(req *http.Request, id string) *http.Request {
+	u, _ := url.Parse(id)
+	req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{{URIs: []*url.URL{u}}}}
+	return req
+}
 
 // fakeStore records what the API asked for and returns canned answers. It
 // lets these tests cover HTTP behavior without a database; the SQL has its
@@ -41,10 +71,19 @@ type fakeStore struct {
 	waivers      []policy.Waiver
 	created      *store.WaiverInput
 	synced       []store.WaiverInput
+	syncSource   store.WaiverFileSource
 	syncErr      error
+	by           string // the caller the last waiver write was recorded against
 }
 
 func (f *fakeStore) Ping(context.Context) error { return f.err }
+
+func (f *fakeStore) GetScan(_ context.Context, id int64) (store.ScanSummary, error) {
+	if id != 1 {
+		return store.ScanSummary{}, store.ErrNotFound
+	}
+	return store.ScanSummary{ScanID: 1, Source: "trivy", UploadedBy: "spiffe://ci.drawbridge.internal/gate-job"}, f.err
+}
 
 func (f *fakeStore) IngestScan(_ context.Context, in store.ScanInput) (store.ScanSummary, error) {
 	f.scan = in
@@ -92,27 +131,30 @@ func (f *fakeStore) ListWaivers(context.Context, bool, time.Time) ([]store.Store
 	return []store.StoredWaiver{}, f.err
 }
 
-func (f *fakeStore) CreateWaiver(_ context.Context, in store.WaiverInput, now time.Time) (store.StoredWaiver, error) {
+func (f *fakeStore) CreateWaiver(_ context.Context, in store.WaiverInput, by string, now time.Time) (store.StoredWaiver, error) {
 	f.created = &in
-	return store.StoredWaiver{ID: 1, WaiverInput: in, Source: "api", CreatedAt: now, Active: true}, f.err
+	f.by = by
+	return store.StoredWaiver{ID: 1, WaiverInput: in, Source: "api", CreatedAt: now, Active: true, CreatedBy: by}, f.err
 }
 
-func (f *fakeStore) RevokeWaiver(_ context.Context, id int64, now time.Time) (store.StoredWaiver, error) {
+func (f *fakeStore) RevokeWaiver(_ context.Context, id int64, by string, now time.Time) (store.StoredWaiver, error) {
+	f.by = by
 	if id != 1 {
 		return store.StoredWaiver{}, store.ErrNotFound
 	}
 	return store.StoredWaiver{ID: 1, RevokedAt: &now}, f.err
 }
 
-func (f *fakeStore) SyncWaiverFile(_ context.Context, in []store.WaiverInput, _ time.Time) (store.WaiverSync, error) {
+func (f *fakeStore) SyncWaiverFile(_ context.Context, in []store.WaiverInput, src store.WaiverFileSource, _ time.Time) (store.WaiverSync, error) {
 	f.synced = in
+	f.syncSource = src
 	return store.WaiverSync{Created: len(in)}, f.syncErr
 }
 
 func newTestServer(t *testing.T, st *fakeStore, maxBody int64) http.Handler {
 	t.Helper()
 	srv, err := New(st, Config{
-		Token: testToken, MaxBodyBytes: maxBody,
+		Peers: fakePeers{}, Identities: testIdentities, MaxBodyBytes: maxBody,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
@@ -123,8 +165,7 @@ func newTestServer(t *testing.T, st *fakeStore, maxBody int64) http.Handler {
 
 // do sends one request through the handler and returns the response.
 func do(h http.Handler, method, target string, body io.Reader, headers ...string) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(method, target, body)
-	req.Header.Set("Authorization", "Bearer "+testToken)
+	req := as(httptest.NewRequest(method, target, body), testCaller)
 	for i := 0; i+1 < len(headers); i += 2 {
 		req.Header.Set(headers[i], headers[i+1])
 	}
@@ -142,47 +183,164 @@ func sample(t *testing.T, name string) []byte {
 	return b
 }
 
-func TestNewRejectsWeakToken(t *testing.T) {
-	if _, err := New(&fakeStore{}, Config{Token: "short"}); err == nil {
-		t.Fatal("a short token must be rejected at startup")
+func TestNewNeedsAWayToCheckCallers(t *testing.T) {
+	if _, err := New(&fakeStore{}, Config{Identities: testIdentities}); err == nil {
+		t.Error("a server with no peer verifier must not start")
 	}
-	if _, err := New(&fakeStore{}, Config{}); err == nil {
-		t.Fatal("an empty token must be rejected at startup")
+	if _, err := New(&fakeStore{}, Config{Peers: fakePeers{}}); err == nil {
+		t.Error("a server with no identities list must not start")
 	}
 }
 
 func TestAuthentication(t *testing.T) {
-	h := newTestServer(t, &fakeStore{}, 0)
-	cases := map[string]struct {
-		header string
-		want   int
-	}{
-		"no header":      {"", http.StatusUnauthorized},
-		"wrong token":    {"Bearer " + strings.Repeat("x", len(testToken)), http.StatusUnauthorized},
-		"token prefix":   {"Bearer " + testToken[:10], http.StatusUnauthorized},
-		"wrong scheme":   {"Basic " + testToken, http.StatusUnauthorized},
-		"token, no word": {testToken, http.StatusUnauthorized},
-		"correct":        {"Bearer " + testToken, http.StatusOK},
+	stale := "spiffe://test.internal/stale"
+	srv, err := New(&fakeStore{}, Config{
+		Peers:      fakePeers{stale: map[string]bool{stale: true}},
+		Identities: Identities{testCaller: {RoleReader}, stale: {RoleReader}},
+		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	for name, c := range cases {
-		req := httptest.NewRequest("GET", "/v1/summary", nil)
-		if c.header != "" {
-			req.Header.Set("Authorization", c.header)
+	h := srv.Handler()
+
+	// No client certificate: refused, and never treated as anonymous.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/healthz", nil))
+	if rec.Code != http.StatusUnauthorized || rec.Header().Get(mtls.StaleHeader) != "" {
+		t.Errorf("no certificate: status = %d, stale header %q", rec.Code, rec.Header().Get(mtls.StaleHeader))
+	}
+
+	// A certificate that has gone stale since the handshake: 401, the
+	// connection is closed, and the client is told one retry is safe.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, as(httptest.NewRequest("GET", "/v1/summary", nil), stale))
+	if rec.Code != http.StatusUnauthorized || rec.Header().Get(mtls.StaleHeader) != mtls.StaleValue ||
+		rec.Header().Get("Connection") != "close" {
+		t.Errorf("stale: status = %d, headers = %v", rec.Code, rec.Header())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, as(httptest.NewRequest("GET", "/v1/summary", nil), testCaller))
+	if rec.Code != http.StatusOK {
+		t.Errorf("valid: status = %d", rec.Code)
+	}
+}
+
+// wantAccess is the access policy, written out: the roles that may call
+// each route ("any" means any authenticated identity). A new route fails
+// TestRouteAccess until it is added here, so access is always a decision.
+var wantAccess = map[string][]Role{
+	"GET /healthz":                 {"any"},
+	"GET /readyz":                  {"any"},
+	"POST /v1/scans":               {RoleUploader},
+	"GET /v1/scans/{id}":           {RoleReader},
+	"GET /v1/findings":             {RoleReader},
+	"GET /v1/findings/{id}":        {RoleReader},
+	"POST /v1/enrichments":         {RolePrioritizer},
+	"GET /v1/summary":              {RoleReader},
+	"POST /v1/verdicts":            {RoleGate, RoleReader},
+	"GET /v1/verdict":              {RoleReader},
+	"GET /v1/waivers":              {RoleReader},
+	"POST /v1/waivers":             {RoleWaiverAdmin},
+	"POST /v1/waivers/{id}/revoke": {RoleWaiverAdmin},
+	"PUT /v1/waivers/file":         {RoleWaiverLoader},
+}
+
+func TestRouteAccess(t *testing.T) {
+	srv, err := New(&fakeStore{}, Config{Peers: fakePeers{}, Identities: Identities{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes := srv.routes()
+	if len(routes) != len(wantAccess) {
+		t.Errorf("%d routes registered, %d in wantAccess", len(routes), len(wantAccess))
+	}
+	// Each role, and an identity with none, against every route.
+	callers := map[string][]Role{"spiffe://test.internal/nobody": nil}
+	for _, r := range knownRoles {
+		callers["spiffe://test.internal/"+string(r)] = []Role{r}
+	}
+	ids := Identities{}
+	for id, roles := range callers {
+		if roles != nil {
+			ids[id] = roles
 		}
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != c.want {
-			t.Errorf("%s: status = %d, want %d", name, rec.Code, c.want)
+	}
+	srv, _ = New(&fakeStore{}, Config{Peers: fakePeers{}, Identities: ids,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	h := srv.Handler()
+	for _, rt := range routes {
+		want, ok := wantAccess[rt.pattern]
+		if !ok {
+			t.Errorf("%s is not in wantAccess", rt.pattern)
+			continue
+		}
+		method, path, _ := strings.Cut(rt.pattern, " ")
+		path = strings.ReplaceAll(path, "{id}", "1")
+		for id, roles := range callers {
+			allowed := slices.Contains(want, "any") || (len(roles) == 1 && slices.Contains(want, roles[0]))
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, as(httptest.NewRequest(method, path, strings.NewReader("{}")), id))
+			if allowed && (rec.Code == http.StatusForbidden || rec.Code == http.StatusUnauthorized) {
+				t.Errorf("%s as %v: status %d, want it let through", rt.pattern, roles, rec.Code)
+			}
+			if !allowed && rec.Code != http.StatusForbidden {
+				t.Errorf("%s as %v: status %d, want 403", rt.pattern, roles, rec.Code)
+			}
 		}
 	}
 }
 
-func TestProbesNeedNoToken(t *testing.T) {
+func TestLoadIdentities(t *testing.T) {
+	ok := `{"identities": [{"id": "spiffe://drawbridge.internal/ns/drawbridge-system/sa/drawbridge-webhook",
+		"roles": ["gate"], "why": "asks for deploy verdicts"}]}`
+	ids, err := LoadIdentities(strings.NewReader(ok))
+	if err != nil || !slices.Equal(ids["spiffe://drawbridge.internal/ns/drawbridge-system/sa/drawbridge-webhook"], []Role{RoleGate}) {
+		t.Fatalf("LoadIdentities = %v, %v", ids, err)
+	}
+	for name, doc := range map[string]string{
+		"not an object":       `[]`,
+		"no list":             `{}`,
+		"unknown field":       `{"identities": [], "admins": []}`,
+		"bad ID":              `{"identities": [{"id": "spiffe://Drawbridge/x", "roles": ["gate"], "why": "w"}]}`,
+		"trust domain only":   `{"identities": [{"id": "spiffe://td", "roles": ["gate"], "why": "w"}]}`,
+		"unknown role":        `{"identities": [{"id": "spiffe://td/x", "roles": ["admin"], "why": "w"}]}`,
+		"no roles":            `{"identities": [{"id": "spiffe://td/x", "roles": [], "why": "w"}]}`,
+		"no reason":           `{"identities": [{"id": "spiffe://td/x", "roles": ["reader"]}]}`,
+		"duplicate":           `{"identities": [{"id": "spiffe://td/x", "roles": ["reader"], "why": "w"}, {"id": "spiffe://td/x", "roles": ["gate"], "why": "w"}]}`,
+		"unknown entry field": `{"identities": [{"id": "spiffe://td/x", "roles": ["reader"], "why": "w", "expires": "never"}]}`,
+	} {
+		if _, err := LoadIdentities(strings.NewReader(doc)); err == nil {
+			t.Errorf("%s: LoadIdentities = nil error", name)
+		}
+	}
+}
+
+// The policy shipped in the repository must load.
+func TestShippedIdentitiesFileLoads(t *testing.T) {
+	f, err := os.Open("../../policy/identities.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	ids, err := LoadIdentities(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, roles := range ids {
+		if slices.Contains(roles, RoleWaiverAdmin) {
+			t.Errorf("%s holds waiver-admin; ad-hoc waivers skip review and are granted to nobody", id)
+		}
+	}
+}
+
+func TestProbesNeedOnlyAnIdentity(t *testing.T) {
 	st := &fakeStore{}
 	h := newTestServer(t, st, 0)
 	for _, path := range []string{"/healthz", "/readyz"} {
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		h.ServeHTTP(rec, as(httptest.NewRequest("GET", path, nil), "spiffe://test.internal/holds-no-roles"))
 		if rec.Code != http.StatusOK {
 			t.Errorf("%s: status = %d, want 200", path, rec.Code)
 		}
@@ -190,13 +348,11 @@ func TestProbesNeedNoToken(t *testing.T) {
 
 	// With the database down the process is still alive but not ready.
 	st.err = errors.New("connection refused")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("GET", "/readyz", nil))
+	rec := do(h, "GET", "/readyz", nil)
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("/readyz with database down: status = %d, want 503", rec.Code)
 	}
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("GET", "/healthz", nil))
+	rec = do(h, "GET", "/healthz", nil)
 	if rec.Code != http.StatusOK {
 		t.Errorf("/healthz with database down: status = %d, want 200", rec.Code)
 	}
@@ -525,5 +681,35 @@ func TestUnknownRoutesAndMethods(t *testing.T) {
 	}
 	if rec := do(h, "DELETE", "/v1/findings/1", nil); rec.Code != http.StatusMethodNotAllowed {
 		t.Errorf("unsupported method: status = %d, want 405", rec.Code)
+	}
+}
+
+func TestIngestRecordsTheUploader(t *testing.T) {
+	st := &fakeStore{}
+	h := newTestServer(t, st, 0)
+	rec := do(h, "POST", "/v1/scans?source=trivy&scanners=vuln,misconfig,secret", bytes.NewReader(sample(t, "trivy-nginx.json")))
+	if rec.Code != http.StatusCreated && rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body)
+	}
+	if st.scan.UploadedBy != testCaller {
+		t.Errorf("uploaded_by = %q, want %q", st.scan.UploadedBy, testCaller)
+	}
+}
+
+func TestGetScan(t *testing.T) {
+	h := newTestServer(t, &fakeStore{}, 0)
+	rec := do(h, "GET", "/v1/scans/1", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"uploaded_by":"spiffe://ci.drawbridge.internal/gate-job"`) {
+		t.Errorf("status = %d, body = %s", rec.Code, rec.Body)
+	}
+	for target, want := range map[string]int{"/v1/scans/2": http.StatusNotFound, "/v1/scans/x": http.StatusBadRequest, "/v1/scans/0": http.StatusBadRequest} {
+		if rec := do(h, "GET", target, nil); rec.Code != want {
+			t.Errorf("%s: status = %d, want %d", target, rec.Code, want)
+		}
+	}
+	// A database error is a 500 that does not repeat the error.
+	h = newTestServer(t, &fakeStore{err: errors.New("connection refused to 10.0.0.5")}, 0)
+	if rec := do(h, "GET", "/v1/scans/1", nil); rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "10.0.0.5") {
+		t.Errorf("store error: status = %d, body = %s", rec.Code, rec.Body)
 	}
 }

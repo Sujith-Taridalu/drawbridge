@@ -1,22 +1,30 @@
 #!/usr/bin/env bash
-# Starts the deploy gate on a local kind cluster: Drawbridge (Postgres, API,
-# webhook) in drawbridge-system, sigstore policy-controller in cosign-system,
-# the webhook configuration, the signature policy, the namespace-label
-# policy, and the reviewed waivers from policy/waivers.json.
+# Starts the deploy gate on a local kind cluster: SPIRE in spire-mgmt,
+# Drawbridge (Postgres, API, webhook) in drawbridge-system, sigstore
+# policy-controller in cosign-system, the webhook configuration, the
+# signature policy, the namespace-label policy, and the reviewed waivers
+# from policy/waivers.json.
 #
-# Safe to run again: it keeps the database, the token and the password,
-# rebuilds the image from this checkout, and renews the webhook's
-# certificate when it has less than a week left.
+# Safe to run again: it keeps the database and its password, rebuilds the
+# image from this checkout, renews the webhook's serving certificate when
+# it has less than a week left, and restarts the API when
+# policy/identities.json changed.
 #
 # Needs: docker, kind, kubectl, helm, openssl, and the CLI (pip install -e ./python).
 #
 #   scripts/gate-up.sh
 #   CLUSTER=name scripts/gate-up.sh              another cluster
 #   REGISTRY_CA=ca.crt scripts/gate-up.sh        also trust this CA for registries (the e2e test)
+#   SVID_TTL=2m scripts/gate-up.sh               SVID lifetime for the API and webhook (default 1h)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 cluster=${CLUSTER:-drawbridge}
+svid_ttl=${SVID_TTL:-1h}
+if ! [[ $svid_ttl =~ ^[0-9]+[mh]$ ]]; then
+  echo "gate-up: SVID_TTL must be minutes or hours, such as 2m or 1h" >&2
+  exit 2
+fi
 k() { kubectl --context "kind-$cluster" "$@"; }
 step() { printf '\n== %s\n' "$1"; }
 
@@ -27,6 +35,20 @@ step "cluster $cluster"
 if ! grep -qx "$cluster" <<<"$(kind get clusters 2>/dev/null)"; then
   kind create cluster --name "$cluster" --config deploy/kind/kind.yaml --wait 120s
 fi
+
+step "SPIRE"
+# Installed first: the API and the webhook cannot start without an SVID.
+# spire-mgmt is exempt from both admission webhooks, like cosign-system:
+# the gate's identities come from SPIRE, so SPIRE must be able to restart
+# without the gate.
+helm --kube-context "kind-$cluster" upgrade --install spire-crds spire-crds \
+  --repo https://spiffe.github.io/helm-charts-hardened --version 0.6.1 \
+  -n spire-mgmt --create-namespace --wait >/dev/null
+helm --kube-context "kind-$cluster" upgrade --install spire spire \
+  --repo https://spiffe.github.io/helm-charts-hardened --version 0.31.2 \
+  -n spire-mgmt -f deploy/kind/spire-values.yaml --wait --timeout 5m >/dev/null
+sed "s|SVID_TTL|$svid_ttl|" deploy/kind/spire-identities.yaml | k apply -f - >/dev/null
+echo "SVIDs for the API and the webhook live $svid_ttl"
 
 step "image"
 # Built from this checkout and loaded into the node; drawbridge-system is
@@ -50,9 +72,15 @@ if ! k -n drawbridge-system get secret drawbridge-db >/dev/null 2>&1; then
   k -n drawbridge-system create secret generic drawbridge-db \
     --from-file=password="$work/password" --from-file=url="$work/url" >/dev/null
 fi
-if ! k -n drawbridge-system get secret drawbridge-api >/dev/null 2>&1; then
-  openssl rand -hex 32 | tr -d '\n' > "$work/token"
-  k -n drawbridge-system create secret generic drawbridge-api --from-file=token="$work/token" >/dev/null
+# The API token of earlier versions: nothing reads it any more.
+k -n drawbridge-system delete secret drawbridge-api --ignore-not-found >/dev/null
+
+# Who may do what. The API reads it once, at start, so a change restarts it.
+identities=$(k -n drawbridge-system create configmap drawbridge-identities \
+  --from-file=identities.json=policy/identities.json --dry-run=client -o yaml | k apply -f -)
+if [[ "$identities" == *configured* ]]; then
+  echo "policy/identities.json changed: restarting the API"
+  k -n drawbridge-system rollout restart deployment/drawbridge-api >/dev/null
 fi
 
 renew=true
@@ -141,9 +169,23 @@ if [[ -n "$labelled" ]]; then
   exit 1
 fi
 k apply -f deploy/kind/exclude-label-policy.yaml >/dev/null
+# The API server enforces a new policy a few seconds after accepting it.
+# Ready means the label is refused, so try it (a dry run changes nothing).
+enforced=false
+for _ in $(seq 30); do
+  if ! k label namespace default webhooks.knative.dev/exclude=true --dry-run=server >/dev/null 2>&1; then
+    enforced=true
+    break
+  fi
+  sleep 1
+done
+if [[ "$enforced" != true ]]; then
+  echo "gate-up: the label policy is not refusing the label; signature checks can be turned off per namespace" >&2
+  exit 1
+fi
 
 step "waivers"
-scripts/gate-api.sh waivers-load policy/waivers.json
+scripts/gate-api.sh waivers-load --commit "$(scripts/waiver-commit.sh policy/waivers.json)" policy/waivers.json
 
 step "ready"
 echo "mode: $mode. Next: scripts/import-image.sh IMAGE@sha256:... to scan an image into Drawbridge,"

@@ -1,0 +1,36 @@
+# Which pods SPIRE gives an identity to. Each entry matches pods by
+# namespace and label, and the identity is issued only to a pod that also
+# runs as the named service account: workloadSelectorTemplates is checked
+# by the SPIRE agent against what the kubelet reports, so copying the label
+# onto another pod gets it nothing. The ID itself is built from the service
+# account. scripts/gate-up.sh replaces SVID_TTL (default 1h; the e2e test
+# uses 2m to watch rotations).
+apiVersion: spire.spiffe.io/v1alpha1
+kind: ClusterSPIFFEID
+metadata:
+  name: drawbridge-api
+spec:
+  className: spire-mgmt-spire
+  spiffeIDTemplate: "spiffe://{{ .TrustDomain }}/ns/{{ .PodMeta.Namespace }}/sa/{{ .PodSpec.ServiceAccountName }}"
+  namespaceSelector:
+    matchLabels: {kubernetes.io/metadata.name: drawbridge-system}
+  podSelector:
+    matchLabels: {app: drawbridge-api}
+  workloadSelectorTemplates: ["k8s:sa:drawbridge-api"]
+  # The name the webhook connects to, which it checks alongside the ID.
+  dnsNameTemplates: ["drawbridge-api.drawbridge-system.svc"]
+  ttl: SVID_TTL
+---
+apiVersion: spire.spiffe.io/v1alpha1
+kind: ClusterSPIFFEID
+metadata:
+  name: drawbridge-webhook
+spec:
+  className: spire-mgmt-spire
+  spiffeIDTemplate: "spiffe://{{ .TrustDomain }}/ns/{{ .PodMeta.Namespace }}/sa/{{ .PodSpec.ServiceAccountName }}"
+  namespaceSelector:
+    matchLabels: {kubernetes.io/metadata.name: drawbridge-system}
+  podSelector:
+    matchLabels: {app: drawbridge-webhook}
+  workloadSelectorTemplates: ["k8s:sa:drawbridge-webhook"]
+  ttl: SVID_TTL

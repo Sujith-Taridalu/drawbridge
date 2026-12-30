@@ -73,17 +73,18 @@ func (p *Postgres) IngestScan(ctx context.Context, in ScanInput) (ScanSummary, e
 	sum := ScanSummary{
 		Source: in.Source, ReceivedAt: in.ReceivedAt,
 		Assets: len(in.Assets), Findings: len(in.Findings), Covered: covered,
+		UploadedBy: in.UploadedBy,
 	}
 
 	// 1. Record the scan. If the idempotency key was used before, the insert
 	//    does nothing and returns no row: report the original result.
 	err = tx.QueryRowContext(ctx, `
-		INSERT INTO scans (source, idempotency_key, payload_sha256, received_at, asset_count, finding_count, covered)
-		VALUES ($1, NULLIF($2, ''), $3, $4, $5, $6, $7)
+		INSERT INTO scans (source, idempotency_key, payload_sha256, received_at, asset_count, finding_count, covered, uploaded_by)
+		VALUES ($1, NULLIF($2, ''), $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (idempotency_key) DO NOTHING
 		RETURNING id`,
 		in.Source, in.IdempotencyKey, in.PayloadSHA256, in.ReceivedAt, len(in.Assets), len(in.Findings),
-		pq.Array(covered),
+		pq.Array(covered), in.UploadedBy,
 	).Scan(&sum.ScanID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return p.scanByKey(ctx, in.IdempotencyKey)
@@ -241,17 +242,37 @@ func (p *Postgres) IngestScan(ctx context.Context, in ScanInput) (ScanSummary, e
 
 // scanByKey returns the summary of the scan that already used a key.
 func (p *Postgres) scanByKey(ctx context.Context, key string) (ScanSummary, error) {
-	sum := ScanSummary{Duplicate: true}
-	var covered pq.StringArray
-	err := p.db.QueryRowContext(ctx, `
-		SELECT id, source, received_at, asset_count, finding_count, new_count, reopened_count, resolved_count, covered
-		FROM scans WHERE idempotency_key = $1`, key,
-	).Scan(&sum.ScanID, &sum.Source, &sum.ReceivedAt, &sum.Assets, &sum.Findings, &sum.New, &sum.Reopened, &sum.Resolved, &covered)
+	sum, err := scanSummary(p.db.QueryRowContext(ctx, `
+		SELECT id, source, received_at, asset_count, finding_count, new_count, reopened_count, resolved_count, covered, uploaded_by
+		FROM scans WHERE idempotency_key = $1`, key))
 	if err != nil {
 		return ScanSummary{}, fmt.Errorf("load scan for idempotency key: %w", err)
 	}
-	sum.Covered = append([]string{}, covered...)
+	sum.Duplicate = true
 	return sum, nil
+}
+
+// GetScan returns one recorded scan, including who uploaded it.
+func (p *Postgres) GetScan(ctx context.Context, id int64) (ScanSummary, error) {
+	sum, err := scanSummary(p.db.QueryRowContext(ctx, `
+		SELECT id, source, received_at, asset_count, finding_count, new_count, reopened_count, resolved_count, covered, uploaded_by
+		FROM scans WHERE id = $1`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return ScanSummary{}, ErrNotFound
+	}
+	return sum, err
+}
+
+// scanSummary reads the scan columns scanByKey and GetScan select.
+func scanSummary(row rowScanner) (ScanSummary, error) {
+	var (
+		sum     ScanSummary
+		covered pq.StringArray
+	)
+	err := row.Scan(&sum.ScanID, &sum.Source, &sum.ReceivedAt, &sum.Assets, &sum.Findings,
+		&sum.New, &sum.Reopened, &sum.Resolved, &covered, &sum.UploadedBy)
+	sum.Covered = append([]string{}, covered...)
+	return sum, err
 }
 
 const findingColumns = `

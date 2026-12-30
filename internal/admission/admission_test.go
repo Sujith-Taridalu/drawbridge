@@ -15,6 +15,9 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/Sujith-Taridalu/drawbridge/internal/mtls"
+	"github.com/Sujith-Taridalu/drawbridge/internal/mtls/mtlstest"
 )
 
 const (
@@ -285,15 +288,11 @@ func TestAPIClientBadAnswers(t *testing.T) {
 		"not JSON":       func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "<html>") },
 		"500 plain text": func(w http.ResponseWriter, r *http.Request) { http.Error(w, "boom", 500) },
 	} {
-		srv := httptest.NewServer(h)
-		c, _ := NewAPIClient(srv.URL, token, time.Second)
+		url, id := apiServer(t, h)
+		c, _ := NewAPIClient(url, apiID, id, time.Second)
 		if _, err := c.Verdicts(context.Background(), []string{d1}); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
-		srv.Close()
-	}
-	if !plainHTTPAllowed("localhost") || plainHTTPAllowed("10.0.0.1") || !plainHTTPAllowed("::1") {
-		t.Error("plainHTTPAllowed")
 	}
 }
 
@@ -336,14 +335,50 @@ func TestHandler(t *testing.T) {
 	}
 }
 
-const token = "test-token-0123456789abcdef0123456789abcdef"
+const (
+	trustDomain = "test.drawbridge.internal"
+	apiID       = "spiffe://" + trustDomain + "/api"
+	webhookID   = "spiffe://" + trustDomain + "/webhook"
+)
+
+// identity loads leaf from a new directory, and returns the directory for
+// rotations.
+func identity(t *testing.T, leaf mtlstest.Leaf, ca *mtlstest.CA) (*mtls.Source, string) {
+	t.Helper()
+	dir := t.TempDir()
+	cert, key, bundle := mtlstest.Write(t, dir, leaf, ca)
+	s, err := mtls.NewSource(mtls.Files{Cert: cert, Key: key, Bundle: bundle}, trustDomain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, dir
+}
+
+var testCA *mtlstest.CA
+
+// apiServer runs h behind mutual TLS as the API, and returns its URL and an
+// identity for the webhook.
+func apiServer(t *testing.T, h http.Handler) (string, *mtls.Source) {
+	t.Helper()
+	if testCA == nil {
+		testCA = mtlstest.NewCA(t, "test CA")
+	}
+	server, _ := identity(t, testCA.Issue(t, apiID, mtlstest.Options{DNS: []string{"localhost"}}), testCA)
+	srv := httptest.NewUnstartedServer(h)
+	srv.TLS = server.ServerConfig()
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	client, _ := identity(t, testCA.Issue(t, webhookID, mtlstest.Options{}), testCA)
+	return strings.Replace(srv.URL, "127.0.0.1", "localhost", 1), client
+}
 
 func TestAPIClient(t *testing.T) {
 	var got struct {
-		auth string
-		body map[string][]string
+		caller, auth string
+		body         map[string][]string
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	url, id := apiServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got.caller = r.TLS.PeerCertificates[0].URIs[0].String()
 		got.auth = r.Header.Get("Authorization")
 		_ = json.NewDecoder(r.Body).Decode(&got.body)
 		if r.URL.Path != "/v1/verdicts" || r.Method != "POST" {
@@ -352,8 +387,7 @@ func TestAPIClient(t *testing.T) {
 		}
 		_, _ = io.WriteString(w, `{"verdicts": [{"digest": "`+d1+`", "allowed": false, "reasons": ["never scanned by Drawbridge"]}]}`)
 	}))
-	defer srv.Close()
-	c, err := NewAPIClient(srv.URL, token, time.Second)
+	c, err := NewAPIClient(url, apiID, id, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,65 +395,126 @@ func TestAPIClient(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.auth != "Bearer "+token || len(got.body["digests"]) != 1 {
-		t.Errorf("request: auth %q, body %v", got.auth, got.body)
+	if got.caller != webhookID || got.auth != "" || len(got.body["digests"]) != 1 {
+		t.Errorf("request: caller %q, Authorization %q, body %v", got.caller, got.auth, got.body)
 	}
 	if v := vs[d1]; v.Allowed || v.Reasons[0] != "never scanned by Drawbridge" {
 		t.Errorf("verdict = %+v", v)
 	}
 }
 
-func TestAPIClientErrors(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = io.WriteString(w, `{"error": "missing or invalid bearer token"}`)
+func TestAPIClientRefusesTheWrongServer(t *testing.T) {
+	url, id := apiServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("the request reached a server with the wrong identity")
 	}))
-	defer srv.Close()
-	c, _ := NewAPIClient(srv.URL, token, time.Second)
-	_, err := c.Verdicts(context.Background(), []string{d1})
-	if err == nil || !strings.Contains(err.Error(), "401") || strings.Contains(err.Error(), token) {
+	c, _ := NewAPIClient(url, "spiffe://"+trustDomain+"/not-the-api", id, time.Second)
+	if _, err := c.Verdicts(context.Background(), []string{d1}); err == nil {
+		t.Error("a server with another SPIFFE ID was accepted")
+	}
+}
+
+// After a rotation the webhook's next request uses the new certificate,
+// not a pooled connection made with the old one.
+func TestAPIClientUsesTheNewCertificateAfterReload(t *testing.T) {
+	var serials []string
+	url, _ := apiServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serials = append(serials, r.TLS.PeerCertificates[0].SerialNumber.Text(16))
+		_, _ = io.WriteString(w, `{"verdicts": []}`)
+	}))
+	first := testCA.Issue(t, webhookID, mtlstest.Options{})
+	id, dir := identity(t, first, testCA)
+	c, _ := NewAPIClient(url, apiID, id, time.Second)
+	if _, err := c.Verdicts(context.Background(), []string{d1}); err != nil {
+		t.Fatal(err)
+	}
+	second := testCA.Issue(t, webhookID, mtlstest.Options{})
+	mtlstest.Write(t, dir, second, testCA)
+	if changed, err := id.Reload(); !changed || err != nil {
+		t.Fatalf("Reload = %v, %v", changed, err)
+	}
+	if _, err := c.Verdicts(context.Background(), []string{d1}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{first.Cert.SerialNumber.Text(16), second.Cert.SerialNumber.Text(16)}
+	if len(serials) != 2 || serials[0] != want[0] || serials[1] != want[1] {
+		t.Errorf("serials seen = %v, want %v", serials, want)
+	}
+}
+
+// A refusal because the connection's certificate went stale is retried
+// once, so it does not become a denial. Any other refusal is not retried.
+func TestAPIClientRetriesOnlyAStaleCertificate(t *testing.T) {
+	for name, tc := range map[string]struct {
+		stale    bool
+		requests int
+		ok       bool
+	}{
+		"stale certificate": {stale: true, requests: 2, ok: true},
+		"other 401":         {stale: false, requests: 1, ok: false},
+	} {
+		var n int
+		url, id := apiServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n++
+			if n == 1 {
+				if tc.stale {
+					w.Header().Set(mtls.StaleHeader, mtls.StaleValue)
+				}
+				w.Header().Set("Connection", "close")
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = io.WriteString(w, `{"verdicts": [{"digest": "`+d1+`", "allowed": true, "reasons": []}]}`)
+		}))
+		c, _ := NewAPIClient(url, apiID, id, time.Second)
+		_, err := c.Verdicts(context.Background(), []string{d1})
+		if n != tc.requests || (err == nil) != tc.ok {
+			t.Errorf("%s: %d requests, err = %v; want %d requests, ok=%v", name, n, err, tc.requests, tc.ok)
+		}
+	}
+}
+
+func TestAPIClientErrors(t *testing.T) {
+	url, id := apiServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"error": "spiffe://test/webhook may not call POST /v1/verdicts"}`)
+	}))
+	c, _ := NewAPIClient(url, apiID, id, time.Second)
+	if _, err := c.Verdicts(context.Background(), []string{d1}); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Errorf("err = %v", err)
 	}
 
-	// A redirect is not followed: it would carry the token elsewhere.
-	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Error("the redirect was followed")
-	}))
-	defer other.Close()
-	redirect := httptest.NewServer(http.RedirectHandler(other.URL, http.StatusTemporaryRedirect))
-	defer redirect.Close()
-	c, _ = NewAPIClient(redirect.URL, token, time.Second)
+	// A redirect is not followed: it would send the request elsewhere.
+	redirect, id := apiServer(t, http.RedirectHandler("https://example.com/", http.StatusTemporaryRedirect))
+	c, _ = NewAPIClient(redirect, apiID, id, time.Second)
 	if _, err := c.Verdicts(context.Background(), []string{d1}); err == nil {
 		t.Error("a redirect answer was taken as a verdict")
 	}
 
-	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	slow, id := apiServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(300 * time.Millisecond)
 	}))
-	defer slow.Close()
-	c, _ = NewAPIClient(slow.URL, token, 50*time.Millisecond)
+	c, _ = NewAPIClient(slow, apiID, id, 50*time.Millisecond)
 	if _, err := c.Verdicts(context.Background(), []string{d1}); err == nil {
 		t.Error("a slow API did not time out")
 	}
 }
 
 func TestNewAPIClientRefusesUnsafeSettings(t *testing.T) {
+	_, id := apiServer(t, http.NotFoundHandler())
 	for _, base := range []string{
-		"http://drawbridge.example.com", "http://10.0.0.7:8080", "ftp://x.svc", "drawbridge-api:8080", "",
+		"http://drawbridge-api.drawbridge-system.svc:8080", "http://127.0.0.1:8443", "ftp://x.svc",
+		"drawbridge-api:8443", "", "https://x.svc/v1", "https://x.svc?debug=1",
 	} {
-		if _, err := NewAPIClient(base, token, time.Second); err == nil {
+		if _, err := NewAPIClient(base, apiID, id, time.Second); err == nil {
 			t.Errorf("%q was accepted", base)
 		}
 	}
-	for _, base := range []string{
-		"http://drawbridge-api.drawbridge-system.svc:8080", "http://drawbridge-api.drawbridge-system.svc.cluster.local:8080",
-		"http://127.0.0.1:8080", "https://drawbridge.example.com",
-	} {
-		if _, err := NewAPIClient(base, token, time.Second); err != nil {
-			t.Errorf("%q: %v", base, err)
-		}
+	if _, err := NewAPIClient("https://drawbridge-api.drawbridge-system.svc:8443", apiID, id, time.Second); err != nil {
+		t.Errorf("an https Service URL: %v", err)
 	}
-	if _, err := NewAPIClient("https://x.example.com", "short", time.Second); err == nil {
-		t.Error("a short token was accepted")
+	for _, bad := range []string{"", "drawbridge-api", "spiffe://td"} {
+		if _, err := NewAPIClient("https://x.svc", bad, id, time.Second); err == nil {
+			t.Errorf("API ID %q was accepted", bad)
+		}
 	}
 }

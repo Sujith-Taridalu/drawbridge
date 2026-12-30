@@ -1,12 +1,13 @@
 """The ``drawbridge`` command.
 
     drawbridge upload --source trivy --scanners vuln,secret report.json
+    drawbridge scan ID
     drawbridge enrich
     drawbridge findings --min-risk 80
     drawbridge summary
     drawbridge gate
     drawbridge verdict sha256:...
-    drawbridge waivers-load policy/waivers.json
+    drawbridge waivers-load [--commit SHA] policy/waivers.json
     drawbridge waive --repository ghcr.io/acme/web --kind vulnerability --vuln-id CVE-... \
         --component openssl --owner NAME --reason "..." --expires 2027-01-31
     drawbridge waivers [--all]
@@ -19,9 +20,14 @@ Exit codes: 0 success, 1 the gate or a digest check failed, 2 something
 went wrong (bad input, an API or feed error). CI can then tell "blocked by
 policy" from "could not decide", and both stop the pipeline.
 
-The API token is read from the DRAWBRIDGE_API_TOKEN environment variable and
-is deliberately not a command-line flag: flags are visible to every user on
-the machine through the process list and are saved in shell history.
+The CLI talks to the API over mutual TLS only. It proves who it is with an
+X.509-SVID named by DRAWBRIDGE_SVID_CERT, DRAWBRIDGE_SVID_KEY and
+DRAWBRIDGE_SVID_BUNDLE (scripts/dev-pki.sh makes one for development,
+scripts/gate-api.sh mints one for the kind cluster), and checks that the
+server is DRAWBRIDGE_API_ID. DRAWBRIDGE_API_SERVER_NAME names the
+certificate to expect when the URL's host is not the API's own name, as
+through a port-forward. What the CLI may do is decided by the API, from
+policy/identities.json.
 """
 
 from __future__ import annotations
@@ -37,7 +43,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .client import APIError, Client
+from .client import APIError, Client, Identity
 from .enrich import build_enrichment, collect_cves
 from .feeds import FeedError, load_epss, load_kev
 from .oci import OCIError, label_sbom, manifest_digest
@@ -47,7 +53,7 @@ ENRICH_BATCH_SIZE = 1000
 
 
 def _client(args: argparse.Namespace) -> Client:
-    return Client(args.url, os.environ.get("DRAWBRIDGE_API_TOKEN", ""))
+    return Client(args.url, Identity.from_env(), args.api_id, server_name=args.server_name)
 
 
 def cmd_upload(args: argparse.Namespace) -> int:
@@ -68,6 +74,15 @@ def cmd_upload(args: argparse.Namespace) -> int:
             f"covering {', '.join(result['covered']) or 'nothing recorded'}: "
             f"{result['new']} new, {result['reopened']} reopened, {result['resolved']} resolved"
         )
+    return 0
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    s = _client(args).scan(args.id)
+    print(f"scan {s['scan_id']}: {s['source']}, received {s['received_at']}")
+    print(f"uploaded by: {s.get('uploaded_by') or 'unknown (before identities were recorded)'}")
+    print(f"findings:    {s['findings']} on {s['assets']} asset(s), covering {', '.join(s['covered']) or 'nothing recorded'}")
+    print(f"changes:     {s['new']} new, {s['reopened']} reopened, {s['resolved']} resolved")
     return 0
 
 
@@ -227,10 +242,14 @@ def _instant(value: Any) -> Any:
 
 
 _MAX_WAIVER_FILE_BYTES = 1024 * 1024
+_COMMIT = re.compile(r"^([0-9a-f]{40}|[0-9a-f]{64})?$")
 
 
 def cmd_waivers_load(args: argparse.Namespace) -> int:
     path = Path(args.file)
+    commit = args.commit or ""
+    if not _COMMIT.match(commit):
+        raise ValueError(f"--commit must be a full git commit hash, got {commit!r}")
     if path.stat().st_size > _MAX_WAIVER_FILE_BYTES:
         raise ValueError(f"{path} is larger than {_MAX_WAIVER_FILE_BYTES} bytes")
     doc = json.loads(path.read_text())
@@ -243,9 +262,12 @@ def cmd_waivers_load(args: argparse.Namespace) -> int:
         # Every other field goes to the API as written, so a misspelled
         # field is refused there rather than silently dropped here.
         entries.append({**entry, "granted": _instant(entry.get("granted")), "expires": _instant(entry.get("expires"))})
-    result = _client(args).load_waiver_file(entries)
+    result = _client(args).load_waiver_file(entries, commit=commit)
     print(f"{path}: {result['created']} created, {result['unchanged']} unchanged, "
           f"{result['revoked']} revoked (no longer in the file)")
+    # Waivers keep the commit they first arrived in; "" means unknown.
+    print(f"new waivers recorded as from commit {commit}" if commit else
+          "no commit recorded (scripts/waiver-commit.sh names it when the file is committed and unchanged)")
     return 0
 
 
@@ -361,8 +383,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"drawbridge {__version__}")
     parser.add_argument(
         "--url",
-        default=os.environ.get("DRAWBRIDGE_URL", "http://127.0.0.1:8080"),
-        help="API base URL (default: $DRAWBRIDGE_URL or http://127.0.0.1:8080)",
+        default=os.environ.get("DRAWBRIDGE_API_URL", "https://localhost:8443"),
+        help="API base URL, https only (default: $DRAWBRIDGE_API_URL or https://localhost:8443)",
+    )
+    parser.add_argument(
+        "--api-id",
+        default=os.environ.get("DRAWBRIDGE_API_ID", ""),
+        help="the SPIFFE ID the API must present (default: $DRAWBRIDGE_API_ID)",
+    )
+    parser.add_argument(
+        "--server-name",
+        default=os.environ.get("DRAWBRIDGE_API_SERVER_NAME") or None,
+        help="DNS name the API's certificate must have, if not the URL's host (default: $DRAWBRIDGE_API_SERVER_NAME)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -386,6 +418,10 @@ def build_parser() -> argparse.ArgumentParser:
         "trivy scanned a local image or OCI layout, whose report holds only the config digest",
     )
     upload.set_defaults(func=cmd_upload)
+
+    scan = sub.add_parser("scan", help="show one scan and who uploaded it")
+    scan.add_argument("id", type=int)
+    scan.set_defaults(func=cmd_scan)
 
     enrich = sub.add_parser("enrich", help="score open findings with EPSS and CISA KEV data")
     enrich.add_argument("--kev-file", help="read the KEV catalog from this JSON file instead of cisa.gov")
@@ -422,14 +458,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     load = sub.add_parser("waivers-load", help="make the API's file waivers match a reviewed waiver file")
     load.add_argument("file", help="policy/waivers.json")
+    load.add_argument("--commit", help="the git commit the file is in, recorded on the waivers it creates "
+                      "(scripts/waiver-commit.sh FILE prints it, or nothing if the file is edited or untracked)")
     load.set_defaults(func=cmd_waivers_load)
 
-    waive = sub.add_parser("waive", help="record an ad-hoc waiver (prefer policy/waivers.json)")
+    waive = sub.add_parser("waive", help="record an ad-hoc waiver (needs the waiver-admin role; prefer policy/waivers.json)")
     waive.add_argument("--repository", required=True, help="image repository without tag or digest")
     waive.add_argument("--kind", required=True, choices=["vulnerability", "misconfiguration", "code"])
     waive.add_argument("--vuln-id", required=True)
     waive.add_argument("--component", default="")
-    waive.add_argument("--owner", required=True, help="who accepts the risk (a claim until phase 4)")
+    waive.add_argument("--owner", required=True, help="who accepts the risk (the API also records the caller)")
     waive.add_argument("--reason", required=True)
     waive.add_argument("--expires", required=True, help="YYYY-MM-DD (midnight UTC), at most 90 days away")
     waive.set_defaults(func=cmd_waive)

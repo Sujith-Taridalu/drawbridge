@@ -28,9 +28,10 @@ internal/parser/        one file per scanner format
 internal/store/         Postgres: migrations and all SQL
 internal/api/           HTTP routes, middleware, validation
 internal/policy/        the gate's rules, shared by CI and the deploy gate
+internal/mtls/          SPIFFE identities from files: mutual TLS, reload, re-check
 internal/admission/     admission webhook logic (an API client)
 deploy/kind/            kind cluster, Drawbridge manifests, admission policies
-policy/                 waivers.json: the reviewed list of accepted risks
+policy/                 waivers.json (accepted risks), identities.json (roles)
 python/drawbridge/      CLI, API client, threat feeds, risk scoring
 samples/                example reports and feed snapshots
 docs/                   DESIGN.md (decisions, threat model), WALKTHROUGH.md,
@@ -43,7 +44,8 @@ Dockerfile              the image: API and webhook (distroless, non-root)
 
 ```sh
 make db                 # throwaway Postgres in Docker (plus a test database)
-make run                # run the API; needs DRAWBRIDGE_API_TOKEN (32+ chars)
+make run                # run the API over mutual TLS with dev certificates
+. scripts/dev-env.sh    # then point the CLI at it (from the repository root)
 make test               # Go and Python tests that need no database
 make test-integration   # everything, including SQL against real Postgres
 ./scripts/demo.sh       # end-to-end lifecycle demo; needs the API running

@@ -26,7 +26,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/drawbridge-api ./c
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 
 LABEL org.opencontainers.image.source="https://github.com/Sujith-Taridalu/drawbridge" \
-      org.opencontainers.image.description="Drawbridge findings API" \
+      org.opencontainers.image.description="Drawbridge findings API and deploy gate webhook" \
       org.opencontainers.image.licenses="NOASSERTION"
 
 # Both binaries ship in one image: one build, one scan, one signature. The
@@ -40,8 +40,10 @@ USER 65532:65532
 
 # The server still listens on 127.0.0.1 unless DRAWBRIDGE_ADDR says
 # otherwise: opening it up is the operator's decision, made at run time
-# (for example -e DRAWBRIDGE_ADDR=0.0.0.0:8080).
-EXPOSE 8080
+# (for example -e DRAWBRIDGE_ADDR=0.0.0.0:8443). It speaks only mutual TLS,
+# with the SVID the DRAWBRIDGE_SVID_* variables name; the healthcheck uses
+# the same identity.
+EXPOSE 8443
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD ["/drawbridge-api", "healthcheck"]
 ENTRYPOINT ["/drawbridge-api"]

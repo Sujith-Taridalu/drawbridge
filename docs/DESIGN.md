@@ -37,7 +37,7 @@ an enforcement decision at deploy time.
 ## 2. Architecture
 
 ```
-scanner report ──> CLI ──HTTP──> API ──SQL──> Postgres
+scanner report ──> CLI ──mTLS──> API ──SQL──> Postgres
                                   ^
 EPSS + KEV feeds ──> prioritizer ─┘
 ```
@@ -50,11 +50,12 @@ EPSS + KEV feeds ──> prioritizer ─┘
 | `drawbridge-webhook` | Go | Kubernetes admission: refuse tags, ask the API about each image digest. An API client. |
 | policy-controller | (sigstore) | Kubernetes admission: verify each image's signature and SBOM attestation. |
 | Postgres | | All state. |
+| SPIRE | (SPIFFE) | Issues each workload an X.509-SVID: a short-lived certificate naming its SPIFFE ID. |
 
 The deploy gate, in a cluster:
 
 ```
-kubectl apply ──> kube-apiserver ──┬──> drawbridge-webhook ──HTTP──> API ──> Postgres
+kubectl apply ──> kube-apiserver ──┬──> drawbridge-webhook ──mTLS──> API ──> Postgres
                                    │      (digest? scanned? in policy?)
                                    ├──> policy-controller ──> registry, Sigstore
                                    │      (signed by ci.yml on main?)
@@ -455,9 +456,11 @@ what the limit means everywhere. *Rejected:* raising the secret score.
 The score drives fix deadlines too, and the problem is the gate's policy,
 not the ranking.
 
-**A per-run API token.** The gate job generates a random token, masks it
-with `::add-mask::` before anything can print it, and starts the API with
-it. It lives only as long as the runner. *Rejected:* a repository secret.
+**Per-run identities.** The gate job makes a throwaway CA and SVIDs for
+its API and its CLI (`scripts/dev-pki.sh`), deletes the CA key once they
+are signed, and starts the API with them. They live only as long as the
+runner. *Changed in phase 4:* this was a random bearer token, masked with
+`::add-mask::`; see "Zero Trust" below. *Rejected:* a repository secret.
 That would be long-lived, shared across runs, and readable by every
 workflow in the repository, to protect an API that exists for ten minutes.
 
@@ -672,8 +675,9 @@ here, so there is none. The control today is that a change to the file
 reaches main only through a pull request whose required checks pass, and
 git history records who made it. A team would add a `CODEOWNERS` entry
 for `policy/` and require code-owner approval, so nobody waives their own
-finding. Anyone with the API token can also create a waiver outside review
-(threat model).
+finding. The same holds for `policy/identities.json`, which decides who
+may call what. Since phase 4 an ad-hoc waiver needs the `waiver-admin`
+role, which nobody holds.
 
 *Changed from the phase 2 design.* That design kept waivers only in the
 API, keyed by finding fingerprint. Two things changed it: CI's database
@@ -700,9 +704,8 @@ pod security standard, with no service-account tokens and default-deny
 NetworkPolicies: Postgres takes connections only from the API, the API
 only from the webhook (operators use `kubectl port-forward`), and the API
 has no egress beyond Postgres. Secrets are made by `openssl rand` in
-`gate-up.sh` and never printed. The webhook talks plain HTTP to the API's
-Service name: there is no TLS until phase 4, so the webhook's client
-allows plain HTTP only to loopback and `*.svc` names. The images are
+`gate-up.sh` and never printed. Since phase 4 the webhook calls the API
+over mutual TLS with its SPIFFE identity (see "Zero Trust" below). The images are
 built from the checkout and loaded into kind: the signed releases on main
 predate the webhook binary, and they are amd64 only.
 
@@ -722,12 +725,186 @@ namespace could turn signature checks off there. A ValidatingAdmissionPolicy
 against real Postgres; the endpoints against the fake store; the webhook
 against AdmissionReview fixtures, and its server over real TLS; the
 replay setup (`scripts/e2e/replay.py`) against fake registries, which is
-why CI measures its coverage with the CLI's. `scripts/e2e-kind.sh` runs 27 checks on a
-throwaway kind cluster against the real API server, policy-controller and
-Sigstore: admitted, tag, unsigned, never scanned, over policy then waived,
-KEV not waivable, break-glass and back, replay, Drawbridge down, init and
-debug containers, ReplicaSet pods, the label policy, the audit log, and
-the NetworkPolicies.
+why CI measures its coverage with the CLI's. `scripts/e2e-kind.sh` runs 41 checks on a
+throwaway kind cluster against the real API server, policy-controller,
+SPIRE and Sigstore: admitted, tag, unsigned, never scanned, over policy
+then waived, KEV not waivable, break-glass and back, replay, Drawbridge
+down, init and debug containers, ReplicaSet pods, the label policy, the
+audit log, the NetworkPolicies, and since phase 4 the identities (each
+role's limits, an unknown identity, a foreign CA, an expired certificate,
+the uploader recorded) and rotation: four minutes of admissions with
+two-minute SVIDs. The last run had 71 admissions, all decided, while each
+webhook replica and the API reloaded their identity 5 times; the API
+logged no stale refusal, so closing idle connections on reload was
+enough there, and the retry is exercised by the unit tests only.
+
+### Zero Trust: identities instead of a token (phase 4)
+
+Until phase 4 every caller held one bearer token, so the API could not
+tell the webhook from CI from an operator, and anyone with the token
+could do anything: upload a clean scan for any image, create a waiver
+outside review. Phase 4 removes the token. Every caller proves an
+identity with mutual TLS, and the API allows each identity only the
+endpoints it needs.
+
+**Identities are SPIFFE IDs in X.509 certificates.** An X.509-SVID is a
+short-lived certificate whose one URI SAN is a SPIFFE ID such as
+`spiffe://drawbridge.internal/ns/drawbridge-system/sa/drawbridge-webhook`.
+`internal/mtls` checks it with the standard library: the chain against
+the trust bundle, exactly one URI SAN, a well-formed ID in the expected
+trust domain. Each server accepts one trust domain; the identities file
+may list several (the cluster, CI and development each have their own),
+but a server only ever trusts its own bundle.
+
+**SPIRE issues the cluster's identities.** The SPIRE agent attests each
+pod through the kubelet and issues an SVID only when a ClusterSPIFFEID
+names the pod's namespace, label and service account; the ID is built
+from the service account, which a pod cannot fake. The chart's default
+entry, which gives every pod in the cluster an identity, is turned off,
+and so are the OIDC and test entries. The CA is our own subject on a
+P-256 key, not the chart's example.org on RSA-2048. SPIRE's namespace is
+exempt from both admission webhooks, like cosign-system: the gate's own
+identities come from SPIRE, so SPIRE must be able to restart without
+the gate. *Rejected:* cert-manager's csi-driver-spiffe. In the spike it
+needed cert-manager's default approver disabled, a manual approval of
+its CA, per-pod RBAC to create CertificateRequests and an fs-group
+attribute on every volume. It put no trust bundle in the volume, and its
+CA key lives in a Kubernetes Secret, readable by anyone who can read
+Secrets in that namespace.
+
+**A sidecar fetches the SVID; the Go code reads files.** spiffe-helper
+runs next to the API and the webhook (a native sidecar, so it starts
+first and the main container waits for its readiness: an SVID on disk).
+It writes the SVID, key and bundle to an in-memory volume and renews
+them at half their lifetime. `mtls.Source` checks the files every 5
+seconds and swaps in a new identity only once it has loaded and
+verified; a half-written or broken renewal keeps the current one and is
+logged. *Rejected:* go-spiffe, which talks to the agent directly. It
+would add 8 modules (gRPC, protobuf, go-jose, x/net, x/sys, x/text,
+genproto) and 135 non-standard packages to a service that has 10 today,
+and took a toy binary to 17.3 MB against the API's 12.3 MB. The cost of
+the sidecar: one more container per pod, and up to 5 seconds before a
+renewal is used, against a renewal 30 minutes before expiry.
+
+**Authorization is deny by default, written as a table.** Each route in
+`internal/api/auth.go` names the roles that may call it, and routes can
+only be registered from that table. A test checks every route against
+every role, and against an access map written out in the test, so a new
+endpoint fails the tests until someone decides who may call it.
+`policy/identities.json` gives each SPIFFE ID its roles, with a reason;
+the API refuses to start on an unknown role, a malformed or repeated ID,
+or an entry without a reason. It is reviewed like the waiver file. The
+webhook holds `gate` alone: it can ask for verdicts and read nothing
+else, because it is the identity most exposed to the cluster. Asking for
+verdicts only reads, so readers may too. `waiver-admin`, for ad-hoc
+waivers that skip review, is held by nobody; waivers come from the
+reviewed file, loaded by `waiver-loader`. *Rejected:* roles inside the
+certificate (a custom extension or the ID's path). Changing who may do
+what would then mean reissuing certificates, and SPIRE, not a reviewed
+file in this repository, would decide access.
+
+**Callers outside the cluster, and no fallback.** There is no token mode
+for anything, not even loopback: a fallback is a downgrade path.
+
+- *The operator* runs `scripts/gate-api.sh`, which mints a 15-minute SVID
+  from the SPIRE server through `kubectl exec`, named after the user the
+  Kubernetes API server says they are
+  (`spiffe://drawbridge.internal/operator/kubernetes-admin` on kind), and
+  deletes it on exit.
+- *CI's gate job* makes a throwaway CA and two SVIDs for that run
+  (`scripts/dev-pki.sh`), deletes the CA key once they are signed, and
+  runs its API and CLI with them. Nothing outlives the runner.
+  *Rejected for now:* GitHub's OIDC tokens. They would prove the caller is
+  this workflow without a CA of our own, but the API would have to verify
+  JWTs (RS256 against GitHub's published keys) and pin claims such as
+  `repository_id`, a second authentication path to build and test; and
+  inside one job the API and the CLI already share a machine. It is on
+  the roadmap for when CI calls a long-lived Drawbridge.
+- *Development and tests* use `scripts/dev-pki.sh` too: `make run`, the
+  Python tests and the demo.
+
+**TLS session resumption: tickets are off.** A resumed session skips the
+certificate exchange, so it could in principle keep a certificate alive
+past its expiry or the removal of its CA. The spike tested Go 1.27: with
+tickets on, it refuses to resume with an expired client certificate
+("expired certificate") or one whose CA has left the bundle ("unknown
+certificate authority"). The API turns tickets off all the same:
+clients keep connections open, so resumption saves little, and without
+it nothing depends on a library detail staying true. *Rejected:* keeping
+tickets and relying on that test.
+
+**Keep-alive connections are re-checked on every request.** The spike
+found the real gap: a second request on an open connection, after the
+client's certificate had expired, got 200. A handshake checks a
+certificate once; HTTP keep-alive then reuses the connection for as long
+as both sides like. So the API verifies the peer's chain again, against
+the current bundle at the current time, on every request
+(`withAuthentication`). A request whose certificate has gone stale gets
+401 with `Drawbridge-Auth: stale-certificate` and `Connection: close`,
+before any handler runs.
+
+That has a consequence for clients. A pooled connection made with the
+client's previous certificate becomes invalid when that certificate
+expires, and for the webhook, which fails closed, a refusal is a denial:
+roughly one wrongful "could not decide" per certificate lifetime. So:
+
+- *The Go client* (the webhook) closes its idle connections whenever its
+  certificate reloads; new connections use the new one. A connection
+  that is busy during a reload can still go back to the pool, so a
+  request refused as stale is retried once on a new connection. Only
+  that refusal is retried: it comes before any handler runs, so nothing
+  happens twice.
+- *The Python client* does not pool at all: each request opens a new
+  connection with a TLS context read from the files at that moment, and
+  retries a stale refusal once. A CLI makes a handful of requests, so
+  the extra handshakes cost little.
+- Unit tests show each behavior and fail without it. The kind end-to-end
+  test runs with two-minute SVIDs and sends an admission every two
+  seconds for four minutes: every one must get a verdict, while each
+  webhook replica reloads its identity at least three times.
+
+**A refusal must not reset the connection.** The first end-to-end run
+found this: a POST refused before its body was read (403 for an identity
+without the role) killed the test's `kubectl port-forward`. The Python
+client sent `Connection: close`, so Go's server, which normally reads up
+to 256 KiB of an unread body to keep the connection usable, did not
+bother; it closed the socket with the body still unread, the kernel
+answered with a TCP reset, and kubectl treats a reset from the pod as
+"lost connection to pod". The client no longer sends the header; it
+closes the connection itself after the response. A refused body larger
+than 256 KiB can still end a port-forward; `gate-api.sh` opens one per
+command, so that costs one command, not a session.
+
+*Rejected:* capping connection age below the certificate lifetime. Go's
+`http.Transport` has no maximum connection age, so it would take a
+wrapper around every connection, and the cap would have to track
+whatever lifetime SPIRE is configured with.
+
+**Rotation.** SVIDs live an hour (SPIRE renews at half that); SPIRE's CA
+lives a day. Nothing restarts to pick up a certificate: the e2e test
+checks that the API's serial changes with zero container restarts, and
+that a one-minute certificate is refused once it has expired.
+
+**The health check speaks mutual TLS.** `drawbridge-api healthcheck`
+calls `/healthz` on loopback with the server's own SVID, checking the
+server's DNS name and expecting its own SPIFFE ID. The kubelet cannot
+present a certificate, so the readiness probe runs the binary (an exec
+probe), as Docker's HEALTHCHECK already did. This retires the plain-HTTP
+health check behind the accepted SonarQube finding `go:S5332`.
+
+**Accountability.** Every request is logged with its caller's ID; every
+scan records who uploaded it (`drawbridge scan ID`), every waiver who
+created and who revoked it. A waiver loaded from the file also records
+the git commit the file was in. That commit is the loader's claim:
+`scripts/waiver-commit.sh` prints HEAD only when the file is tracked and
+unchanged, and a loader could still name any commit. It narrows a
+question ("which reviewed change granted this?") but proves nothing on
+its own; a signed commit, checked by the API, would. The CLI does not run
+git itself, so it never searches PATH for a program to run.
+
+**Still static, for phase 5.** The webhook's serving certificate, which
+the kube-apiserver checks against the caBundle, is made by `gate-up.sh`
+and lives 30 days; Postgres still has a password in a Secret.
 
 ### Accepted risks
 
@@ -738,7 +915,7 @@ accepted it and when) and here (so the reason survives the tool).
 
 | Finding | Where | Accepted | Reason | Revisit |
 |---|---|---|---|---|
-| SonarQube `go:S5332`, "Using HTTP protocol is insecure" (minor vulnerability) | `cmd/drawbridge-api/main.go`, `healthcheck()` | 2026-12-29, by the owner in SonarQube Cloud on pull request #1 | The health check calls the server's own address (loopback when it listens on every interface), sends no token or other credential, and reads only the status code. The server has no TLS yet, so HTTPS would fail. | Phase 4, when the server gets TLS: the health check must then use it, and this acceptance is removed. |
+| SonarQube `go:S5332`, "Using HTTP protocol is insecure" (minor vulnerability) | `cmd/drawbridge-api/main.go`, `healthcheck()` | 2026-12-29, by the owner in SonarQube Cloud on pull request #1 | The health check calls the server's own address (loopback when it listens on every interface), sends no token or other credential, and reads only the status code. The server has no TLS yet, so HTTPS would fail. | Phase 4, when the server gets TLS: the health check must then use it, and this acceptance is removed. **Done in phase 4:** the health check now uses mutual TLS with the server's own SVID; the owner removes the acceptance in SonarQube Cloud. |
 
 *Rejected:* suppressing it in code (`// NOSONAR`), for the same reason as
 `.trivyignore` waivers: anyone who can open a pull request can suppress
@@ -758,7 +935,9 @@ tested separately against a fake store, so those tests need no database.
 organization's weaknesses. In later phases Drawbridge also decides what may
 deploy, so its integrity matters as much as its confidentiality.
 
-**Trust boundaries.** (1) Network to API. (2) Scanner report content to the
+**Trust boundaries.** (1) Network to API: since phase 4, only callers
+with an SVID from the trust bundle get past the handshake, and only to the
+routes their roles allow. (2) Scanner report content to the
 parser: reports describe attacker-influenced things (package names, file
 paths, image labels), so their content is untrusted even when the uploader
 is authenticated. (3) API to database. (4) Prioritizer to external feeds. (5) CI: pull request
@@ -769,12 +948,17 @@ webhooks and the API behind them on the other.
 
 | Threat | Mitigation so far | Gap, and where it closes |
 |---|---|---|
-| Unauthenticated access | Bearer token on every `/v1` route; server refuses to start with a weak token; constant-time comparison | One shared secret gives no caller identity and no least privilege. Phase 4: mTLS with SPIFFE identities. |
-| Token theft in transit | Server binds to loopback by default; CLI refuses to send the token over plain HTTP to a remote host and refuses redirects | No TLS on the server yet. Phase 4. |
-| Token theft at rest | Token comes from the environment, never a flag (process lists, shell history); never logged | Still a long-lived secret. Phase 4 removes it. |
+| Unauthenticated access | Mutual TLS on every route, health checks included: TLS 1.3, a client certificate from the trust bundle, a SPIFFE ID in the trust domain; the API refuses to start with a token set | |
+| Caller does more than its job | Deny by default: every route names the roles allowed, routes exist only in that table, and a test checks every route against every role; roles come from `policy/identities.json`, reviewed, refused at startup if malformed | Whoever can merge to that file can grant roles. |
+| Credential theft in transit | No bearer secret is sent: TLS proves possession of a private key that never leaves the caller; CLI and webhook accept only https and check the server's SPIFFE ID as well as its name; no redirects followed | |
+| Key theft at rest | SVIDs live an hour in the cluster (in-memory volumes), 15 minutes for the operator (mode-600 temporary files, deleted on exit), one run in CI; keys are never printed or logged | A stolen key works until its certificate expires. |
+| Stale certificate kept alive by a long connection | The API re-checks the peer's chain on every request; session tickets are off; clients close idle connections on reload and retry a stale refusal once | |
+| SPIRE server compromised, or exec into it | It is the root of every identity: whoever can exec into spire-server-0 can mint any SVID (gate-api.sh does exactly that for the operator). spire-mgmt is kept to cluster-admin, and its CA key never leaves the pod | cluster-admin can mint the webhook's identity. The e2e test does, to show that identity can only ask for verdicts. |
+| A pod copies the webhook's labels to get its identity | SPIRE issues by service account, checked through the kubelet, not by label; the e2e test shows a pod with the label and another account gets "no identity issued" | Whoever can create pods as the webhook's service account gets its identity. |
+| Development or CI CA misused | `dev-pki.sh` deletes the CA key once it has signed; certificates live a day; each server trusts only its own trust domain, so CI's or development's identities mean nothing to the cluster | |
 | Malicious report: resource exhaustion | Body size cap; streaming parsers; cap on findings per scan; field length limits; server timeouts | No per-client rate limit. Phase 5. |
 | Malicious report: injection | All SQL is parameterized; XML parser does not resolve external entities; strings forced to valid UTF-8 without NUL | Report text is returned as JSON. A future web UI must escape it. |
-| Malicious report: false resolution | Partial exports refused; resolution scoped to the assets the scan names and the kinds of finding it covers; Trivy uploads must declare their scanners, and a report holding an undeclared kind is refused; Trivy reports that name only a relative path (`.`) are refused unless the uploader names the asset; coverage recorded per scan | Any authenticated uploader can resolve any asset's findings by uploading a clean scan, or by over-declaring `?scanners=`. Phase 4: per-identity authorization. Phase 5: audit log. |
+| Malicious report: false resolution | Partial exports refused; resolution scoped to the assets the scan names and the kinds of finding it covers; Trivy uploads must declare their scanners, and a report holding an undeclared kind is refused; Trivy reports that name only a relative path (`.`) are refused unless the uploader names the asset; coverage recorded per scan | Any identity with the uploader role can resolve any asset's findings by uploading a clean scan, or by over-declaring `?scanners=`; each scan now records who did it. Phase 5: audit log. |
 | Secret leakage through the tool itself | Trivy's matched secret text is never decoded or stored; request bodies and headers are never logged | |
 | Information leak in errors | Internal errors are logged with a request ID and returned as a generic message | |
 | Log forging | Caller-supplied request IDs are accepted only if short and plain | |
@@ -789,18 +973,17 @@ webhooks and the API behind them on the other.
 | Forged signature | Keyless cosign: short-lived certificate bound to this workflow on main, logged in Rekor; verified in the same job, and again at admission (identity, issuer, Rekor) | |
 | Threat feed unreachable from CI | Bounded retries; then the gate fails closed (exit 2) and unscored findings count as violations | An outage blocks releases until it ends (see "Threat feeds down"). |
 | CI cache poisoning | Trivy cache keyed by date; pull request caches cannot be restored on main; Go module cache off | |
-| CI API token leak | Generated per job, masked before use, never stored, dies with the runner | |
+| CI credential leak | Per-run CA and SVIDs made inside the job, CA key deleted after signing, keys in mode-600 files nothing prints, all gone with the runner | |
 | Image moved under a tag after it was checked | Both webhooks refuse tags; scans, verdicts and signatures are all by digest; the tag-rewriting mutating webhook is removed | |
 | Signature replayed onto another image | The attestation's in-toto subject must equal the admitted digest; tested end to end with an older release and a same-layers twin | |
 | Unsigned or unscanned image deployed | Two admission webhooks with `failurePolicy: Fail`: signatures (policy-controller), digests and scan verdicts (Drawbridge); init and ephemeral containers included | Exempt namespaces (kube-system, cosign-system, drawbridge-system and the other system namespaces) are not checked: RBAC must keep workloads out of them. Static pods on a node bypass admission entirely. |
 | Webhook switched off or edited | Only cluster-admin can patch or delete the webhook configurations, the ClusterImagePolicy or the label policy; every change is in the API server audit log with its reason annotation | cluster-admin can turn everything off. The audit log records it; nothing prevents it. |
 | Namespace label turns off signature checks (`webhooks.knative.dev/exclude`) | A ValidatingAdmissionPolicy refuses the label; gate-up refuses to start if a namespace has it | cluster-admin can delete the policy. |
-| Token holder creates a waiver outside review | `drawbridge waive` is logged, listed by `drawbridge waivers`, expires within 90 days, and cannot waive KEV, secrets or unscored findings | Any token holder can do it. Phase 4: per-identity authorization, so only the loader of the reviewed file can create waivers. |
-| Forged clean scan | Uploads need the token; a scan must cover vulnerabilities and secrets to vouch for an image | Any token holder can upload a clean scan for any digest and get it admitted (the e2e test does, with fixtures). Phase 4: only the scanner's identity may upload image scans; later, scans attested by CI. |
+| A waiver created outside review | Ad-hoc waivers need `waiver-admin`, which nobody holds; file waivers need `waiver-loader` and record the loader and the commit; `drawbridge waivers` lists them, they expire within 90 days and cannot waive KEV, secrets or unscored findings | The commit is the loader's claim, not proof. |
+| Forged clean scan | Uploads need the uploader role (the operator and CI's gate job); the webhook cannot upload; each scan records its uploader; a scan must cover vulnerabilities and secrets to vouch for an image | An uploader can still upload a clean scan for any digest and get it admitted (the e2e test does, with fixtures). Later: scans attested by CI, checked by the API. |
 | Drawbridge unavailable | Fail closed ("could not decide"); two webhook replicas and a disruption budget; running pods are unaffected; break-glass to audit mode | While the API is down, no new pod starts outside the exempt namespaces. |
-| API token stolen from the cluster | It lives in one Secret in drawbridge-system, read only by the API and webhook pods; no service-account tokens are mounted | Anyone who can read Secrets in drawbridge-system has full API access. Phase 4 removes the token. |
-| Traffic between webhook and API read on the node network | NetworkPolicies limit who can connect; the client allows plain HTTP only to loopback and `*.svc` names | Plain HTTP inside the cluster. Phase 4: mutual TLS. |
-| A pod impersonates the webhook or API on the network | NetworkPolicies select pods by label | Anyone who can create pods in drawbridge-system can carry those labels (the e2e test shows it). Keep that namespace to cluster-admin; phase 4 replaces labels with workload identity. |
+| Traffic between webhook and API read on the node network | Mutual TLS 1.3 | |
+| A pod impersonates the webhook or API on the network | NetworkPolicies select pods by label; mutual TLS decides who the peer is | A pod labelled as the webhook gets through the NetworkPolicy, and then fails the handshake (the e2e test shows both). |
 | Running pods not re-evaluated | Admission judges each pod once; audit-mode admissions are marked would-deny in the audit log | A pod admitted before its image gained a KEV finding keeps running. A periodic report of running pods against current verdicts would close it. |
 | Admission during a mode switch | Webhook pods pause 5 s before stopping, so the API server never calls one that is gone; `gate-mode.sh` returns only when the old pods are deleted, so the printed mode is the mode served | Found while writing the demo: without both, a request right after a switch timed out, and in audit mode (failurePolicy Ignore) it was admitted with no warning and no would-deny record. |
 | Running image drops out of view (the current-image blind spot) | Listings default to digests scanned within the scan age; `scripts/rescan.sh` rescans what is running; the summary counts `stale_image_assets` | An image running but not rescanned disappears from the default view while its pods run. Closes when Drawbridge knows which digests are running. |

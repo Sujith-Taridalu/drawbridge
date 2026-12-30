@@ -3,12 +3,9 @@ package api
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"net/http"
 	"regexp"
-	"strings"
 	"time"
 )
 
@@ -53,9 +50,9 @@ func (r *statusRecorder) WriteHeader(code int) {
 	r.ResponseWriter.WriteHeader(code)
 }
 
-// withLogging writes one structured line per request. It never logs headers
-// or bodies: the Authorization header is a credential and scan bodies can
-// contain secrets.
+// withLogging writes one structured line per request, with the caller's
+// identity. It never logs headers or bodies: scan bodies can contain
+// secrets.
 func (s *Server) withLogging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -67,6 +64,7 @@ func (s *Server) withLogging(next http.Handler) http.Handler {
 			"status", rec.status,
 			"duration_ms", time.Since(start).Milliseconds(),
 			"request_id", requestID(r.Context()),
+			"caller", Caller(r.Context()),
 			"remote", r.RemoteAddr,
 		)
 	})
@@ -83,28 +81,5 @@ func (s *Server) withRecovery(next http.Handler) http.Handler {
 			}
 		}()
 		next.ServeHTTP(w, r)
-	})
-}
-
-// requireToken checks the bearer token.
-//
-// This is the phase 1 stand-in for real workload identity: one shared secret
-// proves only that the caller knows the secret, not who the caller is.
-// Phase 4 replaces it with mutual TLS and per-service identities.
-func (s *Server) requireToken(next http.HandlerFunc) http.Handler {
-	want := sha256.Sum256([]byte(s.token))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		presented, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		got := sha256.Sum256([]byte(presented))
-		// A plain == comparison stops at the first differing byte, so its
-		// timing leaks how much of a guess was right. ConstantTimeCompare
-		// always takes the same time. Hashing both sides first gives equal
-		// lengths, so the token's length is not leaked either.
-		if !ok || subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="drawbridge"`)
-			s.writeError(w, http.StatusUnauthorized, "missing or invalid bearer token")
-			return
-		}
-		next(w, r)
 	})
 }

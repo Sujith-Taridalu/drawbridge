@@ -5,12 +5,20 @@
 //
 // Configuration comes from the environment:
 //
-//	DRAWBRIDGE_API_URL         the API, e.g. http://drawbridge-api.drawbridge-system.svc:8080 (required)
-//	DRAWBRIDGE_API_TOKEN       the API's bearer token (required)
+//	DRAWBRIDGE_API_URL         the API, e.g. https://drawbridge-api.drawbridge-system.svc:8443 (required)
+//	DRAWBRIDGE_API_ID          the SPIFFE ID the API must present (required)
+//	DRAWBRIDGE_SVID_CERT       the webhook's own X.509-SVID, for calling the API (required)
+//	DRAWBRIDGE_SVID_KEY        its private key (required)
+//	DRAWBRIDGE_SVID_BUNDLE     the trust domain's CA certificates (required)
+//	DRAWBRIDGE_TRUST_DOMAIN    the trust domain the API is in (required)
 //	DRAWBRIDGE_WEBHOOK_MODE    enforce or audit (required: there is no safe default to guess)
 //	DRAWBRIDGE_WEBHOOK_ADDR    listen address (default :8443)
-//	DRAWBRIDGE_TLS_CERT        serving certificate (default /tls/tls.crt)
+//	DRAWBRIDGE_TLS_CERT        serving certificate, for the kube-apiserver (default /tls/tls.crt)
 //	DRAWBRIDGE_TLS_KEY         its private key (default /tls/tls.key)
+//
+// Two certificates, for two different peers: the kube-apiserver calls the
+// webhook and checks the serving certificate against the caBundle in the
+// webhook configuration; the webhook calls the API with its SPIFFE identity.
 package main
 
 import (
@@ -26,12 +34,17 @@ import (
 	"time"
 
 	"github.com/Sujith-Taridalu/drawbridge/internal/admission"
+	"github.com/Sujith-Taridalu/drawbridge/internal/mtls"
 )
 
 // apiTimeout must leave room inside the webhook configuration's
 // timeoutSeconds (5), so the API server hears "could not decide" from us
 // rather than timing out on its own.
 const apiTimeout = 3 * time.Second
+
+// reloadEvery is how often the SVID files are checked for a new
+// certificate; SPIRE renews at half the lifetime.
+const reloadEvery = 5 * time.Second
 
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -50,10 +63,24 @@ func run(ctx context.Context, log *slog.Logger) error {
 	if mode != admission.Enforce && mode != admission.Audit {
 		return errors.New("DRAWBRIDGE_WEBHOOK_MODE must be enforce or audit")
 	}
-	client, err := admission.NewAPIClient(os.Getenv("DRAWBRIDGE_API_URL"), os.Getenv("DRAWBRIDGE_API_TOKEN"), apiTimeout)
+	if os.Getenv("DRAWBRIDGE_API_TOKEN") != "" {
+		return errors.New("DRAWBRIDGE_API_TOKEN is set, but the API no longer accepts tokens; unset it")
+	}
+	files, err := mtls.FilesFromEnv()
 	if err != nil {
 		return err
 	}
+	id, err := mtls.NewSource(files, os.Getenv("DRAWBRIDGE_TRUST_DOMAIN"))
+	if err != nil {
+		return fmt.Errorf("webhook identity: %w", err)
+	}
+	client, err := admission.NewAPIClient(os.Getenv("DRAWBRIDGE_API_URL"), os.Getenv("DRAWBRIDGE_API_ID"), id, apiTimeout)
+	if err != nil {
+		return err
+	}
+	// Each reload closes the client's idle connections, so the next
+	// admission is sent with the new certificate.
+	id.Watch(ctx, reloadEvery, log)
 	addr := envOr("DRAWBRIDGE_WEBHOOK_ADDR", ":8443")
 	certFile := envOr("DRAWBRIDGE_TLS_CERT", "/tls/tls.crt")
 	keyFile := envOr("DRAWBRIDGE_TLS_KEY", "/tls/tls.key")
@@ -84,7 +111,7 @@ func run(ctx context.Context, log *slog.Logger) error {
 
 	serveErr := make(chan error, 1)
 	go func() {
-		log.Info("listening", "addr", addr, "mode", mode)
+		log.Info("listening", "addr", addr, "mode", mode, "id", id.ID())
 		// The certificate is already in TLSConfig, so no file names here.
 		serveErr <- srv.ListenAndServeTLS("", "")
 	}()

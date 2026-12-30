@@ -1,0 +1,24 @@
+{
+  "identities": [
+    {
+      "id": "spiffe://drawbridge.internal/ns/drawbridge-system/sa/drawbridge-webhook",
+      "roles": ["gate"],
+      "why": "The deploy gate webhook. It asks for verdicts on the images a pod uses, and nothing else: it is the identity most exposed to the cluster, so it can neither upload scans nor touch waivers."
+    },
+    {
+      "id": "spiffe://drawbridge.internal/operator/kubernetes-admin",
+      "roles": ["reader", "uploader", "prioritizer", "waiver-loader"],
+      "why": "The kind cluster's admin, through scripts/gate-api.sh, which mints a one-hour certificate for it: imports and rescans images, scores findings, loads policy/waivers.json, reads."
+    },
+    {
+      "id": "spiffe://ci.drawbridge.internal/gate-job",
+      "roles": ["reader", "uploader", "prioritizer", "waiver-loader"],
+      "why": "CI's gate job, calling the API it starts inside the job, with certificates made for that run (scripts/dev-pki.sh)."
+    },
+    {
+      "id": "spiffe://dev.drawbridge.internal/operator",
+      "roles": ["reader", "uploader", "prioritizer", "waiver-loader"],
+      "why": "Local development, make run and scripts/demo.sh, with throwaway certificates from scripts/dev-pki.sh."
+    }
+  ]
+}

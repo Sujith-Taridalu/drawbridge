@@ -139,14 +139,15 @@ func (p *Postgres) ImageEvidence(ctx context.Context, digests []string) (map[str
 
 // scanWaiver reads the waiver columns every waiver query selects or
 // returns, in this order: id, file key, repository, kind, vuln ID,
-// component, owner, reason, granted, expires, created, revoked.
+// component, owner, reason, granted, expires, created, revoked, created by,
+// revoked by, source commit.
 func scanWaiver(row rowScanner, now time.Time) (StoredWaiver, error) {
 	var (
 		w       StoredWaiver
 		revoked sql.NullTime
 	)
 	err := row.Scan(&w.ID, &w.Key, &w.Repository, &w.Kind, &w.VulnID, &w.Component, &w.Owner, &w.Reason,
-		&w.Granted, &w.Expires, &w.CreatedAt, &revoked)
+		&w.Granted, &w.Expires, &w.CreatedAt, &revoked, &w.CreatedBy, &w.RevokedBy, &w.SourceCommit)
 	if err != nil {
 		return StoredWaiver{}, err
 	}
@@ -177,7 +178,7 @@ func (p *Postgres) ActiveWaivers(ctx context.Context, now time.Time) ([]policy.W
 func (p *Postgres) ListWaivers(ctx context.Context, all bool, now time.Time) ([]StoredWaiver, error) {
 	rows, err := p.db.QueryContext(ctx, `
 		SELECT id, COALESCE(file_key, ''), repository, kind, vuln_id, component, owner, reason,
-			granted_at, expires_at, created_at, revoked_at
+			granted_at, expires_at, created_at, revoked_at, created_by, revoked_by, source_commit
 		FROM waivers WHERE $1 OR (revoked_at IS NULL AND expires_at > $2) ORDER BY id`, all, now)
 	if err != nil {
 		return nil, fmt.Errorf("list waivers: %w", err)
@@ -194,25 +195,29 @@ func (p *Postgres) ListWaivers(ctx context.Context, all bool, now time.Time) ([]
 	return out, rows.Err()
 }
 
-// CreateWaiver records an ad-hoc waiver (one with no file key).
-func (p *Postgres) CreateWaiver(ctx context.Context, in WaiverInput, now time.Time) (StoredWaiver, error) {
+// CreateWaiver records an ad-hoc waiver (one with no file key), created by
+// the caller with SPIFFE ID by.
+func (p *Postgres) CreateWaiver(ctx context.Context, in WaiverInput, by string, now time.Time) (StoredWaiver, error) {
 	if in.Key != "" {
 		return StoredWaiver{}, errors.New("ad-hoc waivers have no file key")
 	}
 	return scanWaiver(p.db.QueryRowContext(ctx, `
-		INSERT INTO waivers (repository, kind, vuln_id, component, owner, reason, granted_at, expires_at, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		INSERT INTO waivers (repository, kind, vuln_id, component, owner, reason, granted_at, expires_at, created_at, created_by)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		RETURNING id, COALESCE(file_key, ''), repository, kind, vuln_id, component, owner, reason,
-			granted_at, expires_at, created_at, revoked_at`,
-		in.Repository, in.Kind, in.VulnID, in.Component, in.Owner, in.Reason, in.Granted, in.Expires, now), now)
+			granted_at, expires_at, created_at, revoked_at, created_by, revoked_by, source_commit`,
+		in.Repository, in.Kind, in.VulnID, in.Component, in.Owner, in.Reason, in.Granted, in.Expires, now, by), now)
 }
 
-// RevokeWaiver ends a waiver now. Revoking twice keeps the first time.
-func (p *Postgres) RevokeWaiver(ctx context.Context, id int64, now time.Time) (StoredWaiver, error) {
+// RevokeWaiver ends a waiver now, on behalf of by. Revoking twice keeps the
+// first time and the first revoker.
+func (p *Postgres) RevokeWaiver(ctx context.Context, id int64, by string, now time.Time) (StoredWaiver, error) {
 	w, err := scanWaiver(p.db.QueryRowContext(ctx, `
-		UPDATE waivers SET revoked_at = COALESCE(revoked_at, $2) WHERE id = $1
+		UPDATE waivers SET revoked_at = COALESCE(revoked_at, $2),
+			revoked_by = CASE WHEN revoked_at IS NULL THEN $3 ELSE revoked_by END
+		WHERE id = $1
 		RETURNING id, COALESCE(file_key, ''), repository, kind, vuln_id, component, owner, reason,
-			granted_at, expires_at, created_at, revoked_at`, id, now), now)
+			granted_at, expires_at, created_at, revoked_at, created_by, revoked_by, source_commit`, id, now, by), now)
 	if errors.Is(err, sql.ErrNoRows) {
 		return StoredWaiver{}, ErrNotFound
 	}
@@ -227,8 +232,9 @@ const waiverSyncLockID = 727_002
 // one transaction. New keys are created. A key already stored must be
 // unchanged: a waiver is a decision someone made, so changing one means
 // a new key, and the old one expires or is removed. A key no longer in the
-// file is revoked. A revoked key cannot come back.
-func (p *Postgres) SyncWaiverFile(ctx context.Context, entries []WaiverInput, now time.Time) (WaiverSync, error) {
+// file is revoked. A revoked key cannot come back. A waiver keeps the
+// commit it first arrived in: that is the change that was reviewed.
+func (p *Postgres) SyncWaiverFile(ctx context.Context, entries []WaiverInput, src WaiverFileSource, now time.Time) (WaiverSync, error) {
 	var res WaiverSync
 	tx, err := p.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -247,14 +253,16 @@ func (p *Postgres) SyncWaiverFile(ctx context.Context, entries []WaiverInput, no
 		keys = append(keys, in.Key)
 		old, err := scanWaiver(tx.QueryRowContext(ctx, `
 			SELECT id, COALESCE(file_key, ''), repository, kind, vuln_id, component, owner, reason,
-				granted_at, expires_at, created_at, revoked_at
+				granted_at, expires_at, created_at, revoked_at, created_by, revoked_by, source_commit
 			FROM waivers WHERE file_key = $1`, in.Key), now)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO waivers (file_key, repository, kind, vuln_id, component, owner, reason, granted_at, expires_at, created_at)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-				in.Key, in.Repository, in.Kind, in.VulnID, in.Component, in.Owner, in.Reason, in.Granted, in.Expires, now); err != nil {
+				INSERT INTO waivers (file_key, repository, kind, vuln_id, component, owner, reason, granted_at, expires_at,
+					created_at, created_by, source_commit)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+				in.Key, in.Repository, in.Kind, in.VulnID, in.Component, in.Owner, in.Reason, in.Granted, in.Expires,
+				now, src.By, src.Commit); err != nil {
 				return WaiverSync{}, fmt.Errorf("insert waiver %s: %w", in.Key, err)
 			}
 			res.Created++
@@ -272,8 +280,8 @@ func (p *Postgres) SyncWaiverFile(ctx context.Context, entries []WaiverInput, no
 	}
 
 	r, err := tx.ExecContext(ctx, `
-		UPDATE waivers SET revoked_at = $1
-		WHERE file_key IS NOT NULL AND revoked_at IS NULL AND NOT (file_key = ANY($2))`, now, pq.Array(keys))
+		UPDATE waivers SET revoked_at = $1, revoked_by = $3
+		WHERE file_key IS NOT NULL AND revoked_at IS NULL AND NOT (file_key = ANY($2))`, now, pq.Array(keys), src.By)
 	if err != nil {
 		return WaiverSync{}, fmt.Errorf("revoke removed waivers: %w", err)
 	}

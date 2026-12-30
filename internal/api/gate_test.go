@@ -21,7 +21,7 @@ var gateNow = time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
 func gateServer(t *testing.T, st *fakeStore) http.Handler {
 	t.Helper()
 	srv, err := New(st, Config{
-		Token: testToken, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Peers: fakePeers{}, Identities: testIdentities, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Now: func() time.Time { return gateNow },
 	})
 	if err != nil {
@@ -237,19 +237,6 @@ func TestStaleImagesAreLeftOutByDefault(t *testing.T) {
 	}
 }
 
-func TestGateRoutesNeedTheToken(t *testing.T) {
-	h := gateServer(t, &fakeStore{})
-	for _, route := range []string{"POST /v1/verdicts", "GET /v1/verdict", "GET /v1/waivers", "POST /v1/waivers",
-		"POST /v1/waivers/1/revoke", "PUT /v1/waivers/file"} {
-		method, path, _ := strings.Cut(route, " ")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader("{}")))
-		if rec.Code != http.StatusUnauthorized {
-			t.Errorf("%s without a token: status = %d", route, rec.Code)
-		}
-	}
-}
-
 func TestListWaivers(t *testing.T) {
 	h := gateServer(t, &fakeStore{})
 	for _, target := range []string{"/v1/waivers", "/v1/waivers?all=true"} {
@@ -300,7 +287,45 @@ func TestWaiverFileLimits(t *testing.T) {
 }
 
 func TestNewRejectsABadPolicy(t *testing.T) {
-	if _, err := New(&fakeStore{}, Config{Token: testToken, Policy: policy.Policy{MaxRisk: 80}}); err == nil {
+	if _, err := New(&fakeStore{}, Config{Peers: fakePeers{}, Identities: testIdentities, Policy: policy.Policy{MaxRisk: 80}}); err == nil {
 		t.Error("a policy with no scan age was accepted")
+	}
+}
+
+func TestWritesRecordTheCaller(t *testing.T) {
+	st := &fakeStore{}
+	h := gateServer(t, st)
+	if rec := do(h, "POST", "/v1/waivers", strings.NewReader(waiverJSON(nil))); rec.Code != http.StatusCreated && rec.Code != http.StatusOK {
+		t.Fatalf("create: %d %s", rec.Code, rec.Body)
+	}
+	if st.by != testCaller {
+		t.Errorf("create recorded by %q, want %q", st.by, testCaller)
+	}
+	st.by = ""
+	do(h, "POST", "/v1/waivers/1/revoke", nil)
+	if st.by != testCaller {
+		t.Errorf("revoke recorded by %q, want %q", st.by, testCaller)
+	}
+}
+
+func TestWaiverFileCommit(t *testing.T) {
+	file := func(commit string) string {
+		return `{"commit": "` + commit + `", "waivers": [` + waiverJSON(func(w map[string]any) {
+			w["key"] = "W-1"
+			w["granted"] = gateNow.AddDate(0, 0, -1).Format(time.RFC3339)
+		}) + `]}`
+	}
+	for _, commit := range []string{"", strings.Repeat("a", 40), strings.Repeat("0", 64)} {
+		st := &fakeStore{}
+		rec := do(gateServer(t, st), "PUT", "/v1/waivers/file", strings.NewReader(file(commit)))
+		if rec.Code != http.StatusOK || st.syncSource != (store.WaiverFileSource{By: testCaller, Commit: commit}) {
+			t.Errorf("commit %q: status %d, source %+v", commit, rec.Code, st.syncSource)
+		}
+	}
+	for _, commit := range []string{"main", "HEAD", strings.Repeat("A", 40), strings.Repeat("a", 39), strings.Repeat("a", 41)} {
+		st := &fakeStore{}
+		if rec := do(gateServer(t, st), "PUT", "/v1/waivers/file", strings.NewReader(file(commit))); rec.Code != http.StatusBadRequest || st.synced != nil {
+			t.Errorf("commit %q: status %d, want 400 and nothing stored", commit, rec.Code)
+		}
 	}
 }

@@ -1,13 +1,14 @@
 # Drawbridge deploy gate: a ten-minute demo
 
 Run by hand, one command at a time, on a Mac with Docker Desktop. Every
-command and output below was run and captured on 2026-12-29 (kind v0.33.0,
+command and output below was run and captured on 2026-12-30 (kind v0.33.0,
 Kubernetes v1.37.0, macOS, Apple silicon). Parts that change between runs
 are marked *varies*.
 
 What you show: a tag denied, an unsigned image denied, a never-scanned
 release denied, a scanned release admitted, a policy violation denied and
-then admitted by a waiver, break-glass into audit mode and back.
+then admitted by a waiver, break-glass into audit mode and back, and the
+record of who uploaded what.
 
 **Be clear with the audience about one thing.** The release images are
 real: signed in CI on `main`, with signed SBOM attestations, and step 5
@@ -40,14 +41,16 @@ the PR #1 merge. Both were signed by `ci.yml` on `main`. `UNSIGNED` is
 a public image nobody here signed.
 
 Run `make gate-up` and `make gate-down` once beforehand. The first run
-pulls the node image, Postgres and policy-controller and takes several
-minutes; after that it takes about 100 seconds.
+pulls the node image, SPIRE, Postgres and policy-controller and takes
+several minutes; after that it takes about 150 seconds.
 
-## 1. Bring up the cluster (about 100 s)
+## 1. Bring up the cluster (about 150 s)
 
 ```console
 $ make gate-up 2>&1 | grep -E "^(== |mode: |policy/waivers)"
 == cluster drawbridge
+== SPIRE
+SVIDs for the API and the webhook live 1h
 == image
 == drawbridge-system
 == webhook configuration
@@ -55,12 +58,16 @@ $ make gate-up 2>&1 | grep -E "^(== |mode: |policy/waivers)"
 == namespace label policy
 == waivers
 policy/waivers.json: 0 created, 0 unchanged, 0 revoked (no longer in the file)
+new waivers recorded as from commit e8e44011184fe140f4aee4f1873c87e904a1be9d
 == ready
 mode: enforce. Next: scripts/import-image.sh IMAGE@sha256:... to scan an image into Drawbridge,
 ```
 
-Drop the `grep` to show everything. Say while it runs: one kind node with
-API server audit logging; Drawbridge's API and Postgres in
+The commit *varies*. Drop the `grep` to show everything. Say while it
+runs: one kind node with API server audit logging; SPIRE, which gives the
+API and the webhook short-lived certificates naming who they are (there
+is no shared token: every call to the API is mutual TLS, and each
+identity may call only what `policy/identities.json` allows); Drawbridge's API and Postgres in
 `drawbridge-system`; a webhook certificate made on the spot; the
 Drawbridge webhook; sigstore policy-controller with a policy that trusts
 only `ci.yml` on `main`; the waivers loaded from `policy/waivers.json`.
@@ -93,6 +100,9 @@ $ kubectl -n demo run unsigned --image="$UNSIGNED" --restart=Never --dry-run=ser
 Error from server (BadRequest): admission webhook "policy.sigstore.dev" denied the request: validation failed: failed policy: drawbridge-ci-main: spec.containers[0].image
 registry.k8s.io/pause@sha256:ee6521f290b2168b6e0935a181d4cff9be1ac3f505666ef0e3c98fae8199917a attestation keyless validation failed for authority ci-main for registry.k8s.io/pause@sha256:ee6521f290b2168b6e0935a181d4cff9be1ac3f505666ef0e3c98fae8199917a: no valid bundles exist in registry
 ```
+
+`gate-api.sh` has SPIRE mint you a 15-minute certificate named after your
+kubectl user, uses it for one command, and deletes it.
 
 A different webhook said no this time: policy-controller, which owns
 signatures. The two run side by side, and either can refuse.
@@ -157,16 +167,19 @@ EOF
 
 $ scripts/gate-api.sh waivers-load "$W"
 /var/folders/.../waivers.json: 1 created, 0 unchanged, 0 revoked (no longer in the file)
+no commit recorded (scripts/waiver-commit.sh names it when the file is committed and unchanged)
 
 $ kubectl -n demo run older --image="$OLD" --restart=Never --dry-run=server
 pod/older created (server dry run)
 
 $ scripts/gate-api.sh verdict "${OLD#*@}"
 sha256:13d2c7d76d1221167033e79b2930ecadc5bee3217ee542959da9db7d07602326: allowed
-  waived: CVE-2023-38545 in libcurl4 by W-DEMO-1 until 2027-01-12
+  waived: CVE-2023-38545 in libcurl4 by W-DEMO-1 until 2027-01-13
 ```
 
-The path and the expiry date *vary*. `date -v+14d` is macOS; on Linux
+The path and the expiry date *vary*. No commit is recorded because this
+file is not in git; `make gate-waivers` loads `policy/waivers.json` with
+the commit it came from. `date -v+14d` is macOS; on Linux
 use `date -u -d +14days +%Y-%m-%d`. Point out that the waiver names one
 CVE in one component of one repository, has an owner and a reason, and
 expires on its own; the verdict says which waiver let the image through.
@@ -204,7 +217,7 @@ deployer saw why it would have been refused. Show the records it left:
 ```console
 $ kubectl get validatingwebhookconfiguration drawbridge-gate -o go-template='{{range $k, $v := .metadata.annotations}}{{if ne $k "kubectl.kubernetes.io/last-applied-configuration"}}{{$k}}: {{$v}}{{"\n"}}{{end}}{{end}}'
 drawbridge.dev/mode: audit
-drawbridge.dev/mode-changed-at: 2026-12-29T23:12:56Z
+drawbridge.dev/mode-changed-at: 2026-12-30T07:28:45Z
 drawbridge.dev/mode-changed-by: kubernetes-admin
 drawbridge.dev/mode-reason: DEMO-1: hotfix must ship tonight; log4j fix due Friday
 
@@ -233,7 +246,21 @@ Say it plainly: going back to enforce does not evict what was admitted
 during audit mode. Finding those pods is a separate job (see the roadmap:
 Drawbridge knowing running digests).
 
-## 9. Tear down
+## 9. Who did it
+
+```console
+$ scripts/gate-api.sh scan 1
+scan 1: trivy, received 2026-12-30T07:28:34.469115Z
+uploaded by: spiffe://drawbridge.internal/operator/kubernetes-admin
+findings:    0 on 1 asset(s), covering secret, vulnerability
+changes:     0 new, 0 reopened, 0 resolved
+```
+
+The time *varies*. Every scan records the identity that uploaded it, and
+every waiver who created and who revoked it. The webhook's identity could
+not have uploaded this: it may only ask for verdicts.
+
+## 10. Tear down
 
 ```console
 $ make gate-down
