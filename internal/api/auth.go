@@ -24,9 +24,10 @@ const (
 	RoleGate         Role = "gate"          // ask for deploy verdicts, and nothing else (the webhook)
 	RoleWaiverLoader Role = "waiver-loader" // load policy/waivers.json
 	RoleWaiverAdmin  Role = "waiver-admin"  // ad-hoc waivers, which skip review
+	RoleMetrics      Role = "metrics"       // read /metrics, and nothing else (the scraper)
 )
 
-var knownRoles = []Role{RoleReader, RoleUploader, RolePrioritizer, RoleGate, RoleWaiverLoader, RoleWaiverAdmin}
+var knownRoles = []Role{RoleReader, RoleUploader, RolePrioritizer, RoleGate, RoleWaiverLoader, RoleWaiverAdmin, RoleMetrics}
 
 // Identities maps a SPIFFE ID to the roles it holds. An ID that is not
 // here holds none.
@@ -118,6 +119,7 @@ func (s *Server) withAuthentication(next http.Handler) http.Handler {
 		if len(chain) == 0 {
 			// Only reachable if the server is misconfigured without
 			// client certificates; never treated as anonymous access.
+			s.metrics.refused.Inc("no_certificate")
 			s.writeError(w, http.StatusUnauthorized, "a client certificate is required")
 			return
 		}
@@ -129,6 +131,7 @@ func (s *Server) withAuthentication(next http.Handler) http.Handler {
 			// it that one retry is safe: nothing has run.
 			w.Header().Set("Connection", "close")
 			w.Header().Set(mtls.StaleHeader, mtls.StaleValue)
+			s.metrics.refused.Inc("stale_certificate")
 			s.log.Warn("refused a stale certificate", "error", err, "remote", r.RemoteAddr,
 				"path", r.URL.Path, "request_id", requestID(r.Context()))
 			s.writeError(w, http.StatusUnauthorized, "this connection's certificate is no longer valid; reconnect")
@@ -169,6 +172,10 @@ func (s *Server) routes() []route {
 		{pattern: "POST /v1/waivers", roles: []Role{RoleWaiverAdmin}, handle: s.handleCreateWaiver},
 		{pattern: "POST /v1/waivers/{id}/revoke", roles: []Role{RoleWaiverAdmin}, handle: s.handleRevokeWaiver},
 		{pattern: "PUT /v1/waivers/file", roles: []Role{RoleWaiverLoader}, handle: s.handleWaiverFile},
+		// Metrics name routes and counts, never callers, findings or
+		// images, but they show how the service is used and when it is
+		// struggling; that is still worth keeping to the scraper.
+		{pattern: "GET /metrics", roles: []Role{RoleMetrics}, handle: s.registry.Handler().ServeHTTP},
 	}
 }
 

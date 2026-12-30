@@ -15,6 +15,8 @@
 //	DRAWBRIDGE_WEBHOOK_ADDR    listen address (default :8443)
 //	DRAWBRIDGE_TLS_CERT        serving certificate, for the kube-apiserver (default /tls/tls.crt)
 //	DRAWBRIDGE_TLS_KEY         its private key (default /tls/tls.key)
+//	DRAWBRIDGE_METRICS_CLIENTS SPIFFE IDs allowed to read /metrics, comma-separated (unset: no metrics listener)
+//	DRAWBRIDGE_METRICS_ADDR    the metrics listener's address (default :9443)
 //
 // Two certificates, for two different peers: the kube-apiserver calls the
 // webhook and checks the serving certificate against the caBundle in the
@@ -34,6 +36,7 @@ import (
 	"time"
 
 	"github.com/Sujith-Taridalu/drawbridge/internal/admission"
+	"github.com/Sujith-Taridalu/drawbridge/internal/metrics"
 	"github.com/Sujith-Taridalu/drawbridge/internal/mtls"
 )
 
@@ -91,8 +94,17 @@ func run(ctx context.Context, log *slog.Logger) error {
 		return fmt.Errorf("load TLS certificate: %w", err)
 	}
 
+	reg := metrics.NewRegistry()
+	m := admission.NewMetrics(reg)
+	metrics.RegisterProcess(reg, id.Certificate)
+	metricsSrv, err := metricsServer(id, reg)
+	if err != nil {
+		return err
+	}
+
 	mux := http.NewServeMux()
-	mux.Handle("POST /validate", &admission.Handler{Verdicts: client, Mode: mode, Timeout: apiTimeout, Log: log})
+	mux.Handle("POST /validate", &admission.Handler{Verdicts: m.Instrument(client), Mode: mode,
+		Timeout: apiTimeout, Log: log, Metrics: m})
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
@@ -109,12 +121,20 @@ func run(ctx context.Context, log *slog.Logger) error {
 		MaxHeaderBytes:    64 << 10,
 	}
 
-	serveErr := make(chan error, 1)
+	serveErr := make(chan error, 2)
 	go func() {
 		log.Info("listening", "addr", addr, "mode", mode, "id", id.ID())
 		// The certificate is already in TLSConfig, so no file names here.
 		serveErr <- srv.ListenAndServeTLS("", "")
 	}()
+	if metricsSrv != nil {
+		go func() {
+			log.Info("metrics listening", "addr", metricsSrv.Addr)
+			serveErr <- metricsSrv.ListenAndServeTLS("", "")
+		}()
+	} else {
+		log.Info("no metrics listener: DRAWBRIDGE_METRICS_CLIENTS is not set")
+	}
 	select {
 	case err := <-serveErr:
 		return err
@@ -125,7 +145,37 @@ func run(ctx context.Context, log *slog.Logger) error {
 	// gives in-flight admissions up to 10 seconds to finish.
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
+	if metricsSrv != nil {
+		_ = metricsSrv.Shutdown(shutdownCtx)
+	}
 	return srv.Shutdown(shutdownCtx)
+}
+
+// metricsServer is a second listener, for the scraper only. The admission
+// port cannot carry it: the kube-apiserver connects there with no client
+// certificate, so that port cannot ask for one. This one speaks mutual TLS
+// with the webhook's SPIFFE identity and lets in only the listed IDs.
+func metricsServer(id *mtls.Source, reg *metrics.Registry) (*http.Server, error) {
+	list := os.Getenv("DRAWBRIDGE_METRICS_CLIENTS")
+	if list == "" {
+		return nil, nil
+	}
+	ids, err := mtls.ParseIDList(list, id.TrustDomain())
+	if err != nil {
+		return nil, fmt.Errorf("DRAWBRIDGE_METRICS_CLIENTS: %w", err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", id.AllowOnly(ids, reg.Handler()))
+	return &http.Server{
+		Addr:              envOr("DRAWBRIDGE_METRICS_ADDR", ":9443"),
+		Handler:           mux,
+		TLSConfig:         id.ServerConfig(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    64 << 10,
+	}, nil
 }
 
 func envOr(key, fallback string) string {

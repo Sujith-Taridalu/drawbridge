@@ -91,7 +91,13 @@ func (s *Server) handleVerdicts(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			ev = policy.ImageEvidence{Digest: d}
 		}
-		verdicts = append(verdicts, policy.EvaluateImage(s.policy, ev, waivers, now))
+		v := policy.EvaluateImage(s.policy, ev, waivers, now)
+		verdicts = append(verdicts, v)
+		if v.Allowed {
+			s.metrics.verdicts.Inc("allow")
+		} else {
+			s.metrics.verdicts.Inc("deny")
+		}
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{"policy": s.policyView(), "verdicts": verdicts})
 }

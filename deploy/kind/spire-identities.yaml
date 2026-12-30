@@ -33,4 +33,8 @@ spec:
   podSelector:
     matchLabels: {app: drawbridge-webhook}
   workloadSelectorTemplates: ["k8s:sa:drawbridge-webhook"]
+  # The name a scraper checks on the metrics port. Deliberately not the
+  # admission Service's name: that one is served with a separate
+  # certificate the kube-apiserver trusts, and SPIRE's CA is not in it.
+  dnsNameTemplates: ["drawbridge-webhook-metrics.drawbridge-system.svc"]
   ttl: SVID_TTL

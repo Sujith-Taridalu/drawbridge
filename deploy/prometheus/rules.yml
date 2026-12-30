@@ -1,0 +1,106 @@
+# Recording rules and alerts for Drawbridge's service level objectives
+# (docs/DESIGN.md, "Service level objectives"). Checked and unit-tested by
+# make prom-check (rules_test.yml).
+#
+# Burn-rate alerts follow the multiwindow pattern of Google's SRE workbook:
+# an alert needs both a long window (the budget really is going) and a
+# short one (it is still going now, so the alert clears soon after a fix).
+# A ratio with no traffic is NaN, and NaN compares false: no traffic, no
+# alert. A target that stops reporting is DrawbridgeTargetDown's job.
+groups:
+  - name: drawbridge-slo
+    rules:
+      # Verdict availability, 99.9% over 30 days, measured at the webhook:
+      # an API that is down records nothing, but the webhook counts every
+      # verdict it could not get as an error.
+      - record: drawbridge:verdict_errors:ratio_rate5m
+        expr: sum(rate(drawbridge_webhook_verdict_requests_total{result="error"}[5m])) / sum(rate(drawbridge_webhook_verdict_requests_total[5m]))
+      - record: drawbridge:verdict_errors:ratio_rate30m
+        expr: sum(rate(drawbridge_webhook_verdict_requests_total{result="error"}[30m])) / sum(rate(drawbridge_webhook_verdict_requests_total[30m]))
+      - record: drawbridge:verdict_errors:ratio_rate1h
+        expr: sum(rate(drawbridge_webhook_verdict_requests_total{result="error"}[1h])) / sum(rate(drawbridge_webhook_verdict_requests_total[1h]))
+      - record: drawbridge:verdict_errors:ratio_rate6h
+        expr: sum(rate(drawbridge_webhook_verdict_requests_total{result="error"}[6h])) / sum(rate(drawbridge_webhook_verdict_requests_total[6h]))
+
+      # Verdict latency: 99% of POST /v1/verdicts answered within 300 ms at
+      # the API. 0.3 is a bucket bound, so this is exact, not interpolated.
+      - record: drawbridge:verdict_slow:ratio_rate5m
+        expr: 1 - sum(rate(drawbridge_http_request_duration_seconds_bucket{route="POST /v1/verdicts",le="0.3"}[5m])) / sum(rate(drawbridge_http_request_duration_seconds_count{route="POST /v1/verdicts"}[5m]))
+      - record: drawbridge:verdict_slow:ratio_rate30m
+        expr: 1 - sum(rate(drawbridge_http_request_duration_seconds_bucket{route="POST /v1/verdicts",le="0.3"}[30m])) / sum(rate(drawbridge_http_request_duration_seconds_count{route="POST /v1/verdicts"}[30m]))
+      - record: drawbridge:verdict_slow:ratio_rate1h
+        expr: 1 - sum(rate(drawbridge_http_request_duration_seconds_bucket{route="POST /v1/verdicts",le="0.3"}[1h])) / sum(rate(drawbridge_http_request_duration_seconds_count{route="POST /v1/verdicts"}[1h]))
+      - record: drawbridge:verdict_slow:ratio_rate6h
+        expr: 1 - sum(rate(drawbridge_http_request_duration_seconds_bucket{route="POST /v1/verdicts",le="0.3"}[6h])) / sum(rate(drawbridge_http_request_duration_seconds_count{route="POST /v1/verdicts"}[6h]))
+
+      # Ingest: 99% of ingests of at most 10,000 findings succeed within
+      # 5 seconds. Good means result="ok" and at most 5 s; every small
+      # ingest counts, failed ones included.
+      - record: drawbridge:ingest_bad:ratio_increase6h
+        expr: 1 - sum(increase(drawbridge_ingest_duration_seconds_bucket{size="le_10k",result="ok",le="5"}[6h])) / sum(increase(drawbridge_ingest_duration_seconds_count{size="le_10k"}[6h]))
+
+  - name: drawbridge-alerts
+    rules:
+      # 14.4 times the budget rate spends 2% of 30 days' budget in an hour.
+      - alert: DrawbridgeVerdictsFailingFast
+        expr: drawbridge:verdict_errors:ratio_rate1h > (14.4 * 0.001) and drawbridge:verdict_errors:ratio_rate5m > (14.4 * 0.001)
+        labels: {severity: page}
+        annotations:
+          summary: The deploy gate cannot get verdicts for {{ $value | humanizePercentage }} of requests
+          description: In enforce mode each of these pods was denied with "could not decide"; in audit mode each was admitted unchecked. Check the API's readiness and the webhook's logs.
+      # 6 times the budget rate spends 5% of it in six hours.
+      - alert: DrawbridgeVerdictsFailingSlowly
+        expr: drawbridge:verdict_errors:ratio_rate6h > (6 * 0.001) and drawbridge:verdict_errors:ratio_rate30m > (6 * 0.001)
+        labels: {severity: ticket}
+        annotations:
+          summary: The deploy gate is spending its verdict error budget six times too fast
+          description: "{{ $value | humanizePercentage }} of verdict requests failed over the last 6 hours, against a budget of 0.1%."
+
+      - alert: DrawbridgeVerdictsSlowFast
+        expr: drawbridge:verdict_slow:ratio_rate1h > (14.4 * 0.01) and drawbridge:verdict_slow:ratio_rate5m > (14.4 * 0.01)
+        labels: {severity: page}
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of verdicts take longer than 300 ms"
+          description: The webhook gives up after 3 seconds; slow verdicts are the step before "could not decide". Check drawbridge_db_waits_total and the database.
+      - alert: DrawbridgeVerdictsSlowSlowly
+        expr: drawbridge:verdict_slow:ratio_rate6h > (6 * 0.01) and drawbridge:verdict_slow:ratio_rate30m > (6 * 0.01)
+        labels: {severity: ticket}
+        annotations:
+          summary: Verdict latency is spending its budget six times too fast
+          description: "{{ $value | humanizePercentage }} of verdicts over the last 6 hours took longer than 300 ms, against a budget of 1%."
+
+      # Ingests come a few an hour, too few for a short window to mean
+      # anything; one window of six hours, and only with ten ingests in it.
+      - alert: DrawbridgeIngestsSlowOrFailing
+        expr: drawbridge:ingest_bad:ratio_increase6h > (6 * 0.01) and sum(increase(drawbridge_ingest_duration_seconds_count{size="le_10k"}[6h])) >= 10
+        labels: {severity: ticket}
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of small ingests failed or took over 5 seconds in the last 6 hours"
+          description: Uploads from CI are slow or failing. Compare drawbridge_ingest_duration_seconds by result, and the database pool.
+
+      # SPIRE renews at half the lifetime. Under a quarter left means a
+      # renewal is overdue; at zero, every caller of this process, or every
+      # call it makes, is refused.
+      - alert: DrawbridgeCertificateNotRenewed
+        expr: (drawbridge_svid_expiry_timestamp_seconds - time()) < 0.25 * (drawbridge_svid_expiry_timestamp_seconds - drawbridge_svid_issued_timestamp_seconds)
+        for: 1m
+        labels: {severity: page}
+        annotations:
+          summary: "{{ $labels.job }} on {{ $labels.instance }} has not picked up a new certificate"
+          description: Its SVID expires in {{ $value | humanizeDuration }}. Check the spiffe-helper sidecar and the SPIRE agent on its node.
+
+      - alert: DrawbridgeTargetDown
+        expr: up{job=~"drawbridge-.*"} == 0
+        for: 5m
+        labels: {severity: page}
+        annotations:
+          summary: Prometheus cannot scrape {{ $labels.job }} on {{ $labels.instance }}
+          description: Either the process is down or the scrape is refused (an expired scraper certificate, an identity missing from the allowlist). While it lasts, the objectives above are blind.
+
+      - alert: DrawbridgeDatabasePoolSaturated
+        expr: drawbridge_db_connections_in_use / drawbridge_db_connections_max > 0.9
+        for: 10m
+        labels: {severity: ticket}
+        annotations:
+          summary: The API has used over 90% of its database connections for 10 minutes
+          description: Requests queue for a connection next (drawbridge_db_waits_total). Large ingests hold connections longest.

@@ -3,9 +3,12 @@ package mtls
 import (
 	"context"
 	"crypto/tls"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -51,6 +54,61 @@ func (s *Source) HTTPClient(serverName, serverID string, timeout time.Duration) 
 		// The API never redirects; following one would talk to someone else.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
+}
+
+// AllowOnly serves next only to callers whose SPIFFE ID is in ids, for a
+// listener with nothing but one narrow endpoint (the webhook's metrics).
+// The handshake has already required a certificate from the trust domain;
+// like the API, this checks it again on every request, so a keep-alive
+// connection cannot outlive its certificate.
+func (s *Source) AllowOnly(ids []string, next http.Handler) http.Handler {
+	allowed := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		allowed[id] = true
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+			http.Error(w, "a client certificate is required", http.StatusUnauthorized)
+			return
+		}
+		id, err := s.VerifyPeer(r.TLS.PeerCertificates)
+		if err != nil {
+			w.Header().Set("Connection", "close")
+			w.Header().Set(StaleHeader, StaleValue)
+			http.Error(w, "this connection's certificate is no longer valid; reconnect", http.StatusUnauthorized)
+			return
+		}
+		if !allowed[id] {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// ParseIDList reads a comma-separated list of SPIFFE IDs, each of which
+// must be in trustDomain. An empty list is an error: a caller that wants
+// no one let in should not start the listener at all.
+func ParseIDList(list, trustDomain string) ([]string, error) {
+	var ids []string
+	for _, id := range strings.Split(list, ",") {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		td, err := ParseID(id)
+		if err != nil {
+			return nil, err
+		}
+		if td != trustDomain {
+			return nil, fmt.Errorf("%s is not in trust domain %s", id, trustDomain)
+		}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil, errors.New("no SPIFFE IDs given")
+	}
+	return ids, nil
 }
 
 // retryStale sends a request again, once, if the server refused it as

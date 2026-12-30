@@ -3,7 +3,7 @@
 DB_URL      ?= postgres://drawbridge:drawbridge@127.0.0.1:5432/drawbridge?sslmode=disable
 TEST_DB_URL ?= postgres://drawbridge:drawbridge@127.0.0.1:5432/drawbridge_test?sslmode=disable
 
-.PHONY: help db db-stop dev-pki run test test-integration fmt image lint-ci \
+.PHONY: help db db-stop dev-pki run prometheus prom-check test test-integration fmt image lint-ci \
 	gate-up gate-down gate-waivers gate-rescan e2e-kind
 
 help: ## List the available targets
@@ -24,7 +24,7 @@ DEV_PKI := .dev-pki
 DEV_TD  := dev.drawbridge.internal
 
 dev-pki: ## Make throwaway development certificates in .dev-pki/ (valid one day)
-	scripts/dev-pki.sh $(DEV_PKI) $(DEV_TD) api=/api@localhost operator=/operator
+	scripts/dev-pki.sh $(DEV_PKI) $(DEV_TD) api=/api@localhost operator=/operator prometheus=/prometheus
 
 run: dev-pki ## Run the API over mutual TLS with fresh dev certificates (then: . scripts/dev-env.sh)
 	DRAWBRIDGE_DATABASE_URL='$(DB_URL)' \
@@ -33,12 +33,21 @@ run: dev-pki ## Run the API over mutual TLS with fresh dev certificates (then: .
 	DRAWBRIDGE_IDENTITIES=policy/identities.json \
 	go run ./cmd/drawbridge-api
 
+prometheus: ## Run a local Prometheus that scrapes make run's API (http://127.0.0.1:9090)
+	prometheus --config.file=deploy/prometheus/prometheus.yml --storage.tsdb.path=.prometheus \
+		--web.listen-address=127.0.0.1:9090
+
+prom-check: ## Check the Prometheus configuration and rules, and run the rules' unit tests (needs promtool)
+	promtool check config --syntax-only deploy/prometheus/prometheus.yml
+	promtool check rules deploy/prometheus/rules.yml
+	promtool test rules deploy/prometheus/rules_test.yml
+
 test: ## Run Go and Python tests that need no database
 	go vet ./...
 	go test -race ./...
 	cd python && python3 -m pytest -q
 
-test-integration: ## Run every test, including the SQL against a real Postgres
+test-integration: prom-check ## Run every test, including the SQL against a real Postgres
 	DRAWBRIDGE_TEST_DSN='$(TEST_DB_URL)' go test -race -count=1 ./...
 	cd python && python3 -m pytest -q
 

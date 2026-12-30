@@ -1,0 +1,116 @@
+# Unit tests for rules.yml: promtool test rules deploy/prometheus/rules_test.yml
+# (make prom-check). Series values are per minute: "0+600x90" is a
+# counter rising 600 a minute (10 a second) for 90 minutes.
+rule_files: [rules.yml]
+evaluation_interval: 1m
+
+tests:
+  # 1 verdict request in 11 failing is far over 14.4 times the budget.
+  - interval: 1m
+    input_series:
+      - series: 'drawbridge_webhook_verdict_requests_total{result="ok"}'
+        values: '0+600x90'
+      - series: 'drawbridge_webhook_verdict_requests_total{result="error"}'
+        values: '0+60x90'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: DrawbridgeVerdictsFailingFast
+        exp_alerts:
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: The deploy gate cannot get verdicts for 9.091% of requests
+              description: In enforce mode each of these pods was denied with "could not decide"; in audit mode each was admitted unchecked. Check the API's readiness and the webhook's logs.
+
+  # Healthy: no errors, no alert, and none from an idle gate either.
+  - interval: 1m
+    input_series:
+      - series: 'drawbridge_webhook_verdict_requests_total{result="ok"}'
+        values: '0+600x90'
+      - series: 'drawbridge_webhook_verdict_requests_total{result="error"}'
+        values: '0+0x90'
+      - series: 'drawbridge_http_request_duration_seconds_count{route="POST /v1/verdicts"}'
+        values: '0+0x90'
+      - series: 'drawbridge_http_request_duration_seconds_bucket{route="POST /v1/verdicts",le="0.3"}'
+        values: '0+0x90'
+    alert_rule_test:
+      - {eval_time: 80m, alertname: DrawbridgeVerdictsFailingFast, exp_alerts: []}
+      - {eval_time: 80m, alertname: DrawbridgeVerdictsSlowFast, exp_alerts: []}
+
+  # One verdict in six slower than 300 ms.
+  - interval: 1m
+    input_series:
+      - series: 'drawbridge_http_request_duration_seconds_count{route="POST /v1/verdicts"}'
+        values: '0+600x90'
+      - series: 'drawbridge_http_request_duration_seconds_bucket{route="POST /v1/verdicts",le="0.3"}'
+        values: '0+500x90'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: DrawbridgeVerdictsSlowFast
+        exp_alerts:
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: 16.67% of verdicts take longer than 300 ms
+              description: The webhook gives up after 3 seconds; slow verdicts are the step before "could not decide". Check drawbridge_db_waits_total and the database.
+
+  # Two small ingests a minute, half of them over 5 s. Large ingests that
+  # are slow do not count against the objective.
+  - interval: 1m
+    input_series:
+      - series: 'drawbridge_ingest_duration_seconds_count{size="le_10k",result="ok"}'
+        values: '0+2x400'
+      - series: 'drawbridge_ingest_duration_seconds_bucket{size="le_10k",result="ok",le="5"}'
+        values: '0+1x400'
+      - series: 'drawbridge_ingest_duration_seconds_count{size="gt_10k",result="ok"}'
+        values: '0+5x400'
+      - series: 'drawbridge_ingest_duration_seconds_bucket{size="gt_10k",result="ok",le="5"}'
+        values: '0+0x400'
+    alert_rule_test:
+      - eval_time: 370m
+        alertname: DrawbridgeIngestsSlowOrFailing
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: 50% of small ingests failed or took over 5 seconds in the last 6 hours
+              description: Uploads from CI are slow or failing. Compare drawbridge_ingest_duration_seconds by result, and the database pool.
+
+  # A one-hour SVID issued at 0. At 40 minutes 20 are left: renewal is
+  # late but under a quarter has not been reached. At 50 minutes 10 are left.
+  - interval: 1m
+    input_series:
+      - series: 'drawbridge_svid_expiry_timestamp_seconds{job="drawbridge-api",instance="api:8443"}'
+        values: '3600x60'
+      - series: 'drawbridge_svid_issued_timestamp_seconds{job="drawbridge-api",instance="api:8443"}'
+        values: '0x60'
+    alert_rule_test:
+      - {eval_time: 40m, alertname: DrawbridgeCertificateNotRenewed, exp_alerts: []}
+      - eval_time: 50m
+        alertname: DrawbridgeCertificateNotRenewed
+        exp_alerts:
+          - exp_labels: {severity: page, job: drawbridge-api, instance: "api:8443"}
+            exp_annotations:
+              summary: drawbridge-api on api:8443 has not picked up a new certificate
+              description: Its SVID expires in 10m 0s. Check the spiffe-helper sidecar and the SPIRE agent on its node.
+
+  - interval: 1m
+    input_series:
+      - series: 'up{job="drawbridge-webhook",instance="10.0.0.7:9443"}'
+        values: '1 1 0 0 0 0 0 0 0'
+      - series: 'drawbridge_db_connections_in_use'
+        values: '19x20'
+      - series: 'drawbridge_db_connections_max'
+        values: '20x20'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: DrawbridgeTargetDown
+        exp_alerts:
+          - exp_labels: {severity: page, job: drawbridge-webhook, instance: "10.0.0.7:9443"}
+            exp_annotations:
+              summary: Prometheus cannot scrape drawbridge-webhook on 10.0.0.7:9443
+              description: Either the process is down or the scrape is refused (an expired scraper certificate, an identity missing from the allowlist). While it lasts, the objectives above are blind.
+      - eval_time: 12m
+        alertname: DrawbridgeDatabasePoolSaturated
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: The API has used over 90% of its database connections for 10 minutes
+              description: Requests queue for a connection next (drawbridge_db_waits_total). Large ingests hold connections longest.

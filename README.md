@@ -114,6 +114,7 @@ like the waiver file. Anything not listed is refused.
 | CI's gate job | a throwaway CA and SVIDs made for that run | the same four |
 | `make run`, tests, the demo | `scripts/dev-pki.sh` | the same four |
 | Ad-hoc waivers (`waiver-admin`) | nobody | |
+| Prometheus (phase 5) | `spiffe://drawbridge.internal/ns/monitoring/sa/prometheus`; a dev one for `make prometheus` | `metrics`: read `/metrics`, nothing else |
 
 - **Rotation without restarts.** SVIDs live an hour in the cluster.
   spiffe-helper renews them on disk and the API and webhook reload them.
@@ -129,6 +130,27 @@ like the waiver file. Anything not listed is refused.
 - **The health check uses TLS too**, with the server's own identity.
 
 Decisions and trade-offs: [docs/DESIGN.md](docs/DESIGN.md), "Zero Trust".
+
+## What phase 5 adds: hardening (in progress)
+
+- **Metrics.** The API serves `GET /metrics` to the `metrics` role, and
+  the webhook serves metrics on its own mutual-TLS port (9443) to an
+  allowlist. Both write Prometheus's text format, with no new dependency.
+  They count requests by route, verdicts, ingests by size, failed verdict
+  requests, refused certificates, the database pool and when each
+  process's certificate expires. `deploy/prometheus/rules.yml` turns three
+  service level objectives into burn-rate alerts, each tested with
+  `promtool test rules`. `make prometheus` runs a local Prometheus against
+  `make run`.
+
+| Objective | Target |
+|---|---|
+| Verdict availability, at the webhook | 99.9% over 30 days |
+| Verdict latency, at the API | 99% within 300 ms |
+| Ingests of at most 10,000 findings | 99% succeed within 5 s |
+
+Decisions and trade-offs: [docs/DESIGN.md](docs/DESIGN.md), "Metrics and
+service level objectives".
 
 ### Verify an image
 
@@ -250,6 +272,7 @@ also needs one of the roles shown, given to the caller's ID in
 | `POST /v1/verdicts` | gate, reader | Deploy gate: `{"digests": [...]}` (at most 64) judged one by one. |
 | `GET`/`POST /v1/waivers`, `POST /v1/waivers/{id}/revoke` | reader / waiver-admin | List waivers (`?all=true` includes expired and revoked); create an ad-hoc one or revoke one (waiver-admin, held by nobody). |
 | `PUT /v1/waivers/file` | waiver-loader | Make the API's file waivers match a reviewed waiver file; `commit` names the git commit it came from. |
+| `GET /metrics` | metrics | Prometheus text format: requests by route, verdicts, ingests, the database pool, certificate expiry. |
 | `GET /healthz`, `GET /readyz` | any identity | Liveness and readiness probes, for any authenticated identity. |
 
 ## How the risk score works
@@ -277,6 +300,7 @@ The reasoning behind them is in [docs/DESIGN.md](docs/DESIGN.md).
 make test               # Go unit tests and Python tests; no database needed
 make test-integration   # also runs the SQL against a real Postgres
 make e2e-kind           # the deploy gate on a throwaway kind cluster
+make prom-check         # Prometheus config and alert rules, with their unit tests
 ```
 
 The store tests run against a real database on purpose: the interesting
@@ -294,8 +318,10 @@ internal/api/           HTTP routes, middleware, input validation
 internal/policy/        the gate's rules, shared by CI and the deploy gate
 internal/mtls/          SPIFFE identities from files: mutual TLS, reloads, per-request checks
 internal/admission/     the admission webhook: AdmissionReview, images, decision
+internal/metrics/       Prometheus text exposition: counters, gauges, histograms
 cmd/drawbridge-webhook/ the webhook binary: TLS, configuration, shutdown
 deploy/kind/            the kind cluster, Drawbridge manifests, policies
+deploy/prometheus/      alert rules for the objectives, their tests, a local config
 policy/                 waivers.json (accepted risks) and identities.json (who may call what)
 scripts/                demo, dev-pki, gate-up, gate-api, gate-mode, imports, the kind e2e test
 python/drawbridge/      CLI, API client, threat feeds, risk scoring
@@ -343,6 +369,8 @@ sonar-project.properties  SonarQube Cloud analysis settings
   quality gate covers code.
 - If EPSS or KEV is unreachable from CI after retries, the gate fails
   (exit 2) and the run has to be retried.
+- No Prometheus runs in the kind cluster yet; the e2e test scrapes as
+  Prometheus's identity through port-forwards.
 - A Windows path such as `C:\src\app` in a Trivy filesystem report is
   treated as relative and needs `--asset`.
 
@@ -361,6 +389,10 @@ sonar-project.properties  SonarQube Cloud analysis settings
    Next: GitHub OIDC for CI calling a long-lived
    Drawbridge, and scans attested by CI so an uploader cannot vouch for
    an image alone.
-5. **Hardening**: short-lived database credentials, tamper-evident audit
-   log, metrics, load tests.
+5. **Hardening** (in progress): metrics and service level objectives
+   (done); next a load test and fixes, short-lived database credentials, a
+   tamper-evident audit log, rate and concurrency limits, a verdict cache
+   with two API replicas, and Drawbridge knowing which digests are
+   running. Later: rotating the webhook's serving certificate without a
+   restart, and Prometheus in the cluster.
 6. **Stretch**: attestation checks before secrets are released (simulated).

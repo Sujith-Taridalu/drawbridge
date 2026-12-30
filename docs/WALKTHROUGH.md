@@ -432,6 +432,34 @@ the "identities", "rotation" and "network" sections of
   show up as "could not decide"?
 - Why is the readiness probe an exec probe now?
 
+### 21. `internal/metrics/`, and where it is wired in
+
+`metrics.go` (`vec.get`, `Histogram.Observe`, `writeSample`); then
+`internal/api/metrics.go` (`withMetrics`, `observeIngest`),
+`internal/admission/metrics.go` (`Instrument`), `AllowOnly` in
+`internal/mtls/http.go`, `metricsServer` in `cmd/drawbridge-webhook/main.go`,
+and `deploy/prometheus/rules.yml`. Tests: `metrics_test.go` in each of the
+three packages, `allow_test.go`, `deploy/prometheus/rules_test.yml`, and the
+"metrics" section of `scripts/e2e-kind.sh`.
+
+- Why is the route label read from `r.Pattern` after `next.ServeHTTP`
+  returns, and not from `r.URL.Path`? Why does `withMetrics` have to sit
+  inside `withAuthentication` for that to work?
+- What stops a caller creating a million series? What happens at the 501st?
+- A histogram bucket is "less than or equal". Where does
+  `sort.SearchFloat64s` put an observation of exactly 0.3, and why does the
+  latency objective depend on that?
+- Why is verdict availability measured at the webhook and latency at the
+  API?
+- Why does the webhook need a second port for metrics? What would break
+  if the admission port asked for client certificates?
+- Prometheus cannot check a SPIFFE ID. What does it check instead, and who
+  could exploit the difference?
+- Explain the two windows in a burn-rate alert. Why does the ingest alert
+  have one window and a minimum count instead?
+- Why are the database pool and certificate expiry read at scrape time
+  (`GaugeFunc`) instead of copied into a gauge?
+
 ## System design practice
 
 Use the project as rehearsal. Take ten minutes each, out loud:

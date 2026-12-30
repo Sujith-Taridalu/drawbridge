@@ -925,6 +925,91 @@ the gate easier to pass for the wrong reason. *Rejected:* checking
 `go list -deps` of the two binaries, which sees only what builds today
 with the default tags, and misses a new binary.
 
+### Metrics and service level objectives (phase 5)
+
+**Hand-written exposition, standard library only.** `internal/metrics` is
+about 400 lines: counters, gauges and fixed-bucket histograms written in
+Prometheus's text format (0.0.4). `promtool check metrics` passes on the
+API's and both webhook replicas' output (the kind e2e test runs it).
+*Rejected:* the official client library, `client_golang`. It is the
+standard choice, but it brings `prometheus/common`, `client_model`,
+`procfs`, `protobuf` and more with it, about eight modules where the
+service has one today, for a format that fits on a page. *Cost:* no exemplars, no native
+histograms, no OpenMetrics; if those are needed, the library is the
+answer.
+
+**Labels come from the code, never from the caller.** Requests are counted
+by route pattern (`GET /v1/findings/{id}`), read from `r.Pattern` after the
+mux has routed, never by path: a path carries finding IDs and whatever a
+caller sends, and each distinct value would be a new series held in memory
+forever. A request that matches no route is `unmatched`. Each metric also
+stops at 500 series and counts the rest under `overflow`, so a mistake
+costs one series, not the process. There are no per-caller or per-image
+labels. They would help to debug, but they would also put every SPIFFE ID
+and every digest into the metrics, and their number grows with the cluster.
+
+**Metrics are behind an identity like everything else.** `GET /metrics` on
+the API needs the `metrics` role, which only the scraper holds
+(`spiffe://drawbridge.internal/ns/monitoring/sa/prometheus`, and a
+development one for `make prometheus`), and that role allows nothing
+else. The webhook serves metrics on a second port, 9443, with mutual TLS
+and an allowlist (`DRAWBRIDGE_METRICS_CLIENTS`); with the variable unset
+there is no listener. The admission port cannot carry metrics: the
+kube-apiserver connects to it without a client certificate, so that
+port cannot ask for one. Network policies open 9443, and the API's 8443,
+to pods labelled `app.kubernetes.io/name: prometheus` in `monitoring`.
+*Rejected:* unauthenticated metrics, which is common practice. Counts of
+denials, failed verdicts and refused certificates show an attacker when
+the gate is struggling, and an open port is an exception to "every port
+authenticates". *Rejected:* metrics on the admission port, for the reason
+above.
+
+**Prometheus checks names, not SPIFFE IDs.** Its `tls_config` verifies the
+server's certificate chain and DNS name. So the webhook's SVID now also
+carries the DNS name `drawbridge-webhook-metrics.drawbridge-system.svc`
+(a headless Service of that name lists the replicas). The name is
+deliberately not the admission Service's, which is served with a
+separate certificate the kube-apiserver trusts. A workload that SPIRE
+gives that DNS name could pose as the server to the scraper and feed it
+false numbers. Only whoever can create SPIRE registrations
+(cluster-admin) can do that: see the threat model.
+
+**Not yet in the cluster.** No Prometheus runs in kind. The e2e test
+scrapes as the Prometheus identity, minted by SPIRE, through
+port-forwards, and checks that other identities are refused and that a
+pod outside `monitoring` cannot reach the webhook's metrics port. That a
+pod *in* `monitoring` can is not tested: such a pod would itself have to
+pass the deploy gate. `make prometheus` runs a real Prometheus against
+`make run` with the same rules.
+
+#### Service level objectives
+
+| Objective | Measured by | Where | Alerts (deploy/prometheus/rules.yml) |
+|---|---|---|---|
+| Verdict availability: 99.9% of verdict requests answered, over 30 days | `drawbridge_webhook_verdict_requests_total{result="error"}` over all | at the webhook: an API that is down records nothing, but the webhook counts every verdict it could not get | page at 14.4x the budget rate over 1 h and 5 min; ticket at 6x over 6 h and 30 min |
+| Verdict latency: 99% of `POST /v1/verdicts` within 300 ms, over 30 days | `drawbridge_http_request_duration_seconds`, bucket `le="0.3"` | at the API (the webhook allows 3 s; 300 ms leaves the rest for the network, retries and policy-controller) | page at 14.4x over 1 h and 5 min; ticket at 6x over 6 h and 30 min |
+| Ingest: 99% of ingests of at most 10,000 findings succeed within 5 s | `drawbridge_ingest_duration_seconds{size="le_10k"}`: good is `result="ok"` and `le="5"` | at the API, from the request's start; reports the API refuses (malformed, too large) are the caller's failure and are not ingests | ticket at 6x over 6 h, with at least ten ingests in the window |
+
+Burn-rate alerts follow the multiwindow pattern of Google's SRE workbook.
+The long window shows the budget really is being spent; the short one
+shows it still is, so an alert clears soon after a fix. At 14.4x, an
+hour spends 2% of 30 days' budget. Ingests come a few an hour, too few
+for a five-minute window to mean anything, so they get one long window
+and a minimum count. With no traffic, a ratio is NaN, which compares
+false: an idle gate does not page. Three alerts are not about objectives:
+`DrawbridgeCertificateNotRenewed` (under a quarter of the SVID's lifetime
+left, with SPIRE renewing at half; this works whatever the TTL, because
+the issue time is exported too), `DrawbridgeTargetDown` (the objectives
+are blind while it lasts) and `DrawbridgeDatabasePoolSaturated`.
+`promtool test rules` runs each alert against made-up series, firing and
+quiet (`make prom-check`, part of `make test-integration`). CI does not
+run it yet: CI would have to download Prometheus.
+
+*Rejected:* alerting on the p99 itself (`histogram_quantile`). A quantile
+from buckets is interpolated, and a p99 above 300 ms for five minutes
+says nothing about how much of the month's budget is gone. Counting the
+requests over 300 ms is exact, because 0.3 is a bucket bound.
+
 ### Accepted risks
 
 Findings the owner has reviewed and accepted rather than fixed. Each has
@@ -1013,6 +1098,9 @@ webhooks and the API behind them on the other.
 | Running pods not re-evaluated | Admission judges each pod once; audit-mode admissions are marked would-deny in the audit log | A pod admitted before its image gained a KEV finding keeps running. A periodic report of running pods against current verdicts would close it. |
 | Admission during a mode switch | Webhook pods pause 5 s before stopping, so the API server never calls one that is gone; `gate-mode.sh` returns only when the old pods are deleted, so the printed mode is the mode served | Found while writing the demo: without both, a request right after a switch timed out, and in audit mode (failurePolicy Ignore) it was admitted with no warning and no would-deny record. |
 | Running image drops out of view (the current-image blind spot) | Listings default to digests scanned within the scan age; `scripts/rescan.sh` rescans what is running; the summary counts `stale_image_assets` | An image running but not rescanned disappears from the default view while its pods run. Closes when Drawbridge knows which digests are running. |
+| Metrics read by anyone on the network | `GET /metrics` needs the `metrics` role, held only by the scraper; the webhook's metrics port speaks mutual TLS with an allowlist, and network policies open it only to Prometheus in `monitoring` | Metrics show traffic and denial rates, not findings, images or callers. |
+| Series explosion through metrics labels | Label values come from code (route patterns, status codes, fixed words), never from requests; at most 500 series per metric, the rest under `overflow` | |
+| Impostor feeds the scraper false metrics | Prometheus checks the server's chain against the SPIRE bundle and its DNS name | It cannot check a SPIFFE ID, so a workload SPIRE registers with the API's or the webhook's DNS name can pose as either to the scraper and hide an alert. Registrations need cluster-admin. |
 | Test-only certificate code ships in a binary | `mtlstest` is not a `_test.go` file, so Go would let a binary import it; `TestOnlyTestsImportThisPackage` fails the test job if any non-test Go file, under any build tag, imports it | A copy of its code, rather than an import, would not be caught; review is the control for that. |
 
 ## 7. What breaks first at scale
@@ -1040,5 +1128,5 @@ webhooks and the API behind them on the other.
    feels it first. Fix: cache verdicts per digest for seconds in the
    webhook, and signature results per digest in front of policy-controller.
 
-Phase 5 adds metrics and a load test so these become measurements rather
-than predictions.
+Phase 5 adds metrics (above) and a load test, so these become
+measurements rather than predictions.

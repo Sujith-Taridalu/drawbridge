@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/Sujith-Taridalu/drawbridge/internal/metrics"
 	"github.com/Sujith-Taridalu/drawbridge/internal/policy"
 	"github.com/Sujith-Taridalu/drawbridge/internal/store"
 )
@@ -44,6 +45,10 @@ type Config struct {
 	Logger       *slog.Logger // structured logs
 	Now          func() time.Time
 	Policy       policy.Policy // the gate's numbers; the zero value means policy.Default
+	// Metrics is where the server's metrics go, and what GET /metrics
+	// serves; the caller adds its own (database pool, certificate expiry).
+	// Nil means a registry of the server's own.
+	Metrics *metrics.Registry
 }
 
 // Server wires the routes to the store.
@@ -55,6 +60,8 @@ type Server struct {
 	log        *slog.Logger
 	now        func() time.Time
 	policy     policy.Policy
+	registry   *metrics.Registry
+	metrics    *apiMetrics
 }
 
 // New validates the configuration and builds a Server. It refuses to start
@@ -79,8 +86,12 @@ func New(st Store, cfg Config) (*Server, error) {
 	if err := cfg.Policy.Validate(); err != nil {
 		return nil, err
 	}
+	if cfg.Metrics == nil {
+		cfg.Metrics = metrics.NewRegistry()
+	}
 	return &Server{store: st, peers: cfg.Peers, identities: cfg.Identities, maxBody: cfg.MaxBodyBytes,
-		log: cfg.Logger, now: cfg.Now, policy: cfg.Policy}, nil
+		log: cfg.Logger, now: cfg.Now, policy: cfg.Policy,
+		registry: cfg.Metrics, metrics: newAPIMetrics(cfg.Metrics)}, nil
 }
 
 // Handler returns the full HTTP handler: routes wrapped in middleware.
@@ -90,9 +101,9 @@ func (s *Server) Handler() http.Handler {
 		mux.Handle(rt.pattern, s.authorize(rt))
 	}
 	// Outermost first: a request ID is assigned, the caller is
-	// authenticated, the request is logged with both, then panics are
-	// caught, then the route checks the caller's roles and runs.
-	return s.withRequestID(s.withAuthentication(s.withLogging(s.withRecovery(mux))))
+	// authenticated, the request is counted, logged with both, then panics
+	// are caught, then the route checks the caller's roles and runs.
+	return s.withRequestID(s.withAuthentication(s.withMetrics(s.withLogging(s.withRecovery(mux)))))
 }
 
 // writeJSON sends v as a JSON response.

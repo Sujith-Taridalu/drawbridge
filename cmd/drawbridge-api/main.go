@@ -27,6 +27,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -39,6 +40,7 @@ import (
 	"time"
 
 	"github.com/Sujith-Taridalu/drawbridge/internal/api"
+	"github.com/Sujith-Taridalu/drawbridge/internal/metrics"
 	"github.com/Sujith-Taridalu/drawbridge/internal/mtls"
 	"github.com/Sujith-Taridalu/drawbridge/internal/policy"
 	"github.com/Sujith-Taridalu/drawbridge/internal/store"
@@ -110,12 +112,16 @@ func run(log *slog.Logger) error {
 
 	id.Watch(ctx, reloadEvery, log)
 
+	reg := metrics.NewRegistry()
+	registerProcessMetrics(reg, st.DB(), id)
+
 	srv, err := api.New(st, api.Config{
 		Peers:        id,
 		Identities:   ids,
 		MaxBodyBytes: maxBodyMB << 20,
 		Logger:       log,
 		Policy:       pol,
+		Metrics:      reg,
 	})
 	if err != nil {
 		return err
@@ -159,6 +165,24 @@ func run(log *slog.Logger) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	return httpSrv.Shutdown(shutdownCtx)
+}
+
+// registerProcessMetrics adds what is kept outside the API package: the
+// database pool, which shows whether requests are queueing for a
+// connection, and when this process's certificate expires, which shows
+// rotation has stopped long before callers start being refused.
+func registerProcessMetrics(reg *metrics.Registry, db *sql.DB, id *mtls.Source) {
+	reg.GaugeFunc("drawbridge_db_connections_open", "Open database connections, idle or in use.",
+		func() float64 { return float64(db.Stats().OpenConnections) })
+	reg.GaugeFunc("drawbridge_db_connections_in_use", "Database connections in use.",
+		func() float64 { return float64(db.Stats().InUse) })
+	reg.GaugeFunc("drawbridge_db_connections_max", "The pool's limit on open connections.",
+		func() float64 { return float64(db.Stats().MaxOpenConnections) })
+	reg.CounterFunc("drawbridge_db_waits_total", "Times a request waited for a free database connection.",
+		func() float64 { return float64(db.Stats().WaitCount) })
+	reg.CounterFunc("drawbridge_db_wait_seconds_total", "Total time requests waited for a free database connection.",
+		func() float64 { return db.Stats().WaitDuration.Seconds() })
+	metrics.RegisterProcess(reg, id.Certificate)
 }
 
 // reloadEvery is how often the SVID files are checked for a new

@@ -64,9 +64,9 @@ spec:
       ports:
         - {protocol: TCP, port: 5432}
 ---
-# The API takes connections only from the webhook (operators reach it with
-# kubectl port-forward, which NetworkPolicy does not see) and talks only
-# to Postgres. It needs no internet: the CLI fetches the threat feeds.
+# The API takes connections only from the webhook and from Prometheus in
+# the monitoring namespace (operators reach it with kubectl port-forward,
+# which NetworkPolicy does not see), and talks only to Postgres. It needs no internet: the CLI fetches the threat feeds.
 # This policy keys on a label anyone who can create pods here can copy;
 # the API's mutual TLS is what decides who the caller is.
 apiVersion: networking.k8s.io/v1
@@ -82,6 +82,11 @@ spec:
     - from:
         - podSelector:
             matchLabels: {app: drawbridge-webhook}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: prometheus}
       ports:
         - {protocol: TCP, port: 8443}
   egress:
@@ -92,8 +97,9 @@ spec:
         - {protocol: TCP, port: 5432}
 ---
 # The webhook is called by the kube-apiserver, whose address a pod
-# selector cannot name, so its port is open to the cluster network. It
-# talks only to the API.
+# selector cannot name, so its admission port is open to the cluster
+# network. Its metrics port is open only to Prometheus. It talks only to
+# the API.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -106,6 +112,14 @@ spec:
   ingress:
     - ports:
         - {protocol: TCP, port: 8443}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: prometheus}
+      ports:
+        - {protocol: TCP, port: 9443}
   egress:
     - to:
         - podSelector:
@@ -326,6 +340,19 @@ spec:
   ports:
     - {name: https, port: 443, targetPort: 8443}
 ---
+# The webhook replicas' metrics, one address per pod (headless), for a
+# scraper that discovers them. The name is also the DNS name in the
+# webhook's SVID (deploy/kind/spire-identities.yaml), which is what a
+# scraper checks: Prometheus verifies names, not SPIFFE IDs.
+apiVersion: v1
+kind: Service
+metadata: {name: drawbridge-webhook-metrics, namespace: drawbridge-system}
+spec:
+  clusterIP: None
+  selector: {app: drawbridge-webhook}
+  ports:
+    - {name: metrics, port: 9443, targetPort: 9443}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: drawbridge-webhook, namespace: drawbridge-system}
@@ -392,8 +419,11 @@ spec:
             - {name: DRAWBRIDGE_TRUST_DOMAIN, value: drawbridge.internal}
             # scripts/gate-mode.sh changes this, with a reason.
             - {name: DRAWBRIDGE_WEBHOOK_MODE, value: enforce}
+            # Who may read the metrics port, which speaks mutual TLS.
+            - {name: DRAWBRIDGE_METRICS_CLIENTS, value: "spiffe://drawbridge.internal/ns/monitoring/sa/prometheus"}
           ports:
             - containerPort: 8443
+            - {name: metrics, containerPort: 9443}
           readinessProbe:
             httpGet: {path: /healthz, port: 8443, scheme: HTTPS}
             periodSeconds: 5

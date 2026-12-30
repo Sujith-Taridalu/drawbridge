@@ -12,6 +12,7 @@ __pycache__/
 # Local secrets and scanner output: never commit these
 .env
 .dev-pki/
+.prometheus/
 .DS_Store
 *.nessus
 !samples/*.nessus

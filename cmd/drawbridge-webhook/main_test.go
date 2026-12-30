@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Sujith-Taridalu/drawbridge/internal/metrics"
 	"github.com/Sujith-Taridalu/drawbridge/internal/mtls"
 	"github.com/Sujith-Taridalu/drawbridge/internal/mtls/mtlstest"
 )
@@ -70,12 +71,43 @@ const (
 	trustDomain = "test.drawbridge.internal"
 	apiID       = "spiffe://" + trustDomain + "/api"
 	webhookID   = "spiffe://" + trustDomain + "/webhook"
+	scraperID   = "spiffe://" + trustDomain + "/prometheus"
 )
+
+// source loads an identity for id from ca.
+func source(t *testing.T, ca *mtlstest.CA, id string) *mtls.Source {
+	t.Helper()
+	cert, key, bundle := mtlstest.Write(t, t.TempDir(), ca.Issue(t, id, mtlstest.Options{}), ca)
+	s, err := mtls.NewSource(mtls.Files{Cert: cert, Key: key, Bundle: bundle}, trustDomain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestMetricsServer(t *testing.T) {
+	id := source(t, mtlstest.NewCA(t, "test CA"), webhookID)
+	t.Setenv("DRAWBRIDGE_METRICS_CLIENTS", "")
+	if srv, err := metricsServer(id, metrics.NewRegistry()); srv != nil || err != nil {
+		t.Errorf("unset: %v, %v; want no listener and no error", srv, err)
+	}
+	t.Setenv("DRAWBRIDGE_METRICS_CLIENTS", "spiffe://elsewhere.internal/prometheus")
+	if _, err := metricsServer(id, metrics.NewRegistry()); err == nil || !strings.Contains(err.Error(), "not in trust domain") {
+		t.Errorf("another trust domain: err = %v", err)
+	}
+	t.Setenv("DRAWBRIDGE_METRICS_CLIENTS", scraperID)
+	t.Setenv("DRAWBRIDGE_METRICS_ADDR", "")
+	srv, err := metricsServer(id, metrics.NewRegistry())
+	if err != nil || srv.Addr != ":9443" || srv.TLSConfig == nil || srv.ReadHeaderTimeout == 0 {
+		t.Errorf("listed scraper: %+v, %v", srv, err)
+	}
+}
 
 // setIdentity gives the webhook an SVID from ca, through the environment.
 func setIdentity(t *testing.T, ca *mtlstest.CA) {
 	t.Helper()
-	cert, key, bundle := mtlstest.Write(t, t.TempDir(), ca.Issue(t, webhookID, mtlstest.Options{}), ca)
+	// The DNS name is what a scraper of the metrics port checks.
+	cert, key, bundle := mtlstest.Write(t, t.TempDir(), ca.Issue(t, webhookID, mtlstest.Options{DNS: []string{"localhost"}}), ca)
 	t.Setenv("DRAWBRIDGE_SVID_CERT", cert)
 	t.Setenv("DRAWBRIDGE_SVID_KEY", key)
 	t.Setenv("DRAWBRIDGE_SVID_BUNDLE", bundle)
@@ -149,6 +181,9 @@ func TestRunServesAdmissionOverTLS(t *testing.T) {
 	t.Setenv("DRAWBRIDGE_WEBHOOK_ADDR", addr)
 	t.Setenv("DRAWBRIDGE_TLS_CERT", filepath.Join(dir, "tls.crt"))
 	t.Setenv("DRAWBRIDGE_TLS_KEY", filepath.Join(dir, "tls.key"))
+	metricsAddr := freePort(t)
+	t.Setenv("DRAWBRIDGE_METRICS_ADDR", metricsAddr)
+	t.Setenv("DRAWBRIDGE_METRICS_CLIENTS", scraperID)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -185,6 +220,36 @@ func TestRunServesAdmissionOverTLS(t *testing.T) {
 	resp.Body.Close()
 	if out.Response.UID != "u1" || !out.Response.Allowed || caller != webhookID {
 		t.Errorf("admission response = %+v, API saw caller %q", out, caller)
+	}
+
+	// The metrics port: mutual TLS, and only the listed scraper.
+	scraper := source(t, ca, scraperID)
+	metricsURL := "https://" + strings.Replace(metricsAddr, "127.0.0.1", "localhost", 1) + "/metrics"
+	resp, err = scraper.HTTPClient("localhost", webhookID, 2*time.Second).Get(metricsURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	for _, want := range []string{
+		`drawbridge_webhook_admissions_total{decision="allow",mode="enforce"} 1`,
+		`drawbridge_webhook_verdict_requests_total{result="ok"} 1`,
+		"drawbridge_svid_expiry_timestamp_seconds ",
+	} {
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), want) {
+			t.Errorf("metrics as the scraper: %d, missing %q in:\n%s", resp.StatusCode, want, body)
+		}
+	}
+	resp, err = apiIdentity.HTTPClient("localhost", webhookID, 2*time.Second).Get(metricsURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("metrics as an identity not on the list: %d, want 403", resp.StatusCode)
+	}
+	if _, err := client.Get(metricsURL); err == nil {
+		t.Error("the metrics port served a client with no certificate")
 	}
 
 	// The API server speaks TLS 1.3; anything older is refused.

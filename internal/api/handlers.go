@@ -52,6 +52,7 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 //	POST /v1/scans?source=trivy            body: the report as the scanner wrote it
 //	Idempotency-Key: <ci run id>           optional; makes retries safe
 func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	q := r.URL.Query()
 	source := q.Get("source")
 	parse, ok := parser.For(source)
@@ -108,6 +109,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	in.UploadedBy = Caller(r.Context())
 
 	sum, err := s.store.IngestScan(r.Context(), in)
+	s.observeIngest(start, len(in.Findings), err)
 	if err != nil {
 		s.internalError(w, r, err)
 		return
