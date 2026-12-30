@@ -32,9 +32,10 @@ webhooks:
         resources: [pods, pods/ephemeralcontainers]
         scope: Namespaced
     # Not the control plane, not the gate's own namespaces (or it could
-    # never restart), and not the signature checker's.
+    # never restart), not the signature checker's, and not SPIRE's (the
+    # gate's identities come from it).
     namespaceSelector:
       matchExpressions:
         - key: kubernetes.io/metadata.name
           operator: NotIn
-          values: [kube-system, kube-public, kube-node-lease, local-path-storage, cosign-system, drawbridge-system]
+          values: [kube-system, kube-public, kube-node-lease, local-path-storage, cosign-system, spire-mgmt, drawbridge-system]

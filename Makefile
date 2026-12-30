@@ -61,7 +61,7 @@ gate-down: ## Delete the local deploy gate cluster and everything in it
 	kind delete cluster --name drawbridge
 
 gate-waivers: ## Load policy/waivers.json into the cluster's Drawbridge
-	scripts/gate-api.sh waivers-load policy/waivers.json
+	scripts/gate-api.sh waivers-load --commit "$$(scripts/waiver-commit.sh policy/waivers.json)" policy/waivers.json
 
 gate-rescan: ## Rescan every image running in the cluster
 	scripts/rescan.sh
