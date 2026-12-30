@@ -19,6 +19,16 @@
       "id": "spiffe://dev.drawbridge.internal/operator",
       "roles": ["reader", "uploader", "prioritizer", "waiver-loader"],
       "why": "Local development, make run and scripts/demo.sh, with throwaway certificates from scripts/dev-pki.sh."
+    },
+    {
+      "id": "spiffe://drawbridge.internal/ns/monitoring/sa/prometheus",
+      "roles": ["metrics"],
+      "why": "Prometheus in the monitoring namespace, scraping the API's /metrics: counts and timings, never findings, images or callers, and nothing else. The webhook's metrics port lets it in through DRAWBRIDGE_METRICS_CLIENTS, not through this file."
+    },
+    {
+      "id": "spiffe://dev.drawbridge.internal/prometheus",
+      "roles": ["metrics"],
+      "why": "Local development: make prometheus scrapes make run's API with a certificate from scripts/dev-pki.sh."
     }
   ]
 }

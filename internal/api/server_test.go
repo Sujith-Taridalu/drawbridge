@@ -245,6 +245,7 @@ var wantAccess = map[string][]Role{
 	"POST /v1/waivers":             {RoleWaiverAdmin},
 	"POST /v1/waivers/{id}/revoke": {RoleWaiverAdmin},
 	"PUT /v1/waivers/file":         {RoleWaiverLoader},
+	"GET /metrics":                 {RoleMetrics},
 }
 
 func TestRouteAccess(t *testing.T) {

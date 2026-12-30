@@ -1,6 +1,7 @@
 package main
 
 import (
+	"database/sql"
 	"io"
 	"log/slog"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Sujith-Taridalu/drawbridge/internal/metrics"
 	"github.com/Sujith-Taridalu/drawbridge/internal/mtls"
 	"github.com/Sujith-Taridalu/drawbridge/internal/mtls/mtlstest"
 )
@@ -157,6 +159,33 @@ func TestRunRefusesBadConfiguration(t *testing.T) {
 		t.Setenv(c.key, c.value)
 		if err := run(slog.New(slog.NewTextHandler(io.Discard, nil))); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: err = %v, want %q", name, err, c.want)
+		}
+	}
+}
+
+// The pool's numbers are read when scraped. sql.Open does not connect, so
+// this needs no database.
+func TestRegisterProcessMetrics(t *testing.T) {
+	db, err := sql.Open("postgres", "postgres://nobody@127.0.0.1:1/none?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(7)
+	ca := mtlstest.NewCA(t, "test CA")
+	reg := metrics.NewRegistry()
+	registerProcessMetrics(reg, db, source(t, ca.Issue(t, apiID, mtlstest.Options{}), ca))
+	var b strings.Builder
+	if _, err := reg.WriteTo(&b); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"drawbridge_db_connections_max 7\n", "drawbridge_db_connections_open 0\n", "drawbridge_db_connections_in_use 0\n",
+		"# TYPE drawbridge_db_waits_total counter\ndrawbridge_db_waits_total 0\n", "drawbridge_db_wait_seconds_total 0\n",
+		"drawbridge_svid_expiry_timestamp_seconds ",
+	} {
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("missing %q in:\n%s", want, b.String())
 		}
 	}
 }
