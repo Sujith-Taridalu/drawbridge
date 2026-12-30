@@ -139,7 +139,11 @@ class Client:
                            context=ctx, timeout=self._timeout)
         try:
             # http.client never follows redirects, so a 3xx is just an answer.
-            conn.request(method, target, body=data, headers={**headers, "Connection": "close"})
+            # No "Connection: close": with it, Go's server skips reading
+            # the rest of a body it refused unread and resets the
+            # connection, which kills a kubectl port-forward. The
+            # connection is closed below either way.
+            conn.request(method, target, body=data, headers=headers)
             resp = conn.getresponse()
             body = resp.read(_MAX_RESPONSE + 1)
             if len(body) > _MAX_RESPONSE:

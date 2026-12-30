@@ -66,6 +66,7 @@ class _FakeAPI(BaseHTTPRequestHandler):
         caller, serial = peer(self)
         type(self).seen.append({"path": self.path, "caller": caller, "serial": serial,
                                 "authorization": self.headers.get("Authorization"),
+                                "connection_header": self.headers.get("Connection"),
                                 "connection": id(self.connection)})
 
     def do_GET(self):
@@ -193,6 +194,14 @@ def test_upload_declares_the_manifest_digest(api):
     api.upload_scan("trivy", b"{}", scanners="vuln", asset="ghcr.io/acme/web", digest=digest)
     query = dict(urllib.parse.parse_qsl(_FakeAPI.seen[-1]["path"].split("?", 1)[1]))
     assert query["digest"] == digest
+
+
+def test_does_not_ask_the_server_to_close(api):
+    # With "Connection: close", Go's server does not read the rest of a body
+    # it refused, and resets the connection; that kills a kubectl
+    # port-forward (DESIGN.md, "A refusal must not reset the connection").
+    api.upload_scan("nessus", b"<x/>")
+    assert _FakeAPI.seen[-1]["connection_header"] is None
 
 
 def test_upload_omits_unset_scanners(api):
