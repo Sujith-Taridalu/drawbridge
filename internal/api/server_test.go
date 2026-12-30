@@ -239,7 +239,7 @@ var wantAccess = map[string][]Role{
 	"GET /v1/findings/{id}":        {RoleReader},
 	"POST /v1/enrichments":         {RolePrioritizer},
 	"GET /v1/summary":              {RoleReader},
-	"POST /v1/verdicts":            {RoleGate},
+	"POST /v1/verdicts":            {RoleGate, RoleReader},
 	"GET /v1/verdict":              {RoleReader},
 	"GET /v1/waivers":              {RoleReader},
 	"POST /v1/waivers":             {RoleWaiverAdmin},

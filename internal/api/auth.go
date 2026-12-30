@@ -21,7 +21,7 @@ const (
 	RoleReader       Role = "reader"        // read findings, summaries, verdicts, waivers, scans
 	RoleUploader     Role = "uploader"      // upload scans
 	RolePrioritizer  Role = "prioritizer"   // score findings with EPSS and KEV
-	RoleGate         Role = "gate"          // ask for deploy verdicts (the webhook)
+	RoleGate         Role = "gate"          // ask for deploy verdicts, and nothing else (the webhook)
 	RoleWaiverLoader Role = "waiver-loader" // load policy/waivers.json
 	RoleWaiverAdmin  Role = "waiver-admin"  // ad-hoc waivers, which skip review
 )
@@ -160,8 +160,10 @@ func (s *Server) routes() []route {
 		{pattern: "GET /v1/summary", roles: []Role{RoleReader}, handle: s.handleSummary},
 
 		// The gate: verdicts for image digests (deploy) and for everything
-		// open (CI), and the waivers both honor.
-		{pattern: "POST /v1/verdicts", roles: []Role{RoleGate}, handle: s.handleVerdicts},
+		// open (CI), and the waivers both honor. POST /v1/verdicts only
+		// reads, so readers may ask too; the webhook holds gate alone, so
+		// it can read nothing else.
+		{pattern: "POST /v1/verdicts", roles: []Role{RoleGate, RoleReader}, handle: s.handleVerdicts},
 		{pattern: "GET /v1/verdict", roles: []Role{RoleReader}, handle: s.handleVerdict},
 		{pattern: "GET /v1/waivers", roles: []Role{RoleReader}, handle: s.handleListWaivers},
 		{pattern: "POST /v1/waivers", roles: []Role{RoleWaiverAdmin}, handle: s.handleCreateWaiver},
