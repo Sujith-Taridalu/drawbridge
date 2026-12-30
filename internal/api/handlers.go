@@ -105,6 +105,8 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	in.IdempotencyKey = key
 	in.PayloadSHA256 = hex.EncodeToString(hasher.Sum(nil))
 	in.ReceivedAt = s.now().UTC()
+	in.UploadedBy = Caller(r.Context())
+	in.UploadedBy = Caller(r.Context())
 
 	sum, err := s.store.IngestScan(r.Context(), in)
 	if err != nil {
@@ -297,6 +299,26 @@ func (s *Server) currentSince(r *http.Request) (*time.Time, error) {
 	default:
 		return nil, errors.New("stale must be include, or absent")
 	}
+}
+
+// handleGetScan serves GET /v1/scans/{id}: what one upload changed and who
+// uploaded it.
+func (s *Server) handleGetScan(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		s.writeError(w, http.StatusBadRequest, "scan id must be a positive integer")
+		return
+	}
+	sum, err := s.store.GetScan(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		s.writeError(w, http.StatusNotFound, "no such scan")
+		return
+	}
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, sum)
 }
 
 // handleGetFinding serves GET /v1/findings/{id}.

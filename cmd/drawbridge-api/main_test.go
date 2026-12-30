@@ -1,24 +1,54 @@
 package main
 
 import (
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/Sujith-Taridalu/drawbridge/internal/mtls"
+	"github.com/Sujith-Taridalu/drawbridge/internal/mtls/mtlstest"
 )
 
-// serveOnLoopback starts a server on 127.0.0.1 that answers /healthz with
-// the given status, and returns its port.
-func serveOnLoopback(t *testing.T, status int) string {
+const (
+	td    = "test.drawbridge.internal"
+	apiID = "spiffe://" + td + "/api"
+)
+
+// source writes leaf (trusting ca) to a new directory and loads it.
+func source(t *testing.T, leaf mtlstest.Leaf, ca *mtlstest.CA) *mtls.Source {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	cert, key, bundle := mtlstest.Write(t, t.TempDir(), leaf, ca)
+	s, err := mtls.NewSource(mtls.Files{Cert: cert, Key: key, Bundle: bundle}, td)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// serveOnLoopback starts a server on 127.0.0.1 that answers /healthz with
+// status, over mutual TLS as id (or plain HTTP if id is nil), and returns
+// its port.
+func serveOnLoopback(t *testing.T, id *mtls.Source, status int) string {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/healthz" {
 			http.NotFound(w, r)
 			return
 		}
 		w.WriteHeader(status)
 	}))
+	if id != nil {
+		srv.TLS = id.ServerConfig()
+		srv.StartTLS()
+	} else {
+		srv.Start()
+	}
 	t.Cleanup(srv.Close)
 	_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
 	if err != nil {
@@ -28,19 +58,27 @@ func serveOnLoopback(t *testing.T, status int) string {
 }
 
 func TestHealthcheck(t *testing.T) {
-	port := serveOnLoopback(t, http.StatusOK)
+	ca := mtlstest.NewCA(t, "test CA")
+	id := source(t, ca.Issue(t, apiID, mtlstest.Options{DNS: []string{"localhost"}}), ca)
+	port := serveOnLoopback(t, id, http.StatusOK)
 
 	// A server bound to every interface is checked on loopback, as is one
 	// bound to loopback itself.
 	for _, addr := range []string{"0.0.0.0:" + port, ":" + port, "127.0.0.1:" + port} {
-		if err := healthcheck(addr, time.Second); err != nil {
+		if err := healthcheck(addr, id, time.Second); err != nil {
 			t.Errorf("healthcheck(%q) = %v, want nil", addr, err)
 		}
 	}
 }
 
 func TestHealthcheckFails(t *testing.T) {
-	sick := serveOnLoopback(t, http.StatusServiceUnavailable)
+	ca := mtlstest.NewCA(t, "test CA")
+	id := source(t, ca.Issue(t, apiID, mtlstest.Options{DNS: []string{"localhost"}}), ca)
+	sick := serveOnLoopback(t, id, http.StatusServiceUnavailable)
+	plain := serveOnLoopback(t, nil, http.StatusOK)
+	// A server with another identity, from the same CA.
+	other := serveOnLoopback(t, source(t, ca.Issue(t, "spiffe://"+td+"/impostor",
+		mtlstest.Options{DNS: []string{"localhost"}}), ca), http.StatusOK)
 
 	// A port nothing listens on: take one, then release it.
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -51,13 +89,52 @@ func TestHealthcheckFails(t *testing.T) {
 	l.Close()
 
 	for name, addr := range map[string]string{
-		"not 200":     "127.0.0.1:" + sick,
-		"nothing up":  "127.0.0.1:" + closed,
-		"no port":     "127.0.0.1",
-		"not an addr": "nonsense",
+		"not 200":        "127.0.0.1:" + sick,
+		"plain HTTP":     "127.0.0.1:" + plain,
+		"wrong identity": "127.0.0.1:" + other,
+		"nothing up":     "127.0.0.1:" + closed,
+		"no port":        "127.0.0.1",
+		"not an addr":    "nonsense",
 	} {
-		if err := healthcheck(addr, time.Second); err == nil {
+		if err := healthcheck(addr, id, time.Second); err == nil {
 			t.Errorf("%s: healthcheck(%q) = nil, want an error", name, addr)
+		}
+	}
+
+	// Without a DNS name there is nothing to check the server's name by.
+	noDNS := source(t, ca.Issue(t, apiID, mtlstest.Options{}), ca)
+	if err := healthcheck("127.0.0.1:"+sick, noDNS, time.Second); err == nil || !strings.Contains(err.Error(), "DNS name") {
+		t.Errorf("no DNS SAN: err = %v", err)
+	}
+}
+
+// The server refuses a configuration it cannot trust before touching the
+// database.
+func TestRunRefusesBadConfiguration(t *testing.T) {
+	ca := mtlstest.NewCA(t, "test CA")
+	dir := t.TempDir()
+	cert, key, bundle := mtlstest.Write(t, dir, ca.Issue(t, apiID, mtlstest.Options{DNS: []string{"localhost"}}), ca)
+	good := map[string]string{
+		"DRAWBRIDGE_DATABASE_URL": "postgres://unused.invalid/db",
+		"DRAWBRIDGE_SVID_CERT":    cert, "DRAWBRIDGE_SVID_KEY": key, "DRAWBRIDGE_SVID_BUNDLE": bundle,
+		"DRAWBRIDGE_TRUST_DOMAIN": td,
+		"DRAWBRIDGE_IDENTITIES":   filepath.Join("..", "..", "policy", "identities.json"),
+		"DRAWBRIDGE_API_TOKEN":    "",
+	}
+	for name, c := range map[string]struct{ key, value, want string }{
+		"a token is set":      {"DRAWBRIDGE_API_TOKEN", strings.Repeat("t", 40), "no longer accepts tokens"},
+		"no certificate":      {"DRAWBRIDGE_SVID_CERT", "", "must all be set"},
+		"no trust domain":     {"DRAWBRIDGE_TRUST_DOMAIN", "", "DRAWBRIDGE_TRUST_DOMAIN"},
+		"other trust domain":  {"DRAWBRIDGE_TRUST_DOMAIN", "other.internal", "not in trust domain"},
+		"no identities file":  {"DRAWBRIDGE_IDENTITIES", "", "DRAWBRIDGE_IDENTITIES"},
+		"bad identities file": {"DRAWBRIDGE_IDENTITIES", cert, "identities file"},
+	} {
+		for k, v := range good {
+			t.Setenv(k, v)
+		}
+		t.Setenv(c.key, c.value)
+		if err := run(slog.New(slog.NewTextHandler(io.Discard, nil))); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: err = %v, want %q", name, err, c.want)
 		}
 	}
 }
