@@ -152,6 +152,16 @@ Decisions and trade-offs: [docs/DESIGN.md](docs/DESIGN.md), "Zero Trust".
 Decisions and trade-offs: [docs/DESIGN.md](docs/DESIGN.md), "Metrics and
 service level objectives".
 
+- **Load test.** `make loadtest` drives a fresh API with 200,000
+  findings through uploads, listings and verdicts;
+  [docs/LOADTEST.md](docs/LOADTEST.md) records the machine, the method and
+  the figures before and after three fixes: ingest batched 1,000 findings
+  to a statement (a 10,000-finding scan went from 9 s, past its
+  objective, to 0.5 s), image verdicts that list ten findings and count
+  the rest (a large pod's answer no longer exceeds what the webhook
+  reads), and no JIT compilation in the API's database sessions (the
+  default listing's p99 from 701 to 232 ms at 200,000 findings).
+
 ### Verify an image
 
 ```sh
@@ -301,6 +311,7 @@ make test               # Go unit tests and Python tests; no database needed
 make test-integration   # also runs the SQL against a real Postgres
 make e2e-kind           # the deploy gate on a throwaway kind cluster
 make prom-check         # Prometheus config and alert rules, with their unit tests
+make loadtest           # load test a fresh API (needs make db and vegeta; about 10 min)
 ```
 
 The store tests run against a real database on purpose: the interesting
@@ -323,10 +334,10 @@ cmd/drawbridge-webhook/ the webhook binary: TLS, configuration, shutdown
 deploy/kind/            the kind cluster, Drawbridge manifests, policies
 deploy/prometheus/      alert rules for the objectives, their tests, a local config
 policy/                 waivers.json (accepted risks) and identities.json (who may call what)
-scripts/                demo, dev-pki, gate-up, gate-api, gate-mode, imports, the kind e2e test
+scripts/                demo, dev-pki, gate-up, gate-api, gate-mode, imports, the kind e2e test, the load test
 python/drawbridge/      CLI, API client, threat feeds, risk scoring
 samples/                example scanner reports and feed snapshots
-docs/                   design document, code walkthrough, demo script, interview questions
+docs/                   design document, code walkthrough, demo script, load test, interview questions
 .github/                CI workflow and Dependabot configuration
 Dockerfile              the image (API and webhook binaries)
 sonar-project.properties  SonarQube Cloud analysis settings
@@ -371,6 +382,10 @@ sonar-project.properties  SonarQube Cloud analysis settings
   (exit 2) and the run has to be retried.
 - No Prometheus runs in the kind cluster yet; the e2e test scrapes as
   Prometheus's identity through port-forwards.
+- One API replica answered 40 to 50 verdicts a second for pods of 64
+  images with 300 findings each on a laptop (docs/LOADTEST.md); past that,
+  requests time out rather than being refused. Pods of one image ran at
+  400 a second with p99 under 11 ms.
 - A Windows path such as `C:\src\app` in a Trivy filesystem report is
   treated as relative and needs `--asset`.
 
@@ -389,8 +404,8 @@ sonar-project.properties  SonarQube Cloud analysis settings
    Next: GitHub OIDC for CI calling a long-lived
    Drawbridge, and scans attested by CI so an uploader cannot vouch for
    an image alone.
-5. **Hardening** (in progress): metrics and service level objectives
-   (done); next a load test and fixes, short-lived database credentials, a
+5. **Hardening** (in progress): metrics and service level objectives, and
+   a load test with its fixes (done); next short-lived database credentials, a
    tamper-evident audit log, rate and concurrency limits, a verdict cache
    with two API replicas, and Drawbridge knowing which digests are
    running. Later: rotating the webhook's serving certificate without a

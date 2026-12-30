@@ -119,7 +119,8 @@ transaction.
    return the original result.
 4. **Lock each asset** the scan covers, in sorted order.
 5. **Load prior state** for all fingerprints in one query.
-6. **Upsert each finding** and record a sighting for this scanner.
+6. **Upsert each finding** and record a sighting for this scanner, 1,000
+   findings to a statement.
 7. **Resolve.** For each covered asset, delete this scanner's sightings
    of the covered kinds that this scan did not refresh, then mark findings
    of those kinds with no sightings left as resolved.
@@ -1010,6 +1011,51 @@ from buckets is interpolated, and a p99 above 300 ms for five minutes
 says nothing about how much of the month's budget is gone. Counting the
 requests over 300 ms is exact, because 0.3 is a bucket bound.
 
+### Load test: what it changed (phase 5)
+
+The load test (docs/LOADTEST.md) turned section 7's predictions into
+numbers and found three things worth fixing. The harness is a Python
+script that drives the API as a client (the CLI for uploads, vegeta for
+verdicts and listings), so it needs nothing the project does not already
+use; vegeta is a tool on the developer's machine, not a dependency.
+
+**Batched ingest.** Findings go to Postgres 1,000 at a time, as one JSON
+parameter that `jsonb_to_recordset` turns into rows, and one statement
+upserts them and records their sightings. Rejected: `unnest` over
+fourteen parallel arrays (fourteen `pq.Array` parameters that must stay
+aligned, and a nullable score that needs its own array type); `COPY`
+into a temporary table (fastest, but more statements, a table per
+transaction and the driver's copy protocol to explain); one multi-row
+`VALUES` list (SQL text built per batch, and Postgres allows at most
+65,535 parameters). The values are still parameters, never SQL text. A
+batch cannot upsert the same finding twice (Postgres refuses "ON CONFLICT
+DO UPDATE command cannot affect row a second time"), so `IngestScan`
+refuses a scan with a duplicate fingerprint; the API merges duplicates
+before that, so it is a bug check. Past a few hundred rows a bigger batch
+saved little; 1,000 keeps one parameter to a few megabytes.
+
+**Image verdicts list a few findings and count them all.** Each verdict
+in `POST /v1/verdicts` lists at most 10 violations and 10 waived
+findings, and carries `violation_count` and `waived_count`. The
+decision and its reasons are computed from everything, as before.
+Rejected: raising the webhook's 4 MiB read limit (the answer grows with
+the findings, so any limit is crossed by some pod: 17 MB for 64 images
+of 200 findings with long fields); listing nothing (people reading
+`drawbridge verdict` should see which waivers are being used, and the
+first few are enough to act on). CI's gate (`GET /v1/verdict`) still
+lists everything: it judges one run and prints the table.
+
+**No JIT in the API's sessions.** The API sends `jit=off` in each
+connection's startup message (`pq.NewConfig`, then the `Runtime` map).
+Postgres compiled the default listing's count on every request, and spent
+longer compiling than running it. Rejected: `ALTER DATABASE` or
+`ALTER ROLE ... SET jit = off` in a migration (needs ownership, does not
+reach connections opened before it, and makes behaviour depend on which
+database the API was pointed at); raising `jit_above_cost` (some
+bigger table crosses it again); `postgresql.conf` (not ours to change on
+a managed database). JIT helps long analytical queries, which this
+service does not run.
+
 ### Accepted risks
 
 Findings the owner has reviewed and accepted rather than fixed. Each has
@@ -1102,21 +1148,24 @@ webhooks and the API behind them on the other.
 | Series explosion through metrics labels | Label values come from code (route patterns, status codes, fixed words), never from requests; at most 500 series per metric, the rest under `overflow` | |
 | Impostor feeds the scraper false metrics | Prometheus checks the server's chain against the SPIRE bundle and its DNS name | It cannot check a SPIFFE ID, so a workload SPIRE registers with the API's or the webhook's DNS name can pose as either to the scraper and hide an alert. Registrations need cluster-admin. |
 | Test-only certificate code ships in a binary | `mtlstest` is not a `_test.go` file, so Go would let a binary import it; `TestOnlyTestsImportThisPackage` fails the test job if any non-test Go file, under any build tag, imports it | A copy of its code, rather than an import, would not be caught; review is the control for that. |
+| A large pod's verdict too big for the webhook | Each image verdict lists at most 10 violations and 10 waived findings and counts the rest; a test builds the largest request the API accepts and checks the answer fits the webhook's 4 MiB read | Found by the load test: a pod of 64 images with 300 findings each got a 4.7 MB answer, and the webhook would have denied it as "could not decide", without its reasons. |
+| Database password in a log | `store.Open` parses the URL itself and returns a fixed message when it does not parse; the parser's error, which quotes the URL, is dropped | Before, the same error came back from the first connection and was logged. |
 
 ## 7. What breaks first at scale
 
-1. **Ingest round trips.** Each finding costs two statements. A 50,000
-   finding Nessus scan is 100,000 round trips inside one transaction. Fix:
-   batch with `unnest()` arrays or `COPY` into a staging table.
-2. **Long transactions holding asset locks.** Follows from the first; the
-   same fix applies.
-3. **Listing.** Offset pagination and a correlated subquery for sources.
-   The default listing's total (`count(*)` with the current-image filter)
-   reads the whole findings table: 160 ms at 50,000 findings, against
-   12 ms without the filter. Fix: count current findings by joining the
-   current image assets (which `findings_asset_idx` serves) instead of
-   testing every row, or drop the exact total for "more pages: yes/no";
-   then keyset pagination and a join for sources.
+1. **Ingest round trips.** Measured (docs/LOADTEST.md): two statements
+   per finding made a 10,000-finding scan take 9 s, missing the ingest
+   objective every time, and a 50,000-finding scan 33 s. Fixed in phase 5
+   with one statement per 1,000 findings: 0.47 s and 2.05 s.
+2. **Long transactions holding asset locks.** Followed from the first and
+   went with it: about 2 s instead of 30 to 40 for 50,000 findings.
+3. **Listing.** At 200,000 findings the default listing takes 162 ms at
+   p50 (242 ms before JIT was turned off), the unfiltered one 81 ms, and
+   a page at offset 40,000 267 ms. Its total (`count(*)` with the
+   current-image filter) still tests every open finding. Fix: count
+   current findings by joining the current image assets (which
+   `findings_asset_idx` serves), or drop the exact total for "more
+   pages: yes/no"; then keyset pagination and a join for sources.
 4. **Enrichment.** Every open finding is re-scored each run. Fix: score
    per distinct CVE, then update findings in bulk.
 5. **A single Postgres.** The API is stateless and scales horizontally;
@@ -1128,5 +1177,12 @@ webhooks and the API behind them on the other.
    feels it first. Fix: cache verdicts per digest for seconds in the
    webhook, and signature results per digest in front of policy-controller.
 
-Phase 5 adds metrics (above) and a load test, so these become
-measurements rather than predictions.
+7. **Verdicts for large pods.** One replica answered 40 to 50 verdicts a
+   second for pods of 64 images with 300 findings each on the test
+   machine, limited by moving 19,200 rows (about 3 MB) per request from
+   the database; past that, almost every request times out instead of
+   the excess being refused. Fix: the rate and concurrency limits and the
+   verdict cache, both later in phase 5.
+
+Items 1 to 3 and 7 are measured (docs/LOADTEST.md, with the machine and
+method); the others are still predictions.

@@ -1,0 +1,847 @@
+{
+  "machine": {
+    "os": "Darwin 25.5.0 arm64",
+    "macos": "26.5.2",
+    "model": "Mac14,15",
+    "cpu": "Apple M2",
+    "cores": 8,
+    "memory_gb": 16,
+    "go": "go version go1.27.5 darwin/arm64",
+    "vegeta": "Version: 12.13.0",
+    "docker": "29.9.1 (linux/arm64)",
+    "docker_vm": "8 CPUs, 8319770624 bytes",
+    "postgres": "postgres (PostgreSQL) 16.16 (Debian 16.16-1.pgdg13+1)"
+  },
+  "ingests": [
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.361,
+      "summary": "scan 1: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.354,
+      "summary": "scan 2: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.36,
+      "summary": "scan 3: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.353,
+      "summary": "scan 4: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.355,
+      "summary": "scan 5: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.35,
+      "summary": "scan 6: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.352,
+      "summary": "scan 7: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.347,
+      "summary": "scan 8: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.35,
+      "summary": "scan 9: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.343,
+      "summary": "scan 10: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.347,
+      "summary": "scan 11: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.351,
+      "summary": "scan 12: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.344,
+      "summary": "scan 13: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.349,
+      "summary": "scan 14: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.354,
+      "summary": "scan 15: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.355,
+      "summary": "scan 16: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.351,
+      "summary": "scan 17: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.345,
+      "summary": "scan 18: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.354,
+      "summary": "scan 19: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.351,
+      "summary": "scan 20: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.346,
+      "summary": "scan 21: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.344,
+      "summary": "scan 22: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.349,
+      "summary": "scan 23: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.353,
+      "summary": "scan 24: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.349,
+      "summary": "scan 25: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.351,
+      "summary": "scan 26: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.34,
+      "summary": "scan 27: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.344,
+      "summary": "scan 28: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.344,
+      "summary": "scan 29: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.352,
+      "summary": "scan 30: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.351,
+      "summary": "scan 31: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.349,
+      "summary": "scan 32: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.354,
+      "summary": "scan 33: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.342,
+      "summary": "scan 34: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.349,
+      "summary": "scan 35: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.35,
+      "summary": "scan 36: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.355,
+      "summary": "scan 37: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.352,
+      "summary": "scan 38: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.354,
+      "summary": "scan 39: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.347,
+      "summary": "scan 40: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.347,
+      "summary": "scan 41: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.348,
+      "summary": "scan 42: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.35,
+      "summary": "scan 43: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.355,
+      "summary": "scan 44: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.352,
+      "summary": "scan 45: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.354,
+      "summary": "scan 46: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.355,
+      "summary": "scan 47: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.351,
+      "summary": "scan 48: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.353,
+      "summary": "scan 49: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.349,
+      "summary": "scan 50: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.356,
+      "summary": "scan 51: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.348,
+      "summary": "scan 52: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.358,
+      "summary": "scan 53: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.354,
+      "summary": "scan 54: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.281,
+      "summary": "scan 55: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.341,
+      "summary": "scan 56: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.355,
+      "summary": "scan 57: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.362,
+      "summary": "scan 58: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.359,
+      "summary": "scan 59: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.356,
+      "summary": "scan 60: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.35,
+      "summary": "scan 61: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.353,
+      "summary": "scan 62: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.35,
+      "summary": "scan 63: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "seed",
+      "findings": 300,
+      "seconds": 0.343,
+      "summary": "scan 64: 300 findings on 1 asset(s), covering secret, vulnerability: 300 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "10k new",
+      "findings": 10000,
+      "seconds": 8.753,
+      "summary": "scan 65: 10000 findings on 1 asset(s), covering secret, vulnerability: 10000 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "10k new",
+      "findings": 10000,
+      "seconds": 9.033,
+      "summary": "scan 66: 10000 findings on 1 asset(s), covering secret, vulnerability: 10000 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "10k new",
+      "findings": 10000,
+      "seconds": 9.032,
+      "summary": "scan 67: 10000 findings on 1 asset(s), covering secret, vulnerability: 10000 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "10k again, unchanged",
+      "findings": 10000,
+      "seconds": 9.205,
+      "summary": "scan 68: 10000 findings on 1 asset(s), covering secret, vulnerability: 0 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "10k again, unchanged",
+      "findings": 10000,
+      "seconds": 8.83,
+      "summary": "scan 69: 10000 findings on 1 asset(s), covering secret, vulnerability: 0 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "10k again, unchanged",
+      "findings": 10000,
+      "seconds": 9.097,
+      "summary": "scan 70: 10000 findings on 1 asset(s), covering secret, vulnerability: 0 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "50k new",
+      "findings": 50000,
+      "seconds": 43.38,
+      "summary": "scan 71: 50000 findings on 1 asset(s), covering secret, vulnerability: 50000 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "50k new",
+      "findings": 50000,
+      "seconds": 30.987,
+      "summary": "scan 72: 50000 findings on 1 asset(s), covering secret, vulnerability: 50000 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "50k new",
+      "findings": 50000,
+      "seconds": 32.667,
+      "summary": "scan 73: 50000 findings on 1 asset(s), covering secret, vulnerability: 50000 new, 0 reopened, 0 resolved"
+    },
+    {
+      "phase": "50k again, unchanged",
+      "findings": 50000,
+      "seconds": 38.386,
+      "summary": "scan 74: 50000 findings on 1 asset(s), covering secret, vulnerability: 0 new, 0 reopened, 0 resolved"
+    }
+  ],
+  "listings": [
+    {
+      "rate": 5,
+      "requests": 75,
+      "throughput": 5.0,
+      "success": 1,
+      "codes": {
+        "200": 75
+      },
+      "p50_ms": 73.3,
+      "p95_ms": 75.3,
+      "p99_ms": 100.5,
+      "max_ms": 108.3,
+      "at": "49,200 findings",
+      "listing": "default (current images only)"
+    },
+    {
+      "rate": 5,
+      "requests": 75,
+      "throughput": 5.1,
+      "success": 1,
+      "codes": {
+        "200": 75
+      },
+      "p50_ms": 43.6,
+      "p95_ms": 46.2,
+      "p99_ms": 54.5,
+      "max_ms": 56.9,
+      "at": "49,200 findings",
+      "listing": "every image (stale=include)"
+    },
+    {
+      "rate": 5,
+      "requests": 75,
+      "throughput": 5.0,
+      "success": 1,
+      "codes": {
+        "200": 75
+      },
+      "p50_ms": 56.0,
+      "p95_ms": 59.1,
+      "p99_ms": 66.3,
+      "max_ms": 68.5,
+      "at": "49,200 findings",
+      "listing": "critical only"
+    },
+    {
+      "rate": 5,
+      "requests": 75,
+      "throughput": 5.0,
+      "success": 1,
+      "codes": {
+        "200": 75
+      },
+      "p50_ms": 106.0,
+      "p95_ms": 113.7,
+      "p99_ms": 148.7,
+      "max_ms": 153.3,
+      "at": "49,200 findings",
+      "listing": "page at offset 40,000"
+    },
+    {
+      "rate": 5,
+      "requests": 75,
+      "throughput": 5.0,
+      "success": 1,
+      "codes": {
+        "200": 75
+      },
+      "p50_ms": 242.4,
+      "p95_ms": 284.1,
+      "p99_ms": 701.0,
+      "max_ms": 733.0,
+      "at": "199,200 findings",
+      "listing": "default (current images only)"
+    },
+    {
+      "rate": 5,
+      "requests": 75,
+      "throughput": 5.0,
+      "success": 1,
+      "codes": {
+        "200": 75
+      },
+      "p50_ms": 78.3,
+      "p95_ms": 95.5,
+      "p99_ms": 170.8,
+      "max_ms": 182.1,
+      "at": "199,200 findings",
+      "listing": "every image (stale=include)"
+    },
+    {
+      "rate": 5,
+      "requests": 75,
+      "throughput": 5.0,
+      "success": 1,
+      "codes": {
+        "200": 75
+      },
+      "p50_ms": 152.5,
+      "p95_ms": 155.8,
+      "p99_ms": 193.8,
+      "max_ms": 197.8,
+      "at": "199,200 findings",
+      "listing": "critical only"
+    },
+    {
+      "rate": 5,
+      "requests": 75,
+      "throughput": 5.0,
+      "success": 1,
+      "codes": {
+        "200": 75
+      },
+      "p50_ms": 272.1,
+      "p95_ms": 340.3,
+      "p99_ms": 532.5,
+      "max_ms": 546.3,
+      "at": "199,200 findings",
+      "listing": "page at offset 40,000"
+    }
+  ],
+  "verdicts": [
+    {
+      "rate": 50,
+      "requests": 1000,
+      "throughput": 50.0,
+      "success": 1,
+      "codes": {
+        "200": 1000
+      },
+      "p50_ms": 7.2,
+      "p95_ms": 9.2,
+      "p99_ms": 11.2,
+      "max_ms": 17.4,
+      "at": "49,200 findings",
+      "digests": 1
+    },
+    {
+      "rate": 100,
+      "requests": 2000,
+      "throughput": 100.0,
+      "success": 1,
+      "codes": {
+        "200": 2000
+      },
+      "p50_ms": 5.9,
+      "p95_ms": 7.9,
+      "p99_ms": 9.1,
+      "max_ms": 21.3,
+      "at": "49,200 findings",
+      "digests": 1
+    },
+    {
+      "rate": 200,
+      "requests": 4000,
+      "throughput": 200.0,
+      "success": 1,
+      "codes": {
+        "200": 4000
+      },
+      "p50_ms": 4.3,
+      "p95_ms": 5.3,
+      "p99_ms": 6.9,
+      "max_ms": 19.2,
+      "at": "49,200 findings",
+      "digests": 1
+    },
+    {
+      "rate": 400,
+      "requests": 8000,
+      "throughput": 399.9,
+      "success": 0.9999,
+      "codes": {
+        "0": 1,
+        "200": 7999
+      },
+      "p50_ms": 3.8,
+      "p95_ms": 6.0,
+      "p99_ms": 7.7,
+      "max_ms": 40.0,
+      "at": "49,200 findings",
+      "digests": 1
+    },
+    {
+      "rate": 50,
+      "requests": 1000,
+      "throughput": 30.2,
+      "success": 0.824,
+      "codes": {
+        "0": 176,
+        "200": 824
+      },
+      "p50_ms": 5856.3,
+      "p95_ms": 10000.9,
+      "p99_ms": 10002.1,
+      "max_ms": 10004.8,
+      "at": "49,200 findings",
+      "digests": 64
+    },
+    {
+      "rate": 100,
+      "requests": 2000,
+      "throughput": 21.6,
+      "success": 0.3195,
+      "codes": {
+        "0": 1361,
+        "200": 639
+      },
+      "p50_ms": 10000.2,
+      "p95_ms": 10001.9,
+      "p99_ms": 10004.2,
+      "max_ms": 10011.2,
+      "at": "49,200 findings",
+      "digests": 64
+    },
+    {
+      "rate": 200,
+      "requests": 4000,
+      "throughput": 13.1,
+      "success": 0.0985,
+      "codes": {
+        "0": 3606,
+        "200": 394
+      },
+      "p50_ms": 10000.3,
+      "p95_ms": 10001.7,
+      "p99_ms": 10005.4,
+      "max_ms": 10012.7,
+      "at": "49,200 findings",
+      "digests": 64
+    },
+    {
+      "rate": 400,
+      "requests": 8000,
+      "throughput": 7.2,
+      "success": 0.027,
+      "codes": {
+        "0": 7784,
+        "200": 216
+      },
+      "p50_ms": 10000.3,
+      "p95_ms": 10001.3,
+      "p99_ms": 10005.6,
+      "max_ms": 10016.8,
+      "at": "49,200 findings",
+      "digests": 64
+    },
+    {
+      "rate": 50,
+      "requests": 1000,
+      "throughput": 50.0,
+      "success": 1,
+      "codes": {
+        "200": 1000
+      },
+      "p50_ms": 7.3,
+      "p95_ms": 10.1,
+      "p99_ms": 11.3,
+      "max_ms": 13.7,
+      "at": "199,200 findings",
+      "digests": 1
+    },
+    {
+      "rate": 100,
+      "requests": 2000,
+      "throughput": 100.0,
+      "success": 1,
+      "codes": {
+        "200": 2000
+      },
+      "p50_ms": 5.8,
+      "p95_ms": 8.4,
+      "p99_ms": 9.5,
+      "max_ms": 15.6,
+      "at": "199,200 findings",
+      "digests": 1
+    },
+    {
+      "rate": 200,
+      "requests": 4000,
+      "throughput": 200.0,
+      "success": 1,
+      "codes": {
+        "200": 4000
+      },
+      "p50_ms": 4.3,
+      "p95_ms": 5.7,
+      "p99_ms": 6.6,
+      "max_ms": 15.3,
+      "at": "199,200 findings",
+      "digests": 1
+    },
+    {
+      "rate": 400,
+      "requests": 8000,
+      "throughput": 400.0,
+      "success": 1,
+      "codes": {
+        "200": 8000
+      },
+      "p50_ms": 3.9,
+      "p95_ms": 5.9,
+      "p99_ms": 7.5,
+      "max_ms": 32.7,
+      "at": "199,200 findings",
+      "digests": 1
+    },
+    {
+      "rate": 50,
+      "requests": 1000,
+      "throughput": 30.9,
+      "success": 0.842,
+      "codes": {
+        "0": 158,
+        "200": 842
+      },
+      "p50_ms": 5215.4,
+      "p95_ms": 10000.7,
+      "p99_ms": 10002.1,
+      "max_ms": 10003.8,
+      "at": "199,200 findings",
+      "digests": 64
+    },
+    {
+      "rate": 100,
+      "requests": 2000,
+      "throughput": 19.9,
+      "success": 0.295,
+      "codes": {
+        "0": 1410,
+        "200": 590
+      },
+      "p50_ms": 10000.2,
+      "p95_ms": 10001.8,
+      "p99_ms": 10003.1,
+      "max_ms": 10007.1,
+      "at": "199,200 findings",
+      "digests": 64
+    },
+    {
+      "rate": 200,
+      "requests": 4000,
+      "throughput": 13.2,
+      "success": 0.099,
+      "codes": {
+        "0": 3604,
+        "200": 396
+      },
+      "p50_ms": 10000.3,
+      "p95_ms": 10001.5,
+      "p99_ms": 10004.9,
+      "max_ms": 10013.8,
+      "at": "199,200 findings",
+      "digests": 64
+    },
+    {
+      "rate": 400,
+      "requests": 8000,
+      "throughput": 7.3,
+      "success": 0.0272,
+      "codes": {
+        "0": 7781,
+        "200": 218,
+        "500": 1
+      },
+      "p50_ms": 10000.3,
+      "p95_ms": 10001.3,
+      "p99_ms": 10004.7,
+      "max_ms": 10021.3,
+      "at": "199,200 findings",
+      "digests": 64
+    }
+  ],
+  "metrics": {
+    "drawbridge_db_connections_in_use": 0.0,
+    "drawbridge_db_connections_max": 20.0,
+    "drawbridge_db_connections_open": 5.0,
+    "drawbridge_db_wait_seconds_total": 277510.459812541,
+    "drawbridge_db_waits_total": 55171.0,
+    "drawbridge_ingest_duration_seconds_sum{size=\"gt_10k\",result=\"ok\"}": 144.996833334,
+    "drawbridge_ingest_duration_seconds_count{size=\"gt_10k\",result=\"ok\"}": 4.0,
+    "drawbridge_ingest_duration_seconds_sum{size=\"le_10k\",result=\"ok\"}": 70.56490095599999,
+    "drawbridge_ingest_duration_seconds_count{size=\"le_10k\",result=\"ok\"}": 70.0
+  },
+  "seconds": 859
+}
