@@ -185,3 +185,23 @@ health check moved to TLS.
 5. A refused upload killed a kubectl port-forward. Explain the chain from
    `Connection: close` to a TCP reset, and why the fix belongs in the
    client and not in a larger server-side read.
+
+## Task: mtlstest as test code, and go:S5332 closed
+
+Changed: SonarQube counts `internal/mtls/mtlstest` as test code, on the
+condition that a test fails if any non-test Go file (under any build tag)
+imports it; `go:S5332` leaves the accepted-risks table, since SonarQube
+closed it as fixed on main.
+
+1. Go tests in one package cannot import another package's `_test.go`
+   files. Why does that force a test helper into a normal package, and
+   what does that cost in coverage and in risk?
+2. `TestOnlyTestsImportThisPackage` parses files instead of running
+   `go list -deps` on the binaries. What does parsing catch that the
+   dependency list would not, and what would neither catch?
+3. Why was `-coverpkg=./...` rejected as the way to raise coverage?
+4. How do you show that a check like this one works? (What did the
+   mutation runs change, and what did each prove?)
+5. A finding was accepted, then fixed. Why record both in DESIGN.md and
+   in the scanner, and how did you confirm "fixed" rather than "still
+   accepted"?

@@ -386,6 +386,9 @@ Go ideas: `atomic.Pointer` to swap a value other goroutines read;
 - `TestClientRetriesAStaleConnectionOnce` issues a second request while
   the first is held. Why was that needed to make the test fail without
   the retry?
+- `mtlstest` is not a `_test.go` file, yet SonarQube counts it as test
+  code. What does `imports_test.go` check, why does it read files behind
+  build tags too, and what would it not catch?
 
 ### 19. `internal/api/auth.go` and `policy/identities.json`: who may call what
 

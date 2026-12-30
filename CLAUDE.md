@@ -93,8 +93,7 @@ make e2e-kind           # deploy gate end-to-end test on a throwaway cluster
    unsigned, unscanned or over policy. **Built on kind.** Next: multi-arch
    release image, in-cluster rescans, Drawbridge knowing running digests.
 4. Zero Trust: SPIFFE/SPIRE identities and mutual TLS; remove the token.
-   Revisit the accepted SonarQube finding go:S5332 (plain-HTTP health
-   check): move the health check to TLS and remove the acceptance.
+   **Done** (on kind). Next: GitHub OIDC for CI, scans attested by CI.
 5. Hardening: short-lived database credentials, hash-chained audit log,
    metrics, rate limits, load test.
 6. Stretch: simulated attestation check before secrets are released.
