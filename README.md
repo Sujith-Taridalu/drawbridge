@@ -4,13 +4,12 @@ A security control plane for deployments. Drawbridge collects vulnerability
 findings from several scanners, works out which ones matter, and (in later
 phases) decides what is allowed to ship.
 
-**Status: phase 4 of 6.** Phases 1 to 3 (the findings service and CLI,
-the build pipeline, the deploy gate) are merged; main's CI is green and its
-images are signed. Phase 4 (below: no more shared token; every caller has a
-SPIFFE identity, all traffic to the API is mutual TLS, and each identity
-may call only what it needs) passes its tests locally and its end-to-end
-test on a local kind cluster; it is on a branch, not yet merged. The
-deploy gate has not run on any cluster but kind. The Nessus parser has
+**Status: phase 4 of 6.** Phases 1 to 4 (the findings service and CLI,
+the build pipeline, the deploy gate, and Zero Trust: no more shared token;
+every caller has a SPIFFE identity, all traffic to the API is mutual TLS,
+and each identity may call only what it needs) are merged; main's CI is
+green and its images are signed. The end-to-end test runs on a local kind
+cluster; the deploy gate has not run on any cluster but kind. The Nessus parser has
 still not been checked against a real export. The rest is on the
 [roadmap](#roadmap).
 
@@ -356,10 +355,10 @@ sonar-project.properties  SonarQube Cloud analysis settings
    blocks images that are unsigned, unscanned or over policy. Next: a
    multi-arch release image the cluster can run, rescans inside the
    cluster, and Drawbridge knowing which digests are running.
-4. **Zero Trust** (built, on a branch): SPIFFE/SPIRE workload identities,
+4. **Zero Trust** (done, on kind): SPIFFE/SPIRE workload identities,
    mutual TLS to the API, deny-by-default roles, and no bearer token; the
-   health check moved to TLS, so the accepted SonarQube finding `go:S5332`
-   can be removed. Next: GitHub OIDC for CI calling a long-lived
+   health check moved to TLS, and SonarQube closed `go:S5332` as fixed.
+   Next: GitHub OIDC for CI calling a long-lived
    Drawbridge, and scans attested by CI so an uploader cannot vouch for
    an image alone.
 5. **Hardening**: short-lived database credentials, tamper-evident audit

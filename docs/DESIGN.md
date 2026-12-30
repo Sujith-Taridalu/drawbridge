@@ -889,8 +889,9 @@ that a one-minute certificate is refused once it has expired.
 calls `/healthz` on loopback with the server's own SVID, checking the
 server's DNS name and expecting its own SPIFFE ID. The kubelet cannot
 present a certificate, so the readiness probe runs the binary (an exec
-probe), as Docker's HEALTHCHECK already did. This retires the plain-HTTP
-health check behind the accepted SonarQube finding `go:S5332`.
+probe), as Docker's HEALTHCHECK already did. This retired the plain-HTTP
+health check behind the accepted SonarQube finding `go:S5332`, which
+SonarQube closed as fixed (below, "Accepted risks").
 
 **Accountability.** Every request is logged with its caller's ID; every
 scan records who uploaded it (`drawbridge scan ID`), every waiver who
@@ -906,6 +907,24 @@ git itself, so it never searches PATH for a program to run.
 the kube-apiserver checks against the caBundle, is made by `gate-up.sh`
 and lives 30 days; Postgres still has a password in a Secret.
 
+**The test certificate factory is test code, and a test keeps it so.**
+`internal/mtls/mtlstest` makes CAs and SVIDs for the tests of three
+packages, so it cannot be a `_test.go` file, and Go's coverage counts
+each package's own tests only: SonarQube saw 88 new lines of source at 0%.
+It is classed as test code in `sonar-project.properties` on one
+condition, checked by `TestOnlyTestsImportThisPackage`: no Go file but a
+`_test.go` file may import it. The test parses every Go file in the
+module, whatever its build tags, because a tagged file is still one
+build flag away from shipping. Without the check, the classification
+would be a claim; a CA-making package imported by a binary would
+also be a way to mint trust inside the process, and SonarQube would no
+longer look at it as source. *Rejected:* `go test -coverpkg=./...`,
+which credits a package with lines that other packages' tests happen to
+run. That raises every package's number, not only this one's, and makes
+the gate easier to pass for the wrong reason. *Rejected:* checking
+`go list -deps` of the two binaries, which sees only what builds today
+with the default tags, and misses a new binary.
+
 ### Accepted risks
 
 Findings the owner has reviewed and accepted rather than fixed. Each has
@@ -915,7 +934,14 @@ accepted it and when) and here (so the reason survives the tool).
 
 | Finding | Where | Accepted | Reason | Revisit |
 |---|---|---|---|---|
-| SonarQube `go:S5332`, "Using HTTP protocol is insecure" (minor vulnerability) | `cmd/drawbridge-api/main.go`, `healthcheck()` | 2026-12-29, by the owner in SonarQube Cloud on pull request #1 | The health check calls the server's own address (loopback when it listens on every interface), sends no token or other credential, and reads only the status code. The server has no TLS yet, so HTTPS would fail. | Phase 4, when the server gets TLS: the health check must then use it, and this acceptance is removed. **Done in phase 4:** the health check now uses mutual TLS with the server's own SVID; the owner removes the acceptance in SonarQube Cloud. |
+
+None at present. The one accepted so far, SonarQube `go:S5332` ("Using
+HTTP protocol is insecure", the plain-HTTP health check in
+`cmd/drawbridge-api/main.go`), was accepted on 2026-12-29 because the
+server had no TLS yet, with phase 4 as the point to revisit it. Phase 4
+moved the health check to mutual TLS, and SonarQube Cloud's analysis of
+main at the merge of pull request #5 (`32a44ee`, 2026-12-30) closed the
+finding as fixed: it was fixed, not left accepted.
 
 *Rejected:* suppressing it in code (`// NOSONAR`), for the same reason as
 `.trivyignore` waivers: anyone who can open a pull request can suppress
@@ -987,6 +1013,7 @@ webhooks and the API behind them on the other.
 | Running pods not re-evaluated | Admission judges each pod once; audit-mode admissions are marked would-deny in the audit log | A pod admitted before its image gained a KEV finding keeps running. A periodic report of running pods against current verdicts would close it. |
 | Admission during a mode switch | Webhook pods pause 5 s before stopping, so the API server never calls one that is gone; `gate-mode.sh` returns only when the old pods are deleted, so the printed mode is the mode served | Found while writing the demo: without both, a request right after a switch timed out, and in audit mode (failurePolicy Ignore) it was admitted with no warning and no would-deny record. |
 | Running image drops out of view (the current-image blind spot) | Listings default to digests scanned within the scan age; `scripts/rescan.sh` rescans what is running; the summary counts `stale_image_assets` | An image running but not rescanned disappears from the default view while its pods run. Closes when Drawbridge knows which digests are running. |
+| Test-only certificate code ships in a binary | `mtlstest` is not a `_test.go` file, so Go would let a binary import it; `TestOnlyTestsImportThisPackage` fails the test job if any non-test Go file, under any build tag, imports it | A copy of its code, rather than an import, would not be caught; review is the control for that. |
 
 ## 7. What breaks first at scale
 
