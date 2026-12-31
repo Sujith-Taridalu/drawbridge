@@ -2,14 +2,16 @@
 
 "make loadtest" runs it against a fresh API on an empty database
 (scripts/loadtest/run.sh). By hand, with an API already running on an
-empty database and the CLI pointed at it (. scripts/dev-env.sh):
+empty database and the CLI pointed at it (. scripts/dev-env.sh), from the
+repository root:
 
-    python3 -I scripts/loadtest/loadtest.py OUTDIR
+    python3 -I scripts/loadtest/loadtest.py
 
 It talks to the API only, like every other client: uploads through the
 CLI, verdicts and listings through vegeta, and /metrics with the
-development Prometheus certificate. Results go to OUTDIR/results.json and
-OUTDIR/results.md; docs/LOADTEST.md records a run and what it showed.
+development Prometheus certificate. Results go to .loadtest/results.json
+and .loadtest/results.md; docs/LOADTEST.md records a run and what it
+showed.
 
 Phases, each building on the last:
   1. seed: 64 images with 300 findings each (19,200 findings)
@@ -24,7 +26,6 @@ import argparse
 import hashlib
 import json
 import os
-import random
 import ssl
 import statistics
 import subprocess
@@ -44,6 +45,9 @@ LISTINGS = {
     "critical only": "severity=critical",
     "page at offset 40,000": "offset=40000&stale=include",
 }
+# (step, findings per image, label, uploads of an unchanged image)
+INGESTS = ((2, 10_000, "10k", 3), (4, 50_000, "50k", 1))
+OUT = ".loadtest"  # under the current directory; gitignored
 FENCE = chr(96) * 3  # a Markdown code fence
 
 
@@ -59,25 +63,52 @@ def digest_for(label: str) -> str:
     return "sha256:" + hashlib.sha256(label.encode()).hexdigest()
 
 
+def fraction(*parts: object) -> float:
+    """A number in [0, 1) that is always the same for the same parts, so
+    every run uploads identical data and runs can be compared. Derived
+    from SHA-256; not random, and not meant to be."""
+    digest = hashlib.sha256("/".join(map(str, parts)).encode()).digest()
+    return int.from_bytes(digest[:8], "big") / 2**64
+
+
+def severity(x: float) -> str:
+    """Skewed the way real images are: 40% low, 35% medium, 20% high,
+    5% critical."""
+    for limit, name in ((0.40, "LOW"), (0.75, "MEDIUM"), (0.95, "HIGH")):
+        if x < limit:
+            return name
+    return "CRITICAL"
+
+
 def trivy_report(n: int, label: str) -> dict:
-    """A Trivy image report with n distinct vulnerabilities, severities
-    skewed the way real images are (mostly low and medium)."""
-    rnd = random.Random(label)
+    """A Trivy image report with n distinct vulnerabilities."""
     vulns = []
     for i in range(n):
-        sev = rnd.choices(["LOW", "MEDIUM", "HIGH", "CRITICAL"], weights=[40, 35, 20, 5])[0]
         vulns.append({
             "VulnerabilityID": f"CVE-{2015 + i % 12}-{100000 + i}",
             "PkgName": f"pkg{i % 2000}",
             "InstalledVersion": f"1.{i % 50}.0",
             "FixedVersion": f"1.{i % 50}.1" if i % 3 else "",
-            "Severity": sev,
+            "Severity": severity(fraction(label, i, "severity")),
             "Title": f"load-test vulnerability {i}",
-            "CVSS": {"nvd": {"V3Score": round(rnd.uniform(2, 10), 1)}},
+            "CVSS": {"nvd": {"V3Score": round(2 + 8 * fraction(label, i, "cvss"), 1)}},
         })
     return {"SchemaVersion": 2, "ArtifactName": f"{REGISTRY}/{label}", "ArtifactType": "container_image",
             "Results": [{"Target": f"{label} (debian 13)", "Class": "os-pkgs", "Type": "debian",
                          "Vulnerabilities": vulns}]}
+
+
+def verdict_bodies(digests: list[str], per: int, count: int = 32) -> list[dict]:
+    """Request bodies that ask about different images in turn: body i
+    starts at image i * per and takes the next per images."""
+    return [{"digests": [digests[(i * per + k) % len(digests)] for k in range(per)]} for i in range(count)]
+
+
+def parse_metrics(text: str) -> dict:
+    """The samples this report keeps: database pool waits and the ingest
+    histogram's sums and counts."""
+    keep = ("drawbridge_db_", "drawbridge_ingest_duration_seconds_sum", "drawbridge_ingest_duration_seconds_count")
+    return {line.split(" ")[0]: float(line.split(" ")[1]) for line in text.splitlines() if line.startswith(keep)}
 
 
 class Run:
@@ -131,6 +162,7 @@ class Run:
 
         return {"rate": rate, "requests": r["requests"], "throughput": round(r["throughput"], 1),
                 "success": round(r["success"], 4), "codes": r["status_codes"],
+                "bytes_in_mean": round(r["bytes_in"]["mean"]),
                 "p50_ms": ms(lat["50th"]), "p95_ms": ms(lat["95th"]), "p99_ms": ms(lat["99th"]),
                 "max_ms": ms(lat["max"]), "errors": r.get("errors") or []}
 
@@ -149,12 +181,11 @@ class Run:
         base = env("DRAWBRIDGE_API_URL")
         for per in (1, 64):
             path = os.path.join(self.out, f"verdicts-{per}.txt")
-            rnd = random.Random(per)
             with open(path, "w") as t:
-                for i in range(32):  # bodies rotate, so requests ask about different images
+                for i, request in enumerate(verdict_bodies(self.digests, per)):
                     body = os.path.join(self.out, f"verdicts-{per}-{i}.json")
                     with open(body, "w") as b:
-                        json.dump({"digests": rnd.sample(self.digests, per)}, b)
+                        json.dump(request, b)
                     t.write(f"POST {base}/v1/verdicts\nContent-Type: application/json\n@{body}\n\n")
             for rate in RATES:
                 row = self.vegeta(path, rate, VERDICT_SECONDS)
@@ -169,10 +200,7 @@ class Run:
         ctx.minimum_version = ssl.TLSVersion.TLSv1_3
         ctx.load_cert_chain(".dev-pki/prometheus.pem", ".dev-pki/prometheus-key.pem")
         with urllib.request.urlopen(env("DRAWBRIDGE_API_URL") + "/metrics", context=ctx, timeout=10) as resp:
-            text = resp.read().decode()
-        keep = ("drawbridge_db_", "drawbridge_ingest_duration_seconds_sum", "drawbridge_ingest_duration_seconds_count")
-        return {line.split(" ")[0]: float(line.split(" ")[1]) for line in text.splitlines()
-                if line.startswith(keep)}
+            return parse_metrics(resp.read().decode())
 
     def go(self) -> None:
         t0 = time.monotonic()
@@ -181,7 +209,7 @@ class Run:
             label = f"seed-{i:02d}"
             self.digests.append(digest_for(label))
             self.upload(PER_IMAGE, label, self.digests[-1], "seed", f"seed-{i}")
-        for step, size, phase, again in ((2, 10_000, "10k", 3), (4, 50_000, "50k", 1)):
+        for step, size, phase, again in INGESTS:
             print(f"{step}. ingest {phase}", flush=True)
             for i in range(3):
                 label = f"big{phase}-{i}"
@@ -201,7 +229,7 @@ class Run:
             json.dump(self.results, f, indent=2)
         with open(os.path.join(self.out, "results.md"), "w") as f:
             f.write(markdown(self.results))
-        print(f"done in {self.results['seconds']} s: {self.out}/results.md", flush=True)
+        print(f"done in {self.results['seconds']} s: {os.path.join(self.out, 'results.md')}", flush=True)
 
 
 def machine() -> dict:
@@ -242,12 +270,12 @@ def markdown(r: dict) -> str:
         lines.append(f"| {row['at']} | {row['listing']} | {row['p50_ms']} | {row['p99_ms']} | "
                      f"{row['max_ms']} | {row['success']:.2%} |")
     lines += ["", f"## Verdicts ({VERDICT_SECONDS} s at each rate)", "",
-              "| At | Digests per request | Rate/s | Throughput/s | p50 ms | p99 ms | max ms | Success | Codes |",
-              "|---|---|---|---|---|---|---|---|---|"]
+              "| At | Digests per request | Rate/s | Throughput/s | p50 ms | p99 ms | max ms | Success | Codes | Answer bytes |",
+              "|---|---|---|---|---|---|---|---|---|---|"]
     for row in r["verdicts"]:
         codes = ", ".join(f"{k}: {v}" for k, v in sorted(row["codes"].items()))
         lines.append(f"| {row['at']} | {row['digests']} | {row['rate']} | {row['throughput']} | {row['p50_ms']} | "
-                     f"{row['p99_ms']} | {row['max_ms']} | {row['success']:.2%} | {codes} |")
+                     f"{row['p99_ms']} | {row['max_ms']} | {row['success']:.2%} | {codes} | {row['bytes_in_mean']:,} |")
     lines += ["", "## The API's own metrics at the end", "", FENCE]
     lines += [f"{k} {v:g}" for k, v in sorted(r["metrics"].items())]
     lines += [FENCE, ""]
@@ -255,12 +283,10 @@ def markdown(r: dict) -> str:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("out", help="directory for reports, targets and results")
-    args = ap.parse_args()
+    argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter).parse_args()
     for name in ("DRAWBRIDGE_API_URL", "DRAWBRIDGE_SVID_CERT", "DRAWBRIDGE_SVID_KEY", "DRAWBRIDGE_SVID_BUNDLE"):
         env(name)
-    Run(args.out).go()
+    Run(OUT).go()
     return 0
 
 

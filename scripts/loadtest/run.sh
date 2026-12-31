@@ -3,14 +3,21 @@
 # :8443 with the development identities, then loadtest.py against it.
 # "make loadtest" runs it; it needs "make db", vegeta, and the venv active
 # (for the drawbridge CLI). Only the drawbridge_load database is dropped
-# and recreated.
+# and recreated. Results go to .loadtest/.
 #
-#   scripts/loadtest/run.sh OUTDIR
+#   LOAD_DB_URL=postgres://...@127.0.0.1:5432/drawbridge_load?... scripts/loadtest/run.sh
+#
+# The Makefile sets LOAD_DB_URL for "make db"'s container, next to DB_URL.
 set -euo pipefail
 
-out=${1:?usage: scripts/loadtest/run.sh OUTDIR}
+out=.loadtest
 db=drawbridge_load
-url="postgres://drawbridge:drawbridge@127.0.0.1:5432/$db?sslmode=disable"
+url=${LOAD_DB_URL:?set LOAD_DB_URL (make loadtest does)}
+# The API must use the database this script empties, and nothing else.
+case $url in
+  "postgres://"*"@127.0.0.1:5432/$db?"*) ;;
+  *) echo "loadtest: LOAD_DB_URL must name $db on 127.0.0.1:5432" >&2; exit 1 ;;
+esac
 
 for tool in docker go vegeta drawbridge lsof; do
   command -v "$tool" >/dev/null || { echo "loadtest: $tool not found (for drawbridge: . .venv/bin/activate)" >&2; exit 1; }
@@ -41,4 +48,4 @@ for _ in $(seq 30); do
   kill -0 "$api" 2>/dev/null || { echo "loadtest: the API exited; see $out/api.log" >&2; exit 1; }
   sleep 1
 done
-python3 -I scripts/loadtest/loadtest.py "$out"
+python3 -I scripts/loadtest/loadtest.py

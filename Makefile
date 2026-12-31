@@ -2,6 +2,7 @@
 
 DB_URL      ?= postgres://drawbridge:drawbridge@127.0.0.1:5432/drawbridge?sslmode=disable
 TEST_DB_URL ?= postgres://drawbridge:drawbridge@127.0.0.1:5432/drawbridge_test?sslmode=disable
+LOAD_DB_URL ?= postgres://drawbridge:drawbridge@127.0.0.1:5432/drawbridge_load?sslmode=disable
 
 .PHONY: help db db-stop dev-pki run prometheus prom-check test test-integration fmt image lint-ci \
 	gate-up gate-down gate-waivers gate-rescan e2e-kind loadtest
@@ -43,7 +44,7 @@ prom-check: ## Check the Prometheus configuration and rules, and run the rules' 
 	promtool test rules deploy/prometheus/rules_test.yml
 
 loadtest: dev-pki ## Load-test a fresh API on an empty database, results in .loadtest/ (needs make db, vegeta, the venv; ~10 min)
-	scripts/loadtest/run.sh .loadtest
+	LOAD_DB_URL='$(LOAD_DB_URL)' scripts/loadtest/run.sh
 
 test: ## Run Go and Python tests that need no database
 	go vet ./...
