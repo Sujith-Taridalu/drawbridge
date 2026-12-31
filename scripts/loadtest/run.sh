@@ -34,12 +34,24 @@ go build -o "$out/drawbridge-api" ./cmd/drawbridge-api
 DRAWBRIDGE_DATABASE_URL="$migrate_url" "$out/drawbridge-api" migrate >"$out/migrate.log" 2>&1 ||
   { echo "loadtest: migrate failed; see $out/migrate.log" >&2; exit 1; }
 
+# Verdicts are asked as the deploy gate asks them, with the gate's
+# budget: the development operator is a reader, whose budget (20 a second)
+# is far below the rates measured. The gate identity exists only in this
+# copy of the identities file, for this API, not in policy/identities.json.
+python3 -I - policy/identities.json "$out/identities.json" <<'EOF'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+doc["identities"].append({"id": "spiffe://dev.drawbridge.internal/loadtest/gate", "roles": ["gate"],
+                          "why": "make loadtest only: asks for verdicts as the webhook does"})
+json.dump(doc, open(sys.argv[2], "w"), indent=2)
+EOF
+
 # The binary itself, not "go run": $! is then the API, and the trap stops
 # exactly that process.
 DRAWBRIDGE_DATABASE_URL="$url" \
   DRAWBRIDGE_SVID_CERT=.dev-pki/api.pem DRAWBRIDGE_SVID_KEY=.dev-pki/api-key.pem \
   DRAWBRIDGE_SVID_BUNDLE=.dev-pki/bundle.pem DRAWBRIDGE_TRUST_DOMAIN=dev.drawbridge.internal \
-  DRAWBRIDGE_IDENTITIES=policy/identities.json \
+  DRAWBRIDGE_IDENTITIES="$out/identities.json" \
   "$out/drawbridge-api" >"$out/api.log" 2>&1 &
 api=$!
 trap 'kill "$api" 2>/dev/null; wait "$api" 2>/dev/null || true' EXIT

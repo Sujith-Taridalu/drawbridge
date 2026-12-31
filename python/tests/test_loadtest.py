@@ -173,7 +173,11 @@ def test_a_whole_run(fake, tmp_path):
 
     attacks = [c for c in fake.calls if c[:2] == ["vegeta", "attack"]]
     assert len(attacks) == 2 * (2 + 2)  # two sizes; two listings and two digest counts at one rate
-    assert all(a[a.index("-cert") + 1] == "op.pem" and a[a.index("-root-certs") + 1] == "bundle.pem" for a in attacks)
+    assert all(a[a.index("-root-certs") + 1] == "bundle.pem" for a in attacks)
+    # Listings as the operator; verdicts as the gate, whose budget fits the rates.
+    cert = {a[a.index("-targets") + 1].rsplit("/", 1)[1]: a[a.index("-cert") + 1] for a in attacks}
+    assert cert["listing.txt"] == "op.pem"
+    assert cert["verdicts-1.txt"] == cert["verdicts-64.txt"] == ".dev-pki/loadgate.pem"
     targets = (out / "verdicts-1.txt").read_text()
     assert targets.startswith("POST https://localhost:8443/v1/verdicts\nContent-Type: application/json\n@")
     assert json.loads((out / "verdicts-1-1.json").read_text()) == {"digests": [loadtest.digest_for("seed-01")]}
