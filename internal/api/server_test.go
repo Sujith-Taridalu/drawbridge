@@ -73,7 +73,12 @@ type fakeStore struct {
 	synced       []store.WaiverInput
 	syncSource   store.WaiverFileSource
 	syncErr      error
-	by           string // the caller the last waiver write was recorded against
+	by           store.Actor // who the last write was recorded against
+
+	audited    []store.Event // events recorded beside an answer
+	auditErr   error
+	auditAfter int64
+	auditLimit int
 }
 
 func (f *fakeStore) Ping(context.Context) error { return f.err }
@@ -106,8 +111,9 @@ func (f *fakeStore) GetFinding(_ context.Context, id int64) (store.StoredFinding
 	return store.StoredFinding{ID: 1, Status: "open"}, f.err
 }
 
-func (f *fakeStore) ApplyEnrichment(_ context.Context, items []store.Enrichment, _ time.Time) (int, error) {
+func (f *fakeStore) ApplyEnrichment(_ context.Context, items []store.Enrichment, _ time.Time, by store.Actor) (int, error) {
 	f.enrichments = items
+	f.by = by
 	return len(items), f.err
 }
 
@@ -131,13 +137,13 @@ func (f *fakeStore) ListWaivers(context.Context, bool, time.Time) ([]store.Store
 	return []store.StoredWaiver{}, f.err
 }
 
-func (f *fakeStore) CreateWaiver(_ context.Context, in store.WaiverInput, by string, now time.Time) (store.StoredWaiver, error) {
+func (f *fakeStore) CreateWaiver(_ context.Context, in store.WaiverInput, by store.Actor, now time.Time) (store.StoredWaiver, error) {
 	f.created = &in
 	f.by = by
-	return store.StoredWaiver{ID: 1, WaiverInput: in, Source: "api", CreatedAt: now, Active: true, CreatedBy: by}, f.err
+	return store.StoredWaiver{ID: 1, WaiverInput: in, Source: "api", CreatedAt: now, Active: true, CreatedBy: by.ID}, f.err
 }
 
-func (f *fakeStore) RevokeWaiver(_ context.Context, id int64, by string, now time.Time) (store.StoredWaiver, error) {
+func (f *fakeStore) RevokeWaiver(_ context.Context, id int64, by store.Actor, now time.Time) (store.StoredWaiver, error) {
 	f.by = by
 	if id != 1 {
 		return store.StoredWaiver{}, store.ErrNotFound
@@ -149,6 +155,20 @@ func (f *fakeStore) SyncWaiverFile(_ context.Context, in []store.WaiverInput, sr
 	f.synced = in
 	f.syncSource = src
 	return store.WaiverSync{Created: len(in)}, f.syncErr
+}
+
+func (f *fakeStore) AppendAudit(_ context.Context, ev store.Event) error {
+	f.audited = append(f.audited, ev)
+	return f.auditErr
+}
+
+func (f *fakeStore) AuditEvents(_ context.Context, after int64, limit int) ([]store.AuditEvent, error) {
+	f.auditAfter, f.auditLimit = after, limit
+	return []store.AuditEvent{{Seq: after + 1, Kind: "scan.ingested"}}, f.err
+}
+
+func (f *fakeStore) AuditHead(context.Context) (store.AuditHead, error) {
+	return store.AuditHead{Seq: 7, Hash: "ab"}, f.err
 }
 
 func newTestServer(t *testing.T, st *fakeStore, maxBody int64) http.Handler {
@@ -246,6 +266,8 @@ var wantAccess = map[string][]Role{
 	"POST /v1/waivers/{id}/revoke": {RoleWaiverAdmin},
 	"PUT /v1/waivers/file":         {RoleWaiverLoader},
 	"GET /metrics":                 {RoleMetrics},
+	"GET /v1/audit":                {RoleAuditor},
+	"GET /v1/audit/head":           {RoleAuditor},
 }
 
 func TestRouteAccess(t *testing.T) {

@@ -26,6 +26,10 @@ type apiMetrics struct {
 	refused  *metrics.Counter   // reason; refused before routing, so no route
 	verdicts *metrics.Counter   // result, one per image judged
 	ingests  *metrics.Histogram // size, result
+	// kind: audit events lost beside an answer (admission.denied,
+	// admission.would_deny, authz.denied). An action's own event never
+	// lands here: if it fails, so does the action.
+	auditFailures *metrics.Counter
 }
 
 func newAPIMetrics(reg *metrics.Registry) *apiMetrics {
@@ -41,6 +45,8 @@ func newAPIMetrics(reg *metrics.Registry) *apiMetrics {
 		ingests: reg.Histogram("drawbridge_ingest_duration_seconds",
 			"Time to ingest a parsed report, by size class (le_10k, gt_10k) and result (ok, error).",
 			ingestBuckets, "size", "result"),
+		auditFailures: reg.Counter("drawbridge_audit_write_failures_total",
+			"Audit events that could not be written beside an answer (a deploy denial, a refused request), by kind. Each is a denial missing from the audit chain.", "kind"),
 	}
 }
 

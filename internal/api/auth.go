@@ -11,6 +11,7 @@ import (
 	"slices"
 
 	"github.com/Sujith-Taridalu/drawbridge/internal/mtls"
+	"github.com/Sujith-Taridalu/drawbridge/internal/store"
 )
 
 // Role is a set of endpoints. An identity holds roles; a route allows
@@ -25,9 +26,10 @@ const (
 	RoleWaiverLoader Role = "waiver-loader" // load policy/waivers.json
 	RoleWaiverAdmin  Role = "waiver-admin"  // ad-hoc waivers, which skip review
 	RoleMetrics      Role = "metrics"       // read /metrics, and nothing else (the scraper)
+	RoleAuditor      Role = "auditor"       // read the audit log, to verify it
 )
 
-var knownRoles = []Role{RoleReader, RoleUploader, RolePrioritizer, RoleGate, RoleWaiverLoader, RoleWaiverAdmin, RoleMetrics}
+var knownRoles = []Role{RoleReader, RoleUploader, RolePrioritizer, RoleGate, RoleWaiverLoader, RoleWaiverAdmin, RoleMetrics, RoleAuditor}
 
 // Identities maps a SPIFFE ID to the roles it holds. An ID that is not
 // here holds none.
@@ -176,6 +178,11 @@ func (s *Server) routes() []route {
 		// images, but they show how the service is used and when it is
 		// struggling; that is still worth keeping to the scraper.
 		{pattern: "GET /metrics", roles: []Role{RoleMetrics}, handle: s.registry.Handler().ServeHTTP},
+
+		// The audit log names callers, pods and who deployed them, so it
+		// has a role of its own rather than being part of reader.
+		{pattern: "GET /v1/audit", roles: []Role{RoleAuditor}, handle: s.handleAuditEvents},
+		{pattern: "GET /v1/audit/head", roles: []Role{RoleAuditor}, handle: s.handleAuditHead},
 	}
 }
 
@@ -186,6 +193,14 @@ func (s *Server) authorize(rt route) http.Handler {
 		caller := Caller(r.Context())
 		if !rt.anyCaller && !s.identities.mayCall(caller, rt.roles) {
 			s.log.Warn("forbidden", "caller", caller, "route", rt.pattern, "request_id", requestID(r.Context()))
+			// An identity trying what it may not do is worth an auditor's
+			// attention. The route pattern, not the path: the path is the
+			// caller's text. A stale certificate (401, withAuthentication)
+			// is not recorded: its identity no longer verifies, and the
+			// log records only identities that did.
+			s.recordBeside(r, store.Event{Kind: "authz.denied", Subject: rt.pattern, Details: struct {
+				Route string `json:"route"`
+			}{rt.pattern}})
 			s.writeError(w, http.StatusForbidden, fmt.Sprintf("%s may not call %s", caller, rt.pattern))
 			return
 		}

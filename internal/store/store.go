@@ -32,6 +32,7 @@ type ScanInput struct {
 	Findings       []finding.Finding // normalized, validated, one per fingerprint
 	Covered        []finding.Kind    // kinds the scan looked for; only these are resolved
 	UploadedBy     string            // the caller's SPIFFE ID
+	RequestID      string            // for the audit log
 }
 
 // ScanSummary reports what ingesting a scan changed.
@@ -220,7 +221,7 @@ type StoredWaiver struct {
 
 // WaiverFileSource says who loaded the waiver file and from which commit.
 type WaiverFileSource struct {
-	By     string // the loader's SPIFFE ID
+	By     Actor  // the loader
 	Commit string // a git commit hash, or "" if the file was not committed
 }
 

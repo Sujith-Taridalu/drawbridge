@@ -247,7 +247,21 @@ func (p *Postgres) IngestScan(ctx context.Context, in ScanInput) (ScanSummary, e
 		sum.ScanID, sum.New, sum.Reopened, sum.Resolved); err != nil {
 		return ScanSummary{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	// The report itself stays out of the log: its hash identifies it, and
+	// scan_assets says what it covered.
+	ev := Event{Kind: "scan.ingested", By: Actor{ID: in.UploadedBy, RequestID: in.RequestID},
+		Subject: fmt.Sprintf("scan %d", sum.ScanID), Details: struct {
+			ScanID         int64  `json:"scan_id"`
+			Source         string `json:"source"`
+			PayloadSHA256  string `json:"payload_sha256"`
+			IdempotencyKey string `json:"idempotency_key"`
+			Assets         int    `json:"assets"`
+			Findings       int    `json:"findings"`
+			New            int    `json:"new"`
+			Reopened       int    `json:"reopened"`
+			Resolved       int    `json:"resolved"`
+		}{sum.ScanID, in.Source, in.PayloadSHA256, in.IdempotencyKey, sum.Assets, sum.Findings, sum.New, sum.Reopened, sum.Resolved}}
+	if err := commitWithAudit(ctx, tx, ev); err != nil {
 		return ScanSummary{}, fmt.Errorf("commit scan: %w", err)
 	}
 	return sum, nil
@@ -501,9 +515,10 @@ func (p *Postgres) ListFindings(ctx context.Context, flt Filter) ([]StoredFindin
 	return out, total, rows.Err()
 }
 
-// ApplyEnrichment stores threat context for a batch of findings and returns
-// how many rows were updated. IDs that no longer exist are skipped.
-func (p *Postgres) ApplyEnrichment(ctx context.Context, items []Enrichment, at time.Time) (int, error) {
+// ApplyEnrichment stores threat context for a batch of findings, for by,
+// and returns how many rows were updated. IDs that no longer exist are
+// skipped.
+func (p *Postgres) ApplyEnrichment(ctx context.Context, items []Enrichment, at time.Time, by Actor) (int, error) {
 	tx, err := p.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -529,7 +544,14 @@ func (p *Postgres) ApplyEnrichment(ctx context.Context, items []Enrichment, at t
 		n, _ := res.RowsAffected()
 		updated += int(n)
 	}
-	return updated, tx.Commit()
+	ev := Event{Kind: "enrichment.applied", By: by, Subject: "findings", Details: struct {
+		Submitted int `json:"submitted"`
+		Updated   int `json:"updated"`
+	}{len(items), updated}}
+	if err := commitWithAudit(ctx, tx, ev); err != nil {
+		return 0, err
+	}
+	return updated, nil
 }
 
 // Summary returns the headline counts in a single pass over the table.

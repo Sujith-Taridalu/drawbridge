@@ -24,7 +24,7 @@ type Store interface {
 	IngestScan(ctx context.Context, in store.ScanInput) (store.ScanSummary, error)
 	ListFindings(ctx context.Context, f store.Filter) ([]store.StoredFinding, int, error)
 	GetFinding(ctx context.Context, id int64) (store.StoredFinding, error)
-	ApplyEnrichment(ctx context.Context, items []store.Enrichment, at time.Time) (int, error)
+	ApplyEnrichment(ctx context.Context, items []store.Enrichment, at time.Time, by store.Actor) (int, error)
 	Summary(ctx context.Context, now time.Time, currentSince *time.Time) (store.Summary, error)
 	GetScan(ctx context.Context, id int64) (store.ScanSummary, error)
 
@@ -32,9 +32,15 @@ type Store interface {
 	ImageEvidence(ctx context.Context, digests []string) (map[string]policy.ImageEvidence, error)
 	ActiveWaivers(ctx context.Context, now time.Time) ([]policy.Waiver, error)
 	ListWaivers(ctx context.Context, all bool, now time.Time) ([]store.StoredWaiver, error)
-	CreateWaiver(ctx context.Context, in store.WaiverInput, by string, now time.Time) (store.StoredWaiver, error)
-	RevokeWaiver(ctx context.Context, id int64, by string, now time.Time) (store.StoredWaiver, error)
+	CreateWaiver(ctx context.Context, in store.WaiverInput, by store.Actor, now time.Time) (store.StoredWaiver, error)
+	RevokeWaiver(ctx context.Context, id int64, by store.Actor, now time.Time) (store.StoredWaiver, error)
 	SyncWaiverFile(ctx context.Context, entries []store.WaiverInput, src store.WaiverFileSource, now time.Time) (store.WaiverSync, error)
+
+	// The audit log. Actions above record their own events; these are for
+	// events that go with an answer, and for reading the chain.
+	AppendAudit(ctx context.Context, ev store.Event) error
+	AuditEvents(ctx context.Context, after int64, limit int) ([]store.AuditEvent, error)
+	AuditHead(ctx context.Context) (store.AuditHead, error)
 }
 
 // Config holds everything the server needs besides the store.

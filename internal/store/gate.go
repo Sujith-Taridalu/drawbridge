@@ -196,32 +196,72 @@ func (p *Postgres) ListWaivers(ctx context.Context, all bool, now time.Time) ([]
 }
 
 // CreateWaiver records an ad-hoc waiver (one with no file key), created by
-// the caller with SPIFFE ID by.
-func (p *Postgres) CreateWaiver(ctx context.Context, in WaiverInput, by string, now time.Time) (StoredWaiver, error) {
+// by.
+func (p *Postgres) CreateWaiver(ctx context.Context, in WaiverInput, by Actor, now time.Time) (StoredWaiver, error) {
 	if in.Key != "" {
 		return StoredWaiver{}, errors.New("ad-hoc waivers have no file key")
 	}
-	return scanWaiver(p.db.QueryRowContext(ctx, `
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return StoredWaiver{}, err
+	}
+	defer tx.Rollback()
+	w, err := scanWaiver(tx.QueryRowContext(ctx, `
 		INSERT INTO waivers (repository, kind, vuln_id, component, owner, reason, granted_at, expires_at, created_at, created_by)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		RETURNING id, COALESCE(file_key, ''), repository, kind, vuln_id, component, owner, reason,
 			granted_at, expires_at, created_at, revoked_at, created_by, revoked_by, source_commit`,
-		in.Repository, in.Kind, in.VulnID, in.Component, in.Owner, in.Reason, in.Granted, in.Expires, now, by), now)
+		in.Repository, in.Kind, in.VulnID, in.Component, in.Owner, in.Reason, in.Granted, in.Expires, now, by.ID), now)
+	if err != nil {
+		return StoredWaiver{}, err
+	}
+	// The reason stays in the waivers table; the log says what was waived,
+	// by whom and until when.
+	ev := Event{Kind: "waiver.created", By: by, Subject: fmt.Sprintf("waiver %d", w.ID), Details: struct {
+		ID         int64     `json:"waiver_id"`
+		Repository string    `json:"repository"`
+		Kind       string    `json:"kind"`
+		VulnID     string    `json:"vuln_id"`
+		Component  string    `json:"component"`
+		Owner      string    `json:"owner"`
+		Expires    time.Time `json:"expires"`
+	}{w.ID, w.Repository, w.Kind, w.VulnID, w.Component, w.Owner, w.Expires}}
+	return w, commitWithAudit(ctx, tx, ev)
 }
 
 // RevokeWaiver ends a waiver now, on behalf of by. Revoking twice keeps the
-// first time and the first revoker.
-func (p *Postgres) RevokeWaiver(ctx context.Context, id int64, by string, now time.Time) (StoredWaiver, error) {
-	w, err := scanWaiver(p.db.QueryRowContext(ctx, `
-		UPDATE waivers SET revoked_at = COALESCE(revoked_at, $2),
-			revoked_by = CASE WHEN revoked_at IS NULL THEN $3 ELSE revoked_by END
-		WHERE id = $1
-		RETURNING id, COALESCE(file_key, ''), repository, kind, vuln_id, component, owner, reason,
-			granted_at, expires_at, created_at, revoked_at, created_by, revoked_by, source_commit`, id, now, by), now)
-	if errors.Is(err, sql.ErrNoRows) {
-		return StoredWaiver{}, ErrNotFound
+// first time and the first revoker, and records only the first.
+func (p *Postgres) RevokeWaiver(ctx context.Context, id int64, by Actor, now time.Time) (StoredWaiver, error) {
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return StoredWaiver{}, err
 	}
-	return w, err
+	defer tx.Rollback()
+	w, err := scanWaiver(tx.QueryRowContext(ctx, `
+		UPDATE waivers SET revoked_at = $2, revoked_by = $3
+		WHERE id = $1 AND revoked_at IS NULL
+		RETURNING id, COALESCE(file_key, ''), repository, kind, vuln_id, component, owner, reason,
+			granted_at, expires_at, created_at, revoked_at, created_by, revoked_by, source_commit`, id, now, by.ID), now)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Already revoked, or no such waiver: nothing changes, so there is
+		// nothing to record.
+		w, err = scanWaiver(tx.QueryRowContext(ctx, `
+			SELECT id, COALESCE(file_key, ''), repository, kind, vuln_id, component, owner, reason,
+			granted_at, expires_at, created_at, revoked_at, created_by, revoked_by, source_commit
+			FROM waivers WHERE id = $1`, id), now)
+		if errors.Is(err, sql.ErrNoRows) {
+			return StoredWaiver{}, ErrNotFound
+		}
+		return w, err
+	}
+	if err != nil {
+		return StoredWaiver{}, err
+	}
+	ev := Event{Kind: "waiver.revoked", By: by, Subject: fmt.Sprintf("waiver %d", w.ID), Details: struct {
+		ID  int64  `json:"waiver_id"`
+		Key string `json:"key"`
+	}{w.ID, w.Key}}
+	return w, commitWithAudit(ctx, tx, ev)
 }
 
 // waiverSyncLockID serializes waiver file loads: two at once could both
@@ -262,7 +302,7 @@ func (p *Postgres) SyncWaiverFile(ctx context.Context, entries []WaiverInput, sr
 					created_at, created_by, source_commit)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
 				in.Key, in.Repository, in.Kind, in.VulnID, in.Component, in.Owner, in.Reason, in.Granted, in.Expires,
-				now, src.By, src.Commit); err != nil {
+				now, src.By.ID, src.Commit); err != nil {
 				return WaiverSync{}, fmt.Errorf("insert waiver %s: %w", in.Key, err)
 			}
 			res.Created++
@@ -281,13 +321,25 @@ func (p *Postgres) SyncWaiverFile(ctx context.Context, entries []WaiverInput, sr
 
 	r, err := tx.ExecContext(ctx, `
 		UPDATE waivers SET revoked_at = $1, revoked_by = $3
-		WHERE file_key IS NOT NULL AND revoked_at IS NULL AND NOT (file_key = ANY($2))`, now, pq.Array(keys), src.By)
+		WHERE file_key IS NOT NULL AND revoked_at IS NULL AND NOT (file_key = ANY($2))`, now, pq.Array(keys), src.By.ID)
 	if err != nil {
 		return WaiverSync{}, fmt.Errorf("revoke removed waivers: %w", err)
 	}
 	n, _ := r.RowsAffected()
 	res.Revoked = int(n)
-	return res, tx.Commit()
+	// Recorded even when nothing changed: who asserted the file, and at
+	// which commit, is the point.
+	ev := Event{Kind: "waivers.file_synced", By: src.By, Subject: "waiver file", Details: struct {
+		Commit    string `json:"commit"`
+		Entries   int    `json:"entries"`
+		Created   int    `json:"created"`
+		Unchanged int    `json:"unchanged"`
+		Revoked   int    `json:"revoked"`
+	}{src.Commit, len(entries), res.Created, res.Unchanged, res.Revoked}}
+	if err := commitWithAudit(ctx, tx, ev); err != nil {
+		return WaiverSync{}, err
+	}
+	return res, nil
 }
 
 func sameWaiver(a, b WaiverInput) bool {
