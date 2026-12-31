@@ -1003,6 +1003,17 @@ false: an idle gate does not page. Three alerts are not about objectives:
 left, with SPIRE renewing at half; this works whatever the TTL, because
 the issue time is exported too), `DrawbridgeTargetDown` (the objectives
 are blind while it lasts) and `DrawbridgeDatabasePoolSaturated`.
+
+**Audit writes have no error budget.** Each failed write beside an answer
+is a denial that happened but is missing from the hash chain, so the
+target is zero, and alerting is by count, not by burn rate:
+`DrawbridgeAuditEventLost` opens a ticket on any loss in an hour, and
+`DrawbridgeAuditWritesFailing` pages at ten in ten minutes, which means
+the chain has stopped recording. Until then the Kubernetes audit log is
+the only record of deploy denials ("Audit log", below, says what it
+holds). The counter starts at zero for every kind; a series that first
+appears at 1 has no earlier sample, and `increase()` would miss the
+first loss.
 `promtool test rules` runs each alert against made-up series, firing and
 quiet (`make prom-check`, part of `make test-integration`). CI does not
 run it yet: CI would have to download Prometheus.
@@ -1180,6 +1191,155 @@ test signs in with the development certificates too.
 within the spread of two runs (docs/LOADTEST.md, "Database TLS"). The
 handshake is paid once per pooled connection, not per request.
 
+### Audit log: tamper-evident, not tamper-proof (phase 5)
+
+**What is recorded.** Security events, in one table, `audit_events`:
+
+| Kind | Recorded when | Subject |
+|---|---|---|
+| `scan.ingested` | a scan is stored (not an idempotent replay) | `scan N` |
+| `enrichment.applied` | risk scores are written | `findings` |
+| `waiver.created`, `waiver.revoked` | an ad-hoc waiver is made or revoked (not a second revoke) | `waiver N` |
+| `waivers.file_synced` | `policy/waivers.json` is loaded, even when nothing changed | `waiver file` |
+| `admission.denied`, `admission.would_deny` | the deploy gate denies a pod, or would in audit mode | `pod NS/NAME` |
+| `authz.denied` | a verified identity calls a route its roles do not allow | the route pattern |
+
+Each event has `seq` (gap-free, from 1), `at` (the database's clock),
+`kind`, `actor` (the caller's SPIFFE ID), `request_id` (the
+`X-Request-ID` that is also in the API's log), `subject`, `details`,
+`prev_hash` and `hash`. `details` is JSON, at most 64 KiB, built by the
+API from its own counts and identifiers: never scanner content (no titles,
+paths or package names from a report) and never a waiver's free-text
+reason. A deploy denial carries what the gate saw: the admission UID,
+namespace, pod, the deployer's username (made printable and cut to 256
+bytes by the webhook), CREATE or UPDATE, dry run or not, the mode, and per
+denied image its digest, violation count and first three reasons, each cut
+to 200 bytes. So a denial of 64 images with hundreds of findings each stays
+far under the limit (a test builds that case).
+
+**Not recorded:** TLS handshakes the API refuses (there is no verified
+identity to record, and anyone can cause them), stale certificates (401:
+the identity no longer verifies), and admissions that never reach the
+API: tag references, which an admission policy in the kube-apiserver
+refuses before the webhook is asked, and pods in namespaces the gate does
+not cover. Those stay in the logs, the metrics and the Kubernetes audit
+log.
+
+**The chain.** `hash = sha256(seq as 8 bytes || at || kind || actor ||
+request_id || subject || details || prev_hash)`, each text field preceded
+by its length in bytes as 4 bytes, big-endian, so no two different events
+encode the same. `at` is hashed as text, `YYYY-MM-DDTHH:MM:SS.ffffffZ`
+in UTC, because a timestamp's binary form is Postgres's business and the
+verifier is not Postgres. `details` is `text`, not `jsonb`: `jsonb`
+reorders keys and drops duplicates, so the bytes hashed would not be the
+bytes written. The first event links to 32 zero bytes. A `BEFORE INSERT`
+trigger does the chaining: it takes a transaction-level advisory lock,
+reads the last event, and sets `seq`, `at`, `prev_hash` and `hash`,
+whatever the insert said. The API never computes a hash, so a bug or a
+compromise in the API cannot write a wrong link, only a wrong event under
+its own name. Under READ COMMITTED each statement in the trigger takes a
+fresh snapshot after the lock is granted, so it sees the event committed
+just before; the primary key on `seq` turns any mistake there into an
+error rather than a fork (a test removed the lock: duplicate key). The
+functions run with `search_path = pg_catalog` and name
+`public.audit_events` in full, so a temporary table of the same name
+cannot feed the trigger a fake "last event" (a test tries).
+
+**Where the lock is taken, and for how long.** The lock serializes every
+writer of the log, so it must be held briefly. State changes (scans,
+enrichments, waivers) write their event in their own transaction, as its
+last statement, through one helper, `commitWithAudit`, that inserts and
+commits together: the lock is held from that insert to the `COMMIT`, and the event
+exists exactly when the change does. If the event cannot be written the
+whole action rolls back, with a 5 s `lock_timeout` so an ingest does not
+wait forever. The spike measured the alternative, the event first: lock
+waits of 4.4 s, and verdicts timing out during an ingest
+(`docs/LOADTEST.md`, "Audit log"). Deploy denials and refused calls are
+written beside the answer, in a transaction of their own, with a 100 ms
+`lock_timeout`; if that fails, the answer is sent anyway, the failure is
+logged with the request ID and counted in
+`drawbridge_audit_write_failures_total{kind}`. A denial is a denial
+whether or not it is recorded; turning a failed write into a 500 would
+change a precise "known exploited" into "could not decide", and in audit
+mode, where the webhook fails open, admit the pod with no warning at all.
+*Rejected:* failing the verdict when its event cannot be written, for those
+reasons. *Rejected:* a lock-free insert with a separate sequencer that
+chains events later. It never blocks a writer, but it can only prove the
+order the sequencer saw, and an event not yet chained is unprotected until
+it runs.
+
+**Who can write what.** The table belongs to `drawbridge`, the
+migrations' role. `drawbridge_api` may `SELECT` it and `INSERT` only
+the five fields an event brings (`kind`, `actor`, `request_id`,
+`subject`, `details`), never `seq`, `at` or a hash. The default
+privileges of migration 005 would have given it `UPDATE` and `DELETE`,
+so 006 revokes everything first. A second barrier, triggers refusing
+`UPDATE`, `DELETE` and `TRUNCATE`, stops the owner's ordinary
+statements too, and a mistake in a later migration. It does not stop the
+owner deliberately: an owner may disable its own table's triggers, which
+is why the owner is on the list of who can rewrite the log. Tested: as
+the API's role, each of update, delete, truncate, inserting a `seq`,
+disabling a trigger, `session_replication_role` and replacing a
+function is "permission denied"; as the owner, "append-only".
+
+**Verification happens outside the API.** `drawbridge audit verify`
+(`python/drawbridge/audit.py`) pages through `GET /v1/audit`,
+recomputes every hash with its own implementation (a shared test vector,
+`internal/store/testdata/audit_vector.json`, pins it to the
+database's), and checks that `seq` runs from 1 without gaps and that
+every event links to the one before. It names the first event that is
+wrong. Reading the log needs a new `auditor` role, held by the
+operators: the log names callers and the pods they deployed, more than
+`reader` needs. *Rejected:* a verify endpoint in the API. The API and its
+database are what is being checked; an answer from them that the log is
+intact is worth nothing if they are compromised.
+
+**What a pass shows, and what it does not.** Tamper-evident, not
+tamper-proof. Whoever can write the table directly can rewrite it: the
+schema owner (the migrations Job's identity, so whoever can mint its SVID:
+SPIRE or cluster admins), the superuser (anyone who may exec into
+`drawbridge-db-0`) and anyone holding the disk or a backup. One edited
+event fails verification at that event. But a rewrite that recomputes
+every hash after the edit passes, because the chain only proves the events
+agree with each other. The anchor closes that up to a point: `verify
+--anchor FILE` checks that the chain still passes through the `(seq,
+hash)` saved by the last check, then moves the anchor to the new head.
+The file must live where the API, its database and the cluster cannot
+write (an operator's machine, a ticket, a commit); `drawbridge audit head`
+prints the head to paste elsewhere. A rewrite of events up to the last
+anchor then fails; events after it are protected only from the next
+check on. And no check proves completeness: an event that was never
+written (an API compromised before it wrote it, a side write that timed
+out) leaves no gap, because `seq` is assigned when an event is written.
+The failure counter covers the second case; nothing in the log covers the
+first. The e2e test shows each of these on kind, including the rewrite
+that passes without an anchor and fails with one. *Rejected:* publishing
+heads to a public transparency log (Rekor). It would make the anchor
+independent of anyone here, but it puts a permanent, public record of an
+internal security log's activity outside the organization, and a network
+dependency on every check, to replace a file an operator keeps. A
+company-run witness (another team's storage, write-once) is the step up
+if one is needed.
+
+**What the Kubernetes audit log still covers.** The kube-apiserver's audit
+log (`deploy/kind/audit-policy.yaml`) records every pod admission at
+Metadata level with the webhooks' annotations
+(`gate.drawbridge.dev/decision`: allow, deny or would-deny; the reasons
+in audit mode), and every change to the gate itself in full: webhook
+configurations, admission policies, the signature policy, namespaces, and
+the deployments in `drawbridge-system`. So a deploy denial whose event
+was lost is still in that log, by pod and time, but without the
+violations, and that log is not hash-chained: it is as good as whoever
+keeps the control plane's disk. It records nothing about scans, waivers or
+API calls; those have only this chain and the API's own log.
+
+**Order of deployment.** The verdict request now carries the admission,
+and the API rejects unknown fields, so the API must be deployed before
+the webhook. An old webhook against a new API still works: the admission
+is optional, and without it a denial is not recorded. A caller other than
+the gate that sends an admission is refused and recorded as
+`authz.denied`: only the gate may say which pod it is asking about.
+
 ### Accepted risks
 
 Findings the owner has reviewed and accepted rather than fixed. Each has
@@ -1282,6 +1442,11 @@ webhooks and the API behind them on the other.
 | spiffe-helper in the database pod sees Postgres | The pod shares one process namespace so the helper can send SIGHUP; both run as uid 999; the helper image is pinned by digest | A compromised helper could signal Postgres or read its files through `/proc`. It already holds the database's private key. |
 | Downgrade to plain or unverified database traffic | Postgres: `hostnossl ... reject`, TLS 1.3 minimum. API: refuses a URL beyond loopback without `verify-full`, a client certificate and no password, and asks for TLS 1.3 | A password on loopback (CI's throwaway service containers) is still accepted. |
 | Pooled database connection outlives its certificate | The pool retires connections at a third of the certificate's lifetime; the e2e test checks every open connection's serial after four minutes of rotation | |
+| Audit log rewritten by whoever can write its table: the schema owner, the superuser, anyone with the disk or a backup | Hash chain recomputed by an independent verifier; the API's role may only insert an event's own fields and read; triggers refuse update, delete and truncate even to the owner; an anchor kept outside the cluster makes a rewrite up to it fail | Tamper-evident, not tamper-proof: a consistent rewrite of events after the last anchor passes (the e2e test shows it). |
+| A compromised API omits events, or writes false ones | The database, not the API, chains every event, and the API's role cannot change one once written, so what was recorded before the compromise stays as it was | The API writes the actor, so a compromised API can record anything under any name from then on; and the chain never proves completeness: an event never written leaves no gap. |
+| Audit write lost beside a deploy denial (lock or database trouble) | The answer is sent anyway; the loss is logged with the request ID and counted; any loss opens a ticket, ten in ten minutes page; the Kubernetes audit log still has the admission and its decision | That record has no violations and is not chained. |
+| A caller floods the log with refused requests | Only verified identities are recorded, by route pattern, never the path; each event is a few hundred bytes | No rate limit yet: the limits pull request. |
+| A temporary table named `audit_events` feeds the chain a fake last event | The chain's functions run with `search_path = pg_catalog` and name `public.audit_events`; a test creates the shadow table | |
 | Database password in a log | `store.Open` parses the URL itself and returns a fixed message when it does not parse; the parser's error, which quotes the URL, is dropped | Before, the same error came back from the first connection and was logged. |
 
 ## 7. What breaks first at scale

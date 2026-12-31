@@ -234,6 +234,45 @@ step. On a real database host with its own network, encryption is a
 larger share of the cost of moving 3 MB, though AES-GCM on current CPUs
 runs at gigabytes a second.
 
+## Audit log (phase 5)
+
+Every append to the audit log takes one advisory lock, so where a
+transaction takes it decides who waits. Before building it, a spike
+measured that on this machine: a spike API and the laptop's Postgres,
+denied-verdict requests at 50 a second, each writing an
+`admission.denied` event, while a 50,000-finding ingest ran. Lock wait
+is how long a write waited for the chain lock. These are the spike's
+figures, from the same trigger and lock as the branch, not a run of
+`make loadtest`. The raw results were not kept.
+
+| Audit insert in IngestScan | Ingest | Verdict p50 / p99 during the ingest | Longest lock wait | Lost events |
+|---|---|---|---|---|
+| Last, just before `COMMIT` (what was built) | 29.6 s | 3.4 / 7.8 ms (5.9 / 8.7 ms with no ingest) | under 0.1 ms (7.3 ms over the whole run) | 0 |
+| First, for contrast | 42.6 s | 10 s / 10 s: 1,624 of 2,131 requests timed out | 4.4 s | 494 |
+| First, with a 100 ms `lock_timeout` on the verdict's write | 41.1 s | 104 / 106 ms, all answered | 91 ms | 2,031 |
+
+With the event last, the ingest held the lock for 1.4 ms, its `COMMIT`.
+Throughput, separately: 1,059 audited verdicts a second with eight
+concurrent clients, p99 11.4 ms, every request answered. A Python
+recomputation of all 15,872 hashes from that run found the chain intact,
+and changing one row's `details` was reported at that row.
+
+**What changed because of it.** The event is the last statement of every
+transaction that changes state, through `commitWithAudit`, which inserts
+and commits together; and a verdict's event has its own transaction and a
+100 ms lock timeout, so the third row's 104 ms is the worst a verdict can
+wait even when a writer misbehaves. The spike ran before the load test's
+fixes, on the ingest that wrote one finding per statement, which is why
+50,000 findings took 29.6 s there and about 2 s in the tables above; it
+measured the lock, not the ingest.
+
+**What `make loadtest` does not measure.** Its verdict requests come from
+the development operator, not the gate, so they carry no admission and
+write no event. Each ingest writes one event, a few hundred bytes. The
+development PKI has no gate identity; adding one only for the load test
+would put a second identity with the gate's role into
+`policy/identities.json`.
+
 ## Reading the API's own metrics
 
 The run ends by scraping `/metrics` as the development Prometheus

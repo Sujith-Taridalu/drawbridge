@@ -528,6 +528,53 @@ of `scripts/gate-up.sh`. Locally: `scripts/dev-db.sh` and
 - The image's entrypoint wants a superuser password. Where does this one
   come from, who knows it, and why not `POSTGRES_HOST_AUTH_METHOD=trust`?
 
+### 24. The audit log: `006_audit_log.sql`, `internal/store/audit.go`, `python/drawbridge/audit.py`
+
+Start with `internal/store/migrations/006_audit_log.sql`: the table's
+checks, `audit_field` and `audit_hash`, then `audit_chain` (the
+trigger) and the grants at the end. Then `internal/store/audit.go`
+(`insertEvent`, `commitWithAudit`, `AppendAudit`) and where each
+action calls it: the end of `IngestScan` and `ApplyEnrichment` in
+`postgres.go`, `CreateWaiver`, `RevokeWaiver` and `SyncWaiverFile` in
+`gate.go`. In the API: `internal/api/audit.go` (`recordBeside`,
+`admissionInput.validate`, `recordDenials`), the admission in
+`handleVerdicts` (`gate.go`), and `authorize` in `auth.go`. In the
+webhook: `admissionOf` in `internal/admission/admission.go`. Then the
+verifier, `python/drawbridge/audit.py`, and `cmd_audit_verify` in
+`cli.py`. Tests: `audit_test.go` in `internal/store` and
+`internal/api`, `TestTheAdmissionIsDescribedToTheAPI`,
+`python/tests/test_audit.py`, the audit alerts in
+`deploy/prometheus/rules_test.yml`, and the "audit log" section of
+`scripts/e2e-kind.sh`.
+
+Go ideas: a `struct` literal with anonymous types for JSON details,
+`errors.As` to read a SQLSTATE from the driver's error (in the tests), a helper that
+owns both the last statement and the commit so the rule cannot be broken
+by a caller.
+
+- Why does the database compute the hash, not the API, and what would a
+  compromised API still be able to do?
+- Walk through what happens when two transactions append at once. Where
+  does each wait, what snapshot does each read the last event from, and
+  what stops them both from writing seq 8?
+- Why is each field preceded by its length? Construct two events that
+  would hash the same if the fields were just concatenated.
+- Why is `details` stored as `text` and not `jsonb`, and why is `at`
+  hashed as a formatted string?
+- Why is an ingest's event its last statement, and what did the spike
+  measure when it was the first?
+- A deploy denial's event has a 100 ms lock timeout and is not in the
+  verdict's transaction. Why is it allowed to fail, and how do you find
+  out when it does?
+- What does `SET search_path = pg_catalog` on the functions protect
+  against? Show the attack.
+- The API's role can insert into `audit_events`. Why can it not set
+  `seq` or `hash`, and what stops the table's owner from updating a
+  row?
+- Who can still rewrite the log, and exactly what does the anchor change
+  about that? What does a passing `verify` never prove?
+- Why does verification run in the CLI and not in an API endpoint?
+
 ## System design practice
 
 Use the project as rehearsal. Take ten minutes each, out loud:

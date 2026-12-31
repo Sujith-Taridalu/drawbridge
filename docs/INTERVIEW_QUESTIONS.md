@@ -287,3 +287,25 @@ of the certificate's lifetime.
    client certificate, but CI still uses a password on loopback. Why is
    that line drawn at loopback, and what does `hostaddr` have to do with
    it?
+
+## Task: phase 5, audit log
+
+Security events (scans, scores, waiver changes, deploy denials, refused
+calls) now go into a hash-chained, append-only table chained by a database
+trigger, and `drawbridge audit verify` recomputes the chain outside the
+API against an anchor kept outside the cluster.
+
+1. The log is "tamper-evident, not tamper-proof". Who can still rewrite
+   it, what does a rewrite look like to `verify` with and without an
+   anchor, and what can no check of the chain ever prove?
+2. Every append takes one advisory lock. Why is a scan's event the last
+   statement of its transaction, what did the spike measure with it first,
+   and what does `commitWithAudit` make impossible?
+3. A deploy denial is answered even when its event cannot be written. Why
+   not fail the verdict instead, what does the failure counter alert on,
+   and what does the Kubernetes audit log still record?
+4. The hash is computed by a trigger, from length-prefixed fields, over
+   `details` stored as text. Why each of those three choices?
+5. The API's role can only insert five columns and read. Name every other
+   way it might try to change the log, and what stops each one (the store
+   test tries them all).

@@ -102,5 +102,5 @@ make e2e-kind           # deploy gate end-to-end test on a throwaway cluster
    **Done** (on kind). Next: GitHub OIDC for CI, scans attested by CI.
 5. Hardening: short-lived database credentials, hash-chained audit log,
    metrics, rate limits, load test. **In progress:** metrics, SLOs, the
-   load test and database certificate sign-in done.
+   load test, database certificate sign-in and the audit log done.
 6. Stretch: simulated attestation check before secrets are released.
