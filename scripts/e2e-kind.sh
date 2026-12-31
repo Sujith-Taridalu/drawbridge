@@ -89,11 +89,14 @@ refused() {
   if out=$("$@" 2>&1); then return 1; fi
   grep -qF -- "$want" <<<"$out"
 }
-# The serial of the certificate the API presents now.
-# s_client sends no certificate, so the server ends the handshake, but
-# only after sending its own.
+# The serial of the certificate the API presents now. s_client presents
+# the probe's SVID (minted under "identities"; an ID with no roles) so
+# that the handshake completes: see refused_at_handshake for what a
+# handshake the API ends does to the forward. Without the SVID, on kind,
+# the forward died after 8 to 10 probes.
 api_serial() {
-  { openssl s_client -connect 127.0.0.1:18445 -servername drawbridge-api.drawbridge-system.svc </dev/null 2>/dev/null || true; } |
+  { openssl s_client -connect 127.0.0.1:18445 -servername drawbridge-api.drawbridge-system.svc \
+      -cert "$work/as-probe/svid.pem" -key "$work/as-probe/svid_key.pem" </dev/null 2>/dev/null || true; } |
     openssl x509 -noout -serial
 }
 # How many times each webhook replica has logged "identity reloaded".
@@ -126,6 +129,14 @@ start_forward() {
     echo "port-forward attempt $attempt did not reach the API" >&2
   done
   fail "the port-forward to the API did not start" "$(cat "$work/forward.log")"
+}
+# refused_at_handshake DESC DIR: the API refuses the SVID in DIR at the
+# handshake. A handshake the API ends can leave the connection reset, and
+# kubectl port-forward exits on a reset ("lost connection to pod"), so the
+# forward is started again for the checks after it.
+refused_at_handshake() {
+  once "$1" refused "cannot reach" as "$2" summary
+  start_forward
 }
 # scrape DIR NAME PORT LOCAL: GET /metrics as the SVID in DIR, through a
 # port-forward on LOCAL, checking the server's certificate for NAME the way
@@ -282,6 +293,9 @@ grep -qF '"gate.drawbridge.dev/decision":"would-deny"' <<<"$pod_events" \
 ok "the audit log marks the pod admitted in audit mode as would-deny"
 
 section "identities"
+# For api_serial; it must outlast the rotation section, about seven
+# minutes from here.
+scripts/mint-svid.sh "spiffe://$TD/operator/e2e-probe" "$work/as-probe" 15m
 start_forward
 out=$(api scan 1)
 grep -qF "uploaded by: spiffe://$TD/operator/kubernetes-admin" <<<"$out" || fail "scan 1 does not name its uploader" "$out"
@@ -308,7 +322,7 @@ mkdir -p "$work/as-rogue"
 cp "$work/rogue/operator.pem" "$work/as-rogue/svid.pem"
 cp "$work/rogue/operator-key.pem" "$work/as-rogue/svid_key.pem"
 cp "$work/rogue/trust.pem" "$work/as-rogue/bundle.pem"
-once "the operator's ID from another CA is refused at the handshake" refused "cannot reach" as "$work/as-rogue" summary
+refused_at_handshake "the operator's ID from another CA is refused at the handshake" "$work/as-rogue"
 # Used again after the rotations below, by which time it has expired.
 scripts/mint-svid.sh "spiffe://$TD/operator/kubernetes-admin" "$work/as-short" 1m
 as "$work/as-short" summary >/dev/null || fail "a fresh one-minute certificate was refused" ""
@@ -359,7 +373,7 @@ restarts=$(k -n drawbridge-system get pods -l 'app in (drawbridge-api,drawbridge
   -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.restartCount}{" "}{end}{end}')
 [[ "$restarts" =~ ^(0 )+$ ]] || fail "a container restarted to pick up a certificate" "$restarts"
 ok "the API's certificate rotated with no restart"
-once "the one-minute certificate, now expired, is refused" refused "cannot reach" as "$work/as-short" summary
+refused_at_handshake "the one-minute certificate, now expired, is refused" "$work/as-short"
 
 section "metrics"
 PROM_ID=spiffe://$TD/ns/monitoring/sa/prometheus
