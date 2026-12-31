@@ -43,10 +43,12 @@ type fakeVerdicts struct {
 	verdicts map[string]Verdict
 	err      error
 	asked    [][]string
+	about    []Admission
 }
 
-func (f *fakeVerdicts) Verdicts(_ context.Context, digests []string) (map[string]Verdict, error) {
+func (f *fakeVerdicts) Verdicts(_ context.Context, digests []string, about Admission) (map[string]Verdict, error) {
 	f.asked = append(f.asked, digests)
+	f.about = append(f.about, about)
 	return f.verdicts, f.err
 }
 
@@ -247,6 +249,31 @@ func TestTooManyImages(t *testing.T) {
 	}
 }
 
+// The API is told which admission it is judging, so that it can record a
+// denial with the pod and who deployed it.
+func TestTheAdmissionIsDescribedToTheAPI(t *testing.T) {
+	src := allow(d1, d2)
+	req := fixture(t, "pod-create.json")
+	yes := true
+	req.DryRun = &yes
+	Decide(context.Background(), req, src, Audit)
+	want := Admission{UID: "7f0b2a5e-1d0c-4b8e-9b55-0a6c1b2f3d01", Namespace: "apps", Name: "web",
+		User: "kubernetes-admin", Operation: "CREATE", DryRun: true, Mode: Audit}
+	if len(src.about) != 1 || src.about[0] != want {
+		t.Errorf("about = %+v, want %+v", src.about, want)
+	}
+
+	// A username the API would refuse is made safe here instead: refusing
+	// it would deny the pod as "could not decide".
+	req.UserInfo.Username = "eve\x1b[2J\nforged" + strings.Repeat("e", 300) + "\xff"
+	src = allow(d1, d2)
+	Decide(context.Background(), req, src, Enforce)
+	user := src.about[0].User
+	if len(user) > maxUser || !utf8.ValidString(user) || strings.ContainsAny(user, "\x1b\n") || !strings.HasPrefix(user, "eve?[2J?forged") {
+		t.Errorf("user = %q (%d bytes)", user, len(user))
+	}
+}
+
 func TestTruncateKeepsRunesWhole(t *testing.T) {
 	if got := truncate("short", 10); got != "short" {
 		t.Errorf("truncate(short) = %q", got)
@@ -290,7 +317,7 @@ func TestAPIClientBadAnswers(t *testing.T) {
 	} {
 		url, id := apiServer(t, h)
 		c, _ := NewAPIClient(url, apiID, id, time.Second)
-		if _, err := c.Verdicts(context.Background(), []string{d1}); err == nil {
+		if _, err := c.Verdicts(context.Background(), []string{d1}, Admission{}); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
@@ -375,7 +402,10 @@ func apiServer(t *testing.T, h http.Handler) (string, *mtls.Source) {
 func TestAPIClient(t *testing.T) {
 	var got struct {
 		caller, auth string
-		body         map[string][]string
+		body         struct {
+			Digests   []string  `json:"digests"`
+			Admission Admission `json:"admission"`
+		}
 	}
 	url, id := apiServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got.caller = r.TLS.PeerCertificates[0].URIs[0].String()
@@ -391,11 +421,12 @@ func TestAPIClient(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	vs, err := c.Verdicts(context.Background(), []string{d1})
+	about := Admission{UID: "u-1", Namespace: "apps", Name: "web", User: "alice", Operation: "CREATE", Mode: Enforce}
+	vs, err := c.Verdicts(context.Background(), []string{d1}, about)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.caller != webhookID || got.auth != "" || len(got.body["digests"]) != 1 {
+	if got.caller != webhookID || got.auth != "" || len(got.body.Digests) != 1 || got.body.Admission != about {
 		t.Errorf("request: caller %q, Authorization %q, body %v", got.caller, got.auth, got.body)
 	}
 	if v := vs[d1]; v.Allowed || v.Reasons[0] != "never scanned by Drawbridge" {
@@ -408,7 +439,7 @@ func TestAPIClientRefusesTheWrongServer(t *testing.T) {
 		t.Error("the request reached a server with the wrong identity")
 	}))
 	c, _ := NewAPIClient(url, "spiffe://"+trustDomain+"/not-the-api", id, time.Second)
-	if _, err := c.Verdicts(context.Background(), []string{d1}); err == nil {
+	if _, err := c.Verdicts(context.Background(), []string{d1}, Admission{}); err == nil {
 		t.Error("a server with another SPIFFE ID was accepted")
 	}
 }
@@ -424,7 +455,7 @@ func TestAPIClientUsesTheNewCertificateAfterReload(t *testing.T) {
 	first := testCA.Issue(t, webhookID, mtlstest.Options{})
 	id, dir := identity(t, first, testCA)
 	c, _ := NewAPIClient(url, apiID, id, time.Second)
-	if _, err := c.Verdicts(context.Background(), []string{d1}); err != nil {
+	if _, err := c.Verdicts(context.Background(), []string{d1}, Admission{}); err != nil {
 		t.Fatal(err)
 	}
 	second := testCA.Issue(t, webhookID, mtlstest.Options{})
@@ -432,7 +463,7 @@ func TestAPIClientUsesTheNewCertificateAfterReload(t *testing.T) {
 	if changed, err := id.Reload(); !changed || err != nil {
 		t.Fatalf("Reload = %v, %v", changed, err)
 	}
-	if _, err := c.Verdicts(context.Background(), []string{d1}); err != nil {
+	if _, err := c.Verdicts(context.Background(), []string{d1}, Admission{}); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{first.Cert.SerialNumber.Text(16), second.Cert.SerialNumber.Text(16)}
@@ -466,7 +497,7 @@ func TestAPIClientRetriesOnlyAStaleCertificate(t *testing.T) {
 			_, _ = io.WriteString(w, `{"verdicts": [{"digest": "`+d1+`", "allowed": true, "reasons": []}]}`)
 		}))
 		c, _ := NewAPIClient(url, apiID, id, time.Second)
-		_, err := c.Verdicts(context.Background(), []string{d1})
+		_, err := c.Verdicts(context.Background(), []string{d1}, Admission{})
 		if n != tc.requests || (err == nil) != tc.ok {
 			t.Errorf("%s: %d requests, err = %v; want %d requests, ok=%v", name, n, err, tc.requests, tc.ok)
 		}
@@ -479,14 +510,14 @@ func TestAPIClientErrors(t *testing.T) {
 		_, _ = io.WriteString(w, `{"error": "spiffe://test/webhook may not call POST /v1/verdicts"}`)
 	}))
 	c, _ := NewAPIClient(url, apiID, id, time.Second)
-	if _, err := c.Verdicts(context.Background(), []string{d1}); err == nil || !strings.Contains(err.Error(), "403") {
+	if _, err := c.Verdicts(context.Background(), []string{d1}, Admission{}); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Errorf("err = %v", err)
 	}
 
 	// A redirect is not followed: it would send the request elsewhere.
 	redirect, id := apiServer(t, http.RedirectHandler("https://example.com/", http.StatusTemporaryRedirect))
 	c, _ = NewAPIClient(redirect, apiID, id, time.Second)
-	if _, err := c.Verdicts(context.Background(), []string{d1}); err == nil {
+	if _, err := c.Verdicts(context.Background(), []string{d1}, Admission{}); err == nil {
 		t.Error("a redirect answer was taken as a verdict")
 	}
 
@@ -494,7 +525,7 @@ func TestAPIClientErrors(t *testing.T) {
 		time.Sleep(300 * time.Millisecond)
 	}))
 	c, _ = NewAPIClient(slow, apiID, id, 50*time.Millisecond)
-	if _, err := c.Verdicts(context.Background(), []string{d1}); err == nil {
+	if _, err := c.Verdicts(context.Background(), []string{d1}, Admission{}); err == nil {
 		t.Error("a slow API did not time out")
 	}
 }

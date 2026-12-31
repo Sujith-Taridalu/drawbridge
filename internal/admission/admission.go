@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 // Review is admission.k8s.io/v1 AdmissionReview, the parts we use.
@@ -34,8 +35,15 @@ type Request struct {
 	Name        string          `json:"name,omitempty"`
 	Operation   string          `json:"operation"`
 	DryRun      *bool           `json:"dryRun,omitempty"`
+	UserInfo    UserInfo        `json:"userInfo"`
 	Object      json.RawMessage `json:"object"`
 	OldObject   json.RawMessage `json:"oldObject,omitempty"`
+}
+
+// UserInfo is who made the request, as the kube-apiserver authenticated
+// them.
+type UserInfo struct {
+	Username string `json:"username"`
 }
 
 // GroupKind is the request's kind (group "" and kind "Pod" for pods).
@@ -124,7 +132,37 @@ type Verdict struct {
 // Verdicts is where verdicts come from: the Drawbridge API in production,
 // a fake in tests.
 type Verdicts interface {
-	Verdicts(ctx context.Context, digests []string) (map[string]Verdict, error)
+	Verdicts(ctx context.Context, digests []string, about Admission) (map[string]Verdict, error)
+}
+
+// Admission says which admission a verdict request is for, so that the API
+// records each denial in its audit log with the pod and who deployed it.
+type Admission struct {
+	UID       string `json:"uid"` // the AdmissionReview's, also in the API server's audit log
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	User      string `json:"user"`
+	Operation string `json:"operation"`
+	DryRun    bool   `json:"dry_run"`
+	Mode      Mode   `json:"mode"`
+}
+
+// maxUser is the API's limit on the deploying user's name.
+const maxUser = 256
+
+// admissionOf describes req for the API. The username is the
+// authenticator's text: control characters become "?" and a long one is
+// cut, so that an odd name cannot make the API refuse the question, which
+// would deny the pod as "could not decide".
+func admissionOf(req *Request, mode Mode) Admission {
+	user := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return '?'
+		}
+		return r
+	}, strings.ToValidUTF8(req.UserInfo.Username, "?"))
+	return Admission{UID: req.UID, Namespace: req.Namespace, Name: req.Name, User: truncate(user, maxUser),
+		Operation: req.Operation, DryRun: req.DryRun != nil && *req.DryRun, Mode: mode}
 }
 
 // Mode is how the webhook acts on a bad pod.
@@ -171,7 +209,7 @@ func Decide(ctx context.Context, req *Request, src Verdicts, mode Mode) Decision
 		return d
 	}
 
-	reasons, checked := podReasons(ctx, req.Object, alreadyAdmitted(req), src)
+	reasons, checked := podReasons(ctx, req.Object, alreadyAdmitted(req), src, admissionOf(req, mode))
 	d.Reasons, d.Checked = reasons, checked
 	switch {
 	case len(reasons) == 0:
@@ -216,7 +254,7 @@ func alreadyAdmitted(req *Request) map[string]bool {
 }
 
 // podReasons says why the pod may not run, if it may not.
-func podReasons(ctx context.Context, object json.RawMessage, known map[string]bool, src Verdicts) (reasons []string, checked int) {
+func podReasons(ctx context.Context, object json.RawMessage, known map[string]bool, src Verdicts, about Admission) (reasons []string, checked int) {
 	all, err := Images(object)
 	if err != nil {
 		return []string{"could not decide: " + err.Error()}, 0
@@ -251,7 +289,7 @@ func podReasons(ctx context.Context, object json.RawMessage, known map[string]bo
 		return append(reasons, fmt.Sprintf("the pod names %d distinct images; the limit is %d", len(digests), maxDigests)), len(images)
 	}
 
-	verdicts, err := src.Verdicts(ctx, digests)
+	verdicts, err := src.Verdicts(ctx, digests, about)
 	if err != nil {
 		// Not a policy denial: nobody could judge the pod. In enforce mode
 		// this still denies (fail closed); the message says why.
