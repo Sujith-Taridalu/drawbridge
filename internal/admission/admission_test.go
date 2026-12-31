@@ -530,6 +530,47 @@ func TestAPIClientErrors(t *testing.T) {
 	}
 }
 
+// Only a failure that says nothing about the images may be answered from
+// the cache; an answer the API chose to give may not.
+func TestAPIClientSaysWhenTheAPICouldNotAnswer(t *testing.T) {
+	status := func(code int) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(code)
+			_, _ = io.WriteString(w, `{"error": "no"}`)
+		}
+	}
+	for name, c := range map[string]struct {
+		h           http.HandlerFunc
+		unavailable bool
+	}{
+		"500":         {status(500), true},
+		"503":         {status(503), true},
+		"429":         {status(429), true},
+		"403":         {status(403), false},
+		"400":         {status(400), false},
+		"404":         {status(404), false},
+		"200 garbled": {func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "<html>") }, false},
+		"too slow":    {func(w http.ResponseWriter, r *http.Request) { time.Sleep(300 * time.Millisecond) }, true},
+	} {
+		url, id := apiServer(t, c.h)
+		cl, _ := NewAPIClient(url, apiID, id, 50*time.Millisecond)
+		_, err := cl.Verdicts(context.Background(), []string{d1}, Admission{})
+		if err == nil || Unavailable(err) != c.unavailable {
+			t.Errorf("%s: err = %v, unavailable = %v, want %v", name, err, Unavailable(err), c.unavailable)
+		}
+	}
+
+	// Nothing listening.
+	url, id := apiServer(t, status(200))
+	cl, _ := NewAPIClient(url, apiID, id, time.Second)
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closed.Close()
+	cl.base = "https://" + closed.Listener.Addr().String()
+	if _, err := cl.Verdicts(context.Background(), []string{d1}, Admission{}); !Unavailable(err) {
+		t.Errorf("connection refused: err = %v", err)
+	}
+}
+
 func TestNewAPIClientRefusesUnsafeSettings(t *testing.T) {
 	_, id := apiServer(t, http.NotFoundHandler())
 	for _, base := range []string{

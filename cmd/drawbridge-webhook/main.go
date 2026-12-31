@@ -17,6 +17,8 @@
 //	DRAWBRIDGE_TLS_KEY         its private key (default /tls/tls.key)
 //	DRAWBRIDGE_METRICS_CLIENTS SPIFFE IDs allowed to read /metrics, comma-separated (unset: no metrics listener)
 //	DRAWBRIDGE_METRICS_ADDR    the metrics listener's address (default :9443)
+//	DRAWBRIDGE_VERDICT_CACHE_TTL how long a verdict may be used when the API cannot answer
+//	                           (default 1m, at most 1m; 0 turns the cache off)
 //
 // Two certificates, for two different peers: the kube-apiserver calls the
 // webhook and checks the serving certificate against the caBundle in the
@@ -94,8 +96,14 @@ func run(ctx context.Context, log *slog.Logger) error {
 		return fmt.Errorf("load TLS certificate: %w", err)
 	}
 
+	ttl, err := cacheTTL(os.Getenv("DRAWBRIDGE_VERDICT_CACHE_TTL"))
+	if err != nil {
+		return err
+	}
+
 	reg := metrics.NewRegistry()
 	m := admission.NewMetrics(reg)
+	verdicts := verdictSource(client, m, ttl)
 	metrics.RegisterProcess(reg, id.Certificate)
 	metricsSrv, err := metricsServer(id, reg)
 	if err != nil {
@@ -103,7 +111,7 @@ func run(ctx context.Context, log *slog.Logger) error {
 	}
 
 	mux := http.NewServeMux()
-	mux.Handle("POST /validate", &admission.Handler{Verdicts: m.Instrument(client), Mode: mode,
+	mux.Handle("POST /validate", &admission.Handler{Verdicts: verdicts, Mode: mode,
 		Timeout: apiTimeout, Log: log, Metrics: m})
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -123,7 +131,7 @@ func run(ctx context.Context, log *slog.Logger) error {
 
 	serveErr := make(chan error, 2)
 	go func() {
-		log.Info("listening", "addr", addr, "mode", mode, "id", id.ID())
+		log.Info("listening", "addr", addr, "mode", mode, "id", id.ID(), "verdict_cache_ttl", ttl.String())
 		// The certificate is already in TLSConfig, so no file names here.
 		serveErr <- srv.ListenAndServeTLS("", "")
 	}()
@@ -176,6 +184,31 @@ func metricsServer(id *mtls.Source, reg *metrics.Registry) (*http.Server, error)
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    64 << 10,
 	}, nil
+}
+
+// verdictSource puts the cache outside Instrument, so that a failed call
+// to the API is still counted as one, against the availability objective,
+// even when the cache decides the pod.
+func verdictSource(api admission.Verdicts, m *admission.Metrics, ttl time.Duration) admission.Verdicts {
+	v := m.Instrument(api)
+	if ttl > 0 {
+		v = admission.NewCache(v, ttl)
+	}
+	return v
+}
+
+// cacheTTL reads DRAWBRIDGE_VERDICT_CACHE_TTL. Unset means the longest
+// allowed; a longer one is refused rather than cut, so a typo cannot
+// quietly change how stale an allow may be.
+func cacheTTL(s string) (time.Duration, error) {
+	if s == "" {
+		return admission.MaxCacheTTL, nil
+	}
+	ttl, err := time.ParseDuration(s)
+	if err != nil || ttl < 0 || ttl > admission.MaxCacheTTL {
+		return 0, fmt.Errorf("DRAWBRIDGE_VERDICT_CACHE_TTL must be a duration from 0 to %s, got %q", admission.MaxCacheTTL, s)
+	}
+	return ttl, nil
 }
 
 func envOr(key, fallback string) string {

@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Sujith-Taridalu/drawbridge/internal/admission"
 	"github.com/Sujith-Taridalu/drawbridge/internal/metrics"
 	"github.com/Sujith-Taridalu/drawbridge/internal/mtls"
 	"github.com/Sujith-Taridalu/drawbridge/internal/mtls/mtlstest"
@@ -64,6 +65,53 @@ func TestRunRefusesBadConfiguration(t *testing.T) {
 	t.Setenv("DRAWBRIDGE_SVID_CERT", "")
 	if err := run(context.Background(), log); err == nil || !strings.Contains(err.Error(), "must all be set") {
 		t.Errorf("no SVID: err = %v", err)
+	}
+}
+
+func TestCacheTTL(t *testing.T) {
+	for in, want := range map[string]time.Duration{"": time.Minute, "0": 0, "0s": 0, "30s": 30 * time.Second, "1m": time.Minute} {
+		if got, err := cacheTTL(in); err != nil || got != want {
+			t.Errorf("%q: %v, %v; want %v", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"61s", "1h", "-1s", "soon", "60"} {
+		if _, err := cacheTTL(in); err == nil {
+			t.Errorf("%q was accepted", in)
+		}
+	}
+}
+
+// flaky answers once, then is the real client to an API nobody serves.
+type flaky struct {
+	calls int
+	down  *admission.APIClient
+}
+
+func (f *flaky) Verdicts(ctx context.Context, digests []string, about admission.Admission) (map[string]admission.Verdict, error) {
+	f.calls++
+	if f.calls > 1 {
+		return f.down.Verdicts(ctx, digests, about)
+	}
+	return map[string]admission.Verdict{digests[0]: {Digest: digests[0], Allowed: true}}, nil
+}
+
+func TestAFailedCallIsCountedEvenWhenTheCacheAnswers(t *testing.T) {
+	reg := metrics.NewRegistry()
+	down, err := admission.NewAPIClient("https://127.0.0.1:1", apiID, source(t, mtlstest.NewCA(t, "test CA"), webhookID), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := verdictSource(&flaky{down: down}, admission.NewMetrics(reg), time.Minute)
+	const d = "sha256:93b4f29a83bd24e319bb44a1c4a1fd7819a9dd14e419cf27e6ed4ddf5f70da4f"
+	for i := 0; i < 2; i++ {
+		if _, err := src.Verdicts(context.Background(), []string{d}, admission.Admission{}); err != nil {
+			t.Fatalf("call %d: %v", i+1, err)
+		}
+	}
+	var b strings.Builder
+	reg.WriteTo(&b)
+	if !strings.Contains(b.String(), `drawbridge_webhook_verdict_requests_total{result="error"} 1`) {
+		t.Errorf("the failed call was not counted:\n%s", b.String())
 	}
 }
 

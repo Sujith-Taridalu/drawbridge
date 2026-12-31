@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -127,6 +128,11 @@ type Verdict struct {
 	Digest  string   `json:"digest"`
 	Allowed bool     `json:"allowed"`
 	Reasons []string `json:"reasons"`
+
+	// Set by Cache when the API could not answer and this verdict was
+	// kept from an earlier answer, Age ago.
+	Cached bool          `json:"-"`
+	Age    time.Duration `json:"-"`
 }
 
 // Verdicts is where verdicts come from: the Drawbridge API in production,
@@ -192,6 +198,8 @@ type Decision struct {
 	Response Response
 	Reasons  []string
 	Checked  int
+	Cached   int           // images decided from the webhook's cache because the API could not answer
+	CacheAge time.Duration // the oldest cached verdict used
 }
 
 // Decide answers one admission request.
@@ -209,8 +217,9 @@ func Decide(ctx context.Context, req *Request, src Verdicts, mode Mode) Decision
 		return d
 	}
 
-	reasons, checked := podReasons(ctx, req.Object, alreadyAdmitted(req), src, admissionOf(req, mode))
-	d.Reasons, d.Checked = reasons, checked
+	j := podReasons(ctx, req.Object, alreadyAdmitted(req), src, admissionOf(req, mode))
+	reasons := j.reasons
+	d.Reasons, d.Checked, d.Cached, d.CacheAge = j.reasons, j.checked, j.cached, j.age
 	switch {
 	case len(reasons) == 0:
 		d.Response.AuditAnnotations = map[string]string{"decision": "allow"}
@@ -229,6 +238,15 @@ func Decide(ctx context.Context, req *Request, src Verdicts, mode Mode) Decision
 		d.Response.Allowed = false
 		d.Response.Status = &Status{Code: 403, Message: truncate("drawbridge: "+strings.Join(reasons, "; "), maxMessageLen)}
 		d.Response.AuditAnnotations = map[string]string{"decision": "deny"}
+	}
+	// Said to the deployer and written to the API server's audit log: the
+	// API recorded nothing about this admission, so the Kubernetes audit
+	// log is where it is found.
+	if d.Cached > 0 {
+		d.Response.AuditAnnotations["verdicts"] = "cache"
+		d.Response.Warnings = append([]string{fmt.Sprintf(
+			"drawbridge: the Drawbridge API could not answer; %d image(s) decided from verdicts up to %ds old",
+			d.Cached, int(d.CacheAge.Round(time.Second)/time.Second))}, d.Response.Warnings...)
 	}
 	return d
 }
@@ -253,12 +271,21 @@ func alreadyAdmitted(req *Request) map[string]bool {
 	return known
 }
 
+// judgement is what podReasons found.
+type judgement struct {
+	reasons []string
+	checked int
+	cached  int           // images decided from cached verdicts
+	age     time.Duration // the oldest of those
+}
+
 // podReasons says why the pod may not run, if it may not.
-func podReasons(ctx context.Context, object json.RawMessage, known map[string]bool, src Verdicts, about Admission) (reasons []string, checked int) {
+func podReasons(ctx context.Context, object json.RawMessage, known map[string]bool, src Verdicts, about Admission) judgement {
 	all, err := Images(object)
 	if err != nil {
-		return []string{"could not decide: " + err.Error()}, 0
+		return judgement{reasons: []string{"could not decide: " + err.Error()}}
 	}
+	var reasons []string
 	var images []Image
 	for _, img := range all {
 		if !known[img.Ref] {
@@ -282,24 +309,32 @@ func podReasons(ctx context.Context, object json.RawMessage, known map[string]bo
 			digests = append(digests, d)
 		}
 	}
+	j := judgement{checked: len(images)}
 	if len(digests) == 0 {
-		return reasons, len(images)
+		j.reasons = reasons
+		return j
 	}
 	if len(digests) > maxDigests {
-		return append(reasons, fmt.Sprintf("the pod names %d distinct images; the limit is %d", len(digests), maxDigests)), len(images)
+		j.reasons = append(reasons, fmt.Sprintf("the pod names %d distinct images; the limit is %d", len(digests), maxDigests))
+		return j
 	}
 
 	verdicts, err := src.Verdicts(ctx, digests, about)
 	if err != nil {
 		// Not a policy denial: nobody could judge the pod. In enforce mode
 		// this still denies (fail closed); the message says why.
-		return append(reasons, "could not decide: "+err.Error()), len(images)
+		j.reasons = append(reasons, "could not decide: "+err.Error())
+		return j
 	}
 	for i, img := range images {
 		if pinned[i] == "" {
 			continue
 		}
 		v, ok := verdicts[pinned[i]]
+		if ok && v.Cached {
+			j.cached++
+			j.age = max(j.age, v.Age)
+		}
 		switch {
 		case !ok:
 			reasons = append(reasons, fmt.Sprintf("%s: could not decide: Drawbridge returned no verdict for %s", img.Field, short(pinned[i])))
@@ -307,7 +342,8 @@ func podReasons(ctx context.Context, object json.RawMessage, known map[string]bo
 			reasons = append(reasons, fmt.Sprintf("%s (%s): %s", img.Field, short(pinned[i]), strings.Join(v.Reasons, "; ")))
 		}
 	}
-	return reasons, len(images)
+	j.reasons = reasons
+	return j
 }
 
 // short shortens a digest for messages: sha256:93b4f29a83bd.
