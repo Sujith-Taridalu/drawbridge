@@ -558,4 +558,73 @@ EOF
 no_identity() { out=$(k -n drawbridge-system logs impostor -c spiffe-helper 2>&1); grep -qi "no identity issued" <<<"$out"; }
 check "a pod with the webhook's label but another service account gets no identity from SPIRE" no_identity
 
+section "audit log"
+# Last, because it ends by tampering with the log. Everything above was
+# recorded as it happened; these checks find a few of those events.
+events=$(api audit events)
+# find_event PYTHON-CONDITION: the first event (e, with its details as d)
+# that matches, as JSON; fails if none does.
+find_event() {
+  out=$(python3 -c '
+import json, sys
+for line in sys.stdin:
+    e = json.loads(line)
+    d = json.loads(e["details"])
+    if eval(" ".join(sys.argv[1].split())):
+        print(line, end="")
+        sys.exit(0)
+sys.exit(1)' "$1" <<<"$events")
+}
+# On failure, say which kinds there were, and how many of each.
+kinds() { python3 -c 'import collections, json, sys; print(dict(collections.Counter(json.loads(l)["kind"] for l in sys.stdin)))' <<<"$events"; }
+check_event() { if find_event "$2"; then ok "$1"; else fail "$1" "no such event among $(kinds)"; fi; }
+check_event "a deploy denial is recorded with the webhook as actor and the pod, deployer and admission UID" \
+  "e['kind'] == 'admission.denied' and e['subject'] == 'pod e2e/t-kev' and e['actor'] == '$WEBHOOK_ID'
+   and d['user'] == 'kubernetes-admin' and len(d['uid']) == 36 and d['dry_run']
+   and d['denied'][0]['digest'] == '$OLDER' and 'known exploited' in d['denied'][0]['reasons'][0]"
+check_event "a pod admitted in audit mode is recorded as would_deny" \
+  "e['kind'] == 'admission.would_deny' and e['subject'] == 'pod e2e/breakglass' and d['mode'] == 'audit'
+   and not d['dry_run']"
+check_event "a refused call is recorded with the caller and the route" \
+  "e['kind'] == 'authz.denied' and e['actor'] == '$WEBHOOK_ID' and e['subject'] == 'GET /v1/summary'"
+check_event "a scan upload is recorded with its uploader" \
+  "e['kind'] == 'scan.ingested' and e['actor'] == 'spiffe://$TD/operator/kubernetes-admin' and d['findings'] > 0"
+check_event "loading the waiver file is recorded" "e['kind'] == 'waivers.file_synced' and d['entries'] > 0"
+
+anchor="$work/audit-anchor.json"
+out=$(api audit verify --anchor "$anchor" 2>&1) || fail "the audit log does not verify" "$out"
+ok "every hash in the audit log verifies, and the head is saved as the anchor"
+once "the API's role cannot change an event" refused "permission denied" \
+  dbsql "SET ROLE drawbridge_api; UPDATE audit_events SET subject = 'x' WHERE seq = 1"
+once "or delete one" refused "permission denied" dbsql "SET ROLE drawbridge_api; DELETE FROM audit_events WHERE seq = 1"
+once "the schema's owner is stopped by the append-only trigger" refused "append-only" \
+  dbsql "SET ROLE drawbridge; DELETE FROM audit_events WHERE seq = 1"
+
+# The superuser can switch the triggers off. Tamper-evident, not
+# tamper-proof: what it can do to the table, verification shows.
+find_event "e['kind'] == 'admission.denied' and e['subject'] == 'pod e2e/t-kev'"
+target=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["seq"])' "$out")
+dbsql "SET session_replication_role = replica;
+  UPDATE audit_events SET details = '{\"edited\":true}' WHERE seq = $target" >/dev/null
+once "one event edited by the superuser fails verification, at that event" \
+  refused "BROKEN at seq $target: its hash does not match" api audit verify
+# A careful rewrite recomputes every hash from there on, under the chain's
+# lock so nothing is appended meanwhile. Without an anchor it passes.
+dbsql "SET session_replication_role = replica;
+DO \$\$ DECLARE r record; prev bytea; BEGIN
+  PERFORM pg_advisory_xact_lock(727003);
+  SELECT hash INTO prev FROM audit_events WHERE seq = $target - 1;
+  FOR r IN SELECT * FROM audit_events WHERE seq >= $target ORDER BY seq LOOP
+    UPDATE audit_events SET prev_hash = prev,
+      hash = audit_hash(r.seq, audit_time(r.at), r.kind, r.actor, r.request_id, r.subject, r.details, prev)
+      WHERE seq = r.seq RETURNING hash INTO prev;
+  END LOOP;
+END \$\$" >/dev/null
+out=$(api audit verify 2>&1) || fail "a consistent rewrite should pass without an anchor" "$out"
+grep -qF "a log rewritten as a whole would also pass" <<<"$out" || fail "verify without an anchor does not warn" "$out"
+ok "(known limit) a consistent rewrite passes without an anchor, and verify says so"
+anchor_seq=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["seq"])' "$anchor")
+once "with the anchor saved before it, the rewrite fails" \
+  refused "BROKEN at seq $anchor_seq: it differs from the anchor" api audit verify --anchor "$anchor"
+
 printf '\nall %d checks passed\n' "$passed"

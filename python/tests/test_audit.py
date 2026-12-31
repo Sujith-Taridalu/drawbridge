@@ -174,6 +174,14 @@ def test_a_bad_anchor_file_is_an_error(api, tmp_path, capsys):
     assert "is not an anchor file" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("content", ["not json", "[1, 2]", '{"seq": -1, "hash": "' + "a" * 64 + '"}', " " * 5000])
+def test_anchor_files_that_are_not_anchors_are_refused(tmp_path, content):
+    path = tmp_path / "anchor.json"
+    path.write_text(content)
+    with pytest.raises(ValueError):
+        load_anchor(path)
+
+
 def test_events_pages_and_filters(api, capsys, monkeypatch):
     monkeypatch.setattr("drawbridge.client.AUDIT_PAGE", 2)
     _API.events[1]["kind"] = "admission.denied"
