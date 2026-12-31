@@ -37,7 +37,8 @@ policy/                 waivers.json (accepted risks), identities.json (roles)
 python/drawbridge/      CLI, API client, threat feeds, risk scoring
 samples/                example reports and feed snapshots
 docs/                   DESIGN.md (decisions, threat model), WALKTHROUGH.md,
-                        DEMO.md (the hand-run demo), INTERVIEW_QUESTIONS.md
+                        DEMO.md (the hand-run demo), INTERVIEW_QUESTIONS.md,
+                        LOADTEST.md (load-test figures; raw results in loadtest/)
 .github/workflows/      CI: test, sast, build, gate, sign
 Dockerfile              the image: API and webhook (distroless, non-root)
 ```
@@ -52,6 +53,7 @@ make test               # Go and Python tests that need no database
 make test-integration   # everything, including SQL against real Postgres and prom-check
 make prom-check         # promtool: config, alert rules and their unit tests
 make prometheus         # a local Prometheus scraping make run's API
+make loadtest           # load test a fresh API; numbers in docs/LOADTEST.md
 ./scripts/demo.sh       # end-to-end lifecycle demo; needs the API running
 make gate-up            # the deploy gate on a local kind cluster
 make e2e-kind           # deploy gate end-to-end test on a throwaway cluster
@@ -99,5 +101,6 @@ make e2e-kind           # deploy gate end-to-end test on a throwaway cluster
 4. Zero Trust: SPIFFE/SPIRE identities and mutual TLS; remove the token.
    **Done** (on kind). Next: GitHub OIDC for CI, scans attested by CI.
 5. Hardening: short-lived database credentials, hash-chained audit log,
-   metrics, rate limits, load test. **In progress:** metrics and SLOs done.
+   metrics, rate limits, load test. **In progress:** metrics, SLOs and the
+   load test done.
 6. Stretch: simulated attestation check before secrets are released.

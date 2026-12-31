@@ -128,6 +128,10 @@ type Verdict struct {
 	Violations []Violation `json:"violations"`
 	Waived     []Waived    `json:"waived"`
 	Checked    int         `json:"checked"` // open findings looked at
+	// Every violation and waived finding, whether or not the lists above
+	// hold them all (see Brief).
+	ViolationCount int `json:"violation_count"`
+	WaivedCount    int `json:"waived_count"`
 
 	// Set for image verdicts only.
 	Digest    string     `json:"digest,omitempty"`
@@ -169,6 +173,22 @@ func Evaluate(p Policy, findings []Finding, waivers []Waiver, now time.Time) Ver
 	}
 	v.Reasons = capReasons(v.Reasons)
 	v.Allowed = len(v.Violations) == 0
+	v.ViolationCount, v.WaivedCount = len(v.Violations), len(v.Waived)
+	return v
+}
+
+// Brief returns the verdict with at most n violations and n waived
+// findings listed; the counts still say how many there are. The decision
+// and its reasons (already capped) are unchanged. An image with thousands
+// of findings would otherwise make an answer of megabytes, more than its
+// reader accepts.
+func (v Verdict) Brief(n int) Verdict {
+	if len(v.Violations) > n {
+		v.Violations = v.Violations[:n:n]
+	}
+	if len(v.Waived) > n {
+		v.Waived = v.Waived[:n:n]
+	}
 	return v
 }
 

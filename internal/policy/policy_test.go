@@ -143,6 +143,33 @@ func TestReasonsAreCapped(t *testing.T) {
 	}
 }
 
+func TestBriefListsAFewAndCountsAll(t *testing.T) {
+	var fs []Finding
+	var ws []Waiver
+	for i := int64(1); i <= 30; i++ {
+		fs = append(fs, vuln(i, score(99)))
+		if i > 25 { // five waived, 25 violations
+			ws = append(ws, Waiver{Repository: "ghcr.io/acme/web", Kind: "vulnerability", VulnID: fmt.Sprintf("CVE-2026-%04d", i),
+				Component: "openssl", Key: fmt.Sprintf("W-%d", i), GrantedAt: now.Add(-time.Hour), ExpiresAt: now.Add(24 * time.Hour)})
+		}
+	}
+	full := Evaluate(Default, fs, ws, now)
+	b := full.Brief(3)
+	if len(b.Violations) != 3 || len(b.Waived) != 3 || b.ViolationCount != 25 || b.WaivedCount != 5 {
+		t.Fatalf("brief lists %d and %d, counts %d and %d", len(b.Violations), len(b.Waived), b.ViolationCount, b.WaivedCount)
+	}
+	// The decision and its reasons do not depend on how many are listed.
+	if b.Allowed || strings.Join(b.Reasons, "|") != strings.Join(full.Reasons, "|") || b.Checked != 30 {
+		t.Errorf("brief = %+v", b)
+	}
+	if b.Violations[0].FindingID != full.Violations[0].FindingID || len(full.Violations) != 25 {
+		t.Errorf("brief changed the full verdict or its order")
+	}
+	if short := Evaluate(Default, fs[:2], nil, now).Brief(3); len(short.Violations) != 2 || short.ViolationCount != 2 {
+		t.Errorf("a short list is kept whole: %+v", short)
+	}
+}
+
 func evidence(fs ...Finding) ImageEvidence {
 	return ImageEvidence{Digest: "sha256:" + strings.Repeat("a", 64), Asset: "ghcr.io/acme/web@sha256:" + strings.Repeat("a", 64),
 		ScannedAt: now.Add(-time.Hour), Covered: []string{"secret", "vulnerability"}, Findings: fs}

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -22,10 +23,28 @@ type Postgres struct {
 
 // Open connects to Postgres and verifies the connection works.
 func Open(ctx context.Context, dsn string) (*Postgres, error) {
-	db, err := sql.Open("postgres", dsn)
+	cfg, err := pq.NewConfig(dsn)
+	if err != nil {
+		// Not wrapped: a parse error can quote the URL, password and all,
+		// and this error is logged.
+		return nil, errors.New("the database URL does not parse")
+	}
+	// No JIT compilation in this service's sessions. Postgres compiles a
+	// query to machine code when its estimated cost passes jit_above_cost;
+	// the default listing's count passed it at 200,000 findings and spent
+	// 150 ms of 280 compiling, on every request (docs/LOADTEST.md). Every
+	// query here is short and indexed, which is where JIT costs more than it
+	// saves. A runtime parameter travels in each connection's startup
+	// message, so it holds for every connection the pool opens.
+	if cfg.Runtime == nil {
+		cfg.Runtime = map[string]string{}
+	}
+	cfg.Runtime["jit"] = "off"
+	connector, err := pq.NewConnectorConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
+	db := sql.OpenDB(connector)
 	// Bound the pool so a traffic spike queues inside this service instead
 	// of exhausting the database's connection limit for everyone else.
 	db.SetMaxOpenConns(20)
@@ -120,8 +139,15 @@ func (p *Postgres) IngestScan(ctx context.Context, in ScanInput) (ScanSummary, e
 	// 3. Look up what we already know, in one query, so each finding can be
 	//    counted as new, reopened or unchanged.
 	fingerprints := make([]string, len(in.Findings))
+	seen := make(map[string]bool, len(in.Findings))
 	for i, f := range in.Findings {
 		fingerprints[i] = f.Fingerprint()
+		// One statement cannot upsert the same row twice, and the API
+		// merges duplicates before this point; a duplicate here is a bug.
+		if seen[fingerprints[i]] {
+			return ScanSummary{}, fmt.Errorf("finding %s appears twice in one scan", f.VulnID)
+		}
+		seen[fingerprints[i]] = true
 	}
 	prior := make(map[string]string, len(in.Findings)) // fingerprint -> status
 	rows, err := tx.QueryContext(ctx,
@@ -142,58 +168,27 @@ func (p *Postgres) IngestScan(ctx context.Context, in ScanInput) (ScanSummary, e
 		return ScanSummary{}, err
 	}
 
-	// 4. Upsert every finding and record that this scanner sees it.
-	//    Preparing the statements once lets Postgres parse and plan them
-	//    once instead of once per finding.
-	upsert, err := tx.PrepareContext(ctx, `
-		INSERT INTO findings (
-			fingerprint, kind, asset_type, asset, vuln_id, cves, component, location,
-			installed_version, fixed_version, title, description, severity, cvss,
-			first_seen, last_seen)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15)
-		ON CONFLICT (fingerprint) DO UPDATE SET
-			cves              = EXCLUDED.cves,
-			installed_version = EXCLUDED.installed_version,
-			fixed_version     = EXCLUDED.fixed_version,
-			title             = EXCLUDED.title,
-			description       = EXCLUDED.description,
-			severity          = EXCLUDED.severity,
-			cvss              = COALESCE(EXCLUDED.cvss, findings.cvss),
-			last_seen         = EXCLUDED.last_seen,
-			status            = 'open',
-			resolved_at       = NULL
-		RETURNING id`)
-	if err != nil {
-		return ScanSummary{}, err
-	}
-	defer upsert.Close()
-
-	sight, err := tx.PrepareContext(ctx, `
-		INSERT INTO sightings (finding_id, source, scan_id) VALUES ($1, $2, $3)
-		ON CONFLICT (finding_id, source) DO UPDATE SET scan_id = EXCLUDED.scan_id`)
-	if err != nil {
-		return ScanSummary{}, err
-	}
-	defer sight.Close()
-
-	for i, f := range in.Findings {
-		cves := f.CVEs
-		if cves == nil {
-			cves = []string{} // a nil slice would be sent as NULL, which the column rejects
+	// 4. Upsert every finding and record that this scanner sees it, a
+	//    batch at a time: one statement per batch instead of two per
+	//    finding. Each batch travels as one JSON parameter, which Postgres
+	//    unpacks into rows (jsonb_to_recordset), so a finding's values are
+	//    data, never SQL text.
+	for start := 0; start < len(in.Findings); start += ingestBatch {
+		end := min(start+ingestBatch, len(in.Findings))
+		batch := make([]findingRow, 0, end-start)
+		for i := start; i < end; i++ {
+			batch = append(batch, newFindingRow(fingerprints[i], in.Findings[i]))
 		}
-		var id int64
-		err := upsert.QueryRowContext(ctx,
-			fingerprints[i], f.Kind, f.AssetType, f.Asset, f.VulnID, pq.Array(cves), f.Component, f.Location,
-			f.InstalledVersion, f.FixedVersion, f.Title, f.Description, f.Severity, f.CVSS,
-			in.ReceivedAt,
-		).Scan(&id)
+		doc, err := json.Marshal(batch)
 		if err != nil {
-			return ScanSummary{}, fmt.Errorf("upsert finding %s: %w", f.VulnID, err)
+			return ScanSummary{}, err
 		}
-		if _, err := sight.ExecContext(ctx, id, in.Source, sum.ScanID); err != nil {
-			return ScanSummary{}, fmt.Errorf("record sighting: %w", err)
+		if _, err := tx.ExecContext(ctx, upsertFindingsSQL, string(doc), in.ReceivedAt, in.Source, sum.ScanID); err != nil {
+			return ScanSummary{}, fmt.Errorf("upsert findings: %w", err)
 		}
-		switch status, known := prior[fingerprints[i]]; {
+	}
+	for _, fp := range fingerprints {
+		switch status, known := prior[fp]; {
 		case !known:
 			sum.New++
 		case status == "resolved":
@@ -239,6 +234,80 @@ func (p *Postgres) IngestScan(ctx context.Context, in ScanInput) (ScanSummary, e
 	}
 	return sum, nil
 }
+
+// ingestBatch is how many findings one statement upserts. A 50,000-finding
+// scan is 50 statements instead of 100,000; past a few hundred rows a
+// bigger batch saves little, and this keeps one parameter to a few
+// megabytes (descriptions are capped at 4,000 characters). A variable so
+// the tests can make batches small and cross their edges.
+var ingestBatch = 1000
+
+// findingRow is one finding as upsertFindingsSQL reads it from JSON. The
+// names match the column list in that statement.
+type findingRow struct {
+	Fingerprint      string   `json:"fingerprint"`
+	Kind             string   `json:"kind"`
+	AssetType        string   `json:"asset_type"`
+	Asset            string   `json:"asset"`
+	VulnID           string   `json:"vuln_id"`
+	CVEs             []string `json:"cves"`
+	Component        string   `json:"component"`
+	Location         string   `json:"location"`
+	InstalledVersion string   `json:"installed_version"`
+	FixedVersion     string   `json:"fixed_version"`
+	Title            string   `json:"title"`
+	Description      string   `json:"description"`
+	Severity         string   `json:"severity"`
+	CVSS             *float64 `json:"cvss"`
+}
+
+func newFindingRow(fingerprint string, f finding.Finding) findingRow {
+	cves := f.CVEs
+	if cves == nil {
+		cves = []string{} // null would become a NULL array, which the column rejects
+	}
+	return findingRow{
+		Fingerprint: fingerprint, Kind: string(f.Kind), AssetType: string(f.AssetType), Asset: f.Asset,
+		VulnID: f.VulnID, CVEs: cves, Component: f.Component, Location: f.Location,
+		InstalledVersion: f.InstalledVersion, FixedVersion: f.FixedVersion, Title: f.Title,
+		Description: f.Description, Severity: string(f.Severity), CVSS: f.CVSS,
+	}
+}
+
+// upsertFindingsSQL inserts or updates a batch of findings ($1, a JSON
+// array of findingRow) seen at $2, and records that scan $4 of source $3
+// sees each of them. The sightings come from the upsert's RETURNING, in
+// the same statement.
+const upsertFindingsSQL = `
+	WITH input AS (
+		SELECT * FROM jsonb_to_recordset($1::jsonb) AS x(
+			fingerprint text, kind text, asset_type text, asset text, vuln_id text, cves text[],
+			component text, location text, installed_version text, fixed_version text,
+			title text, description text, severity text, cvss numeric)
+	), upserted AS (
+		INSERT INTO findings (
+			fingerprint, kind, asset_type, asset, vuln_id, cves, component, location,
+			installed_version, fixed_version, title, description, severity, cvss,
+			first_seen, last_seen)
+		SELECT fingerprint, kind, asset_type, asset, vuln_id, cves, component, location,
+			installed_version, fixed_version, title, description, severity, cvss, $2, $2
+		FROM input
+		ON CONFLICT (fingerprint) DO UPDATE SET
+			cves              = EXCLUDED.cves,
+			installed_version = EXCLUDED.installed_version,
+			fixed_version     = EXCLUDED.fixed_version,
+			title             = EXCLUDED.title,
+			description       = EXCLUDED.description,
+			severity          = EXCLUDED.severity,
+			cvss              = COALESCE(EXCLUDED.cvss, findings.cvss),
+			last_seen         = EXCLUDED.last_seen,
+			status            = 'open',
+			resolved_at       = NULL
+		RETURNING id
+	)
+	INSERT INTO sightings (finding_id, source, scan_id)
+	SELECT id, $3, $4 FROM upserted
+	ON CONFLICT (finding_id, source) DO UPDATE SET scan_id = EXCLUDED.scan_id`
 
 // scanByKey returns the summary of the scan that already used a key.
 func (p *Postgres) scanByKey(ctx context.Context, key string) (ScanSummary, error) {

@@ -227,6 +227,9 @@ def cmd_verdict(args: argparse.Namespace) -> int:
             print(f"  - {reason}")
         for w in v["waived"]:
             print(f"  waived: {w['vuln_id']} in {w['component'] or '-'} by {w['waiver']} until {w['expires'][:10]}")
+        # Image verdicts list a few waived findings and count them all.
+        if (more := v.get("waived_count", len(v["waived"])) - len(v["waived"])) > 0:
+            print(f"  waived: and {more} more")
         denied += not v["allowed"]
     return 1 if denied else 0
 

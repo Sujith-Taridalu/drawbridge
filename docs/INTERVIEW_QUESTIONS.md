@@ -222,3 +222,25 @@ three service level objectives become tested burn-rate alerts.
    and a role, and what does an attacker learn from Drawbridge's metrics?
 5. Prometheus verifies DNS names, not SPIFFE IDs. What did you change so it
    can verify the webhook at all, and what risk remains?
+
+## Task: phase 5, load test and fixes
+
+Added a load test (`make loadtest`, docs/LOADTEST.md with the machine,
+method and figures) and fixed what it found: ingest batched 1,000 findings
+to a statement, image verdicts that list ten findings and count the rest,
+and no JIT in the API's database sessions.
+
+1. Before the fix a 10,000-finding ingest took 9 s against a 5 s
+   objective. Why was it slow, how does `jsonb_to_recordset` fix it, and
+   why is one JSON parameter still safe from injection?
+2. A 64-image pod's verdict was 4.0 to 4.7 MB and the webhook reads 4 MiB.
+   What would the pod have seen past the limit, why was that fail-closed
+   but still wrong, and why cap the list instead of raising the limit?
+3. What is Postgres JIT, why did it make the default listing slower, and
+   why turn it off in a startup parameter rather than in a migration?
+4. 64-digest verdicts topped out at 40 to 50 a second. How did you find
+   that the time went to moving rows through Docker's port forward and
+   not to the policy code, and what would change on a real database host?
+5. Past capacity, success fell to 2.6%. Why does an overloaded server
+   with no limits do worse than one that refuses the excess, and how do
+   the next phase 5 changes address it?
