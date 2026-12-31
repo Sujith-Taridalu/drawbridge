@@ -4,7 +4,8 @@
 #
 # Needs: docker, kind, kubectl, helm, openssl, trivy, promtool, internet access
 # (GHCR, Sigstore's public Fulcio, Rekor and TUF), and the CLI installed.
-# Takes about ten minutes, four of them watching certificates rotate.
+# Takes about thirteen minutes, four of them watching certificates rotate
+# and one waiting for a cached verdict to expire.
 # Deletes its cluster at the end; KEEP=1 keeps it.
 #
 #   scripts/e2e-kind.sh
@@ -169,6 +170,34 @@ webhook_metrics() {
     [[ $rc -eq 0 ]] || return "$rc"
     promtool check metrics <"$work/one.txt" >&2 || return 1
   done
+}
+# wait_pods APP N: until exactly N pods of APP exist (terminating ones count).
+wait_pods() {
+  for _ in $(seq 120); do
+    [[ $(k -n drawbridge-system get pods -l "app=$1" -o name | wc -l | tr -d ' ') -eq $2 ]] && return 0
+    sleep 1
+  done
+  fail "$1 did not come down to $2 pods" "$(k -n drawbridge-system get pods -l "app=$1")"
+}
+# wait_ready APP N: until N pods of APP are ready.
+wait_ready() {
+  for _ in $(seq 120); do
+    [[ $(k -n drawbridge-system get deployment "$1" -o jsonpath='{.status.readyReplicas}') == "$2" ]] && return 0
+    sleep 1
+  done
+  fail "$1 did not get $2 ready pods" "$(k -n drawbridge-system get pods -l "app=$1")"
+}
+# evict POD: ask for an eviction, as kubectl drain does, which a disruption
+# budget may refuse.
+evict() {
+  out=$(printf '{"apiVersion":"policy/v1","kind":"Eviction","metadata":{"name":"%s","namespace":"drawbridge-system"}}' "$1" |
+    k create --raw "/api/v1/namespaces/drawbridge-system/pods/$1/eviction" -f - 2>&1)
+}
+# cache_uses_since TIME: admissions the webhook replicas decided from their
+# caches since TIME (RFC 3339), from their decision logs.
+cache_uses_since() {
+  k -n drawbridge-system logs -l app=drawbridge-webhook -c webhook --since-time="$1" --tail=-1 |
+    grep -c '"cached":[1-9]' || true
 }
 day() { python3 -c 'import datetime, sys; print(datetime.date.today() + datetime.timedelta(days=int(sys.argv[1])))' "$1"; }
 
@@ -382,13 +411,90 @@ ok "(known limit) another ID with the API's DNS name gets the API's role"
 db rm -rf /tmp/probe
 
 section "failure"
+# Each webhook replica has its own verdict cache, so this runs with one:
+# the next admission must meet the cache that saw the last.
+k -n drawbridge-system scale deployment/drawbridge-webhook --replicas=1 >/dev/null
+wait_pods drawbridge-webhook 1
+check "a pod is admitted while Drawbridge is up" admits t-warm "$REPO@$SIGNED"
+answered=$SECONDS # the API's last answer about this image
 k -n drawbridge-system scale deployment/drawbridge-api --replicas=0 >/dev/null
 k -n drawbridge-system wait --for=delete pod -l app=drawbridge-api --timeout=120s >/dev/null
-check "with Drawbridge down, pods are denied (fail closed)" denies "could not decide" t-down "$REPO@$SIGNED"
-k -n drawbridge-system scale deployment/drawbridge-api --replicas=1 >/dev/null
+cached_admit() { admits t-cached "$REPO@$SIGNED" && grep -qF "decided from verdicts up to" <<<"$out"; }
+once "with Drawbridge down, a pod judged within the minute is decided from the cache, and told so" cached_admit
+audit=$(docker exec "$CLUSTER-control-plane" cat /var/log/kubernetes/audit/audit.log)
+cached_events=$(grep -F '"t-cached"' <<<"$audit" || true)
+grep -qF '"gate.drawbridge.dev/verdicts":"cache"' <<<"$cached_events" \
+  || fail "the API server audit log does not mark the admission decided from the cache" ""
+ok "the API server audit log marks it as decided from the cache"
+((SECONDS - answered < 61)) && sleep $((61 - (SECONDS - answered)))
+once "a minute after the API's last answer, the same pod is denied (fail closed)" \
+  denies "could not decide" t-down "$REPO@$SIGNED"
+k -n drawbridge-system scale deployment/drawbridge-api --replicas=2 >/dev/null
 k -n drawbridge-system rollout status deployment/drawbridge-api --timeout=120s >/dev/null
+k -n drawbridge-system scale deployment/drawbridge-webhook --replicas=2 >/dev/null
+k -n drawbridge-system rollout status deployment/drawbridge-webhook --timeout=120s >/dev/null
 check "and admitted again once it is back" admits t-up "$REPO@$SIGNED"
-start_forward # the API pod is a new one
+start_forward # the API pods are new ones
+
+section "replicas"
+ready=$(k -n drawbridge-system get deployment drawbridge-api -o jsonpath='{.status.readyReplicas}')
+[[ "$ready" == 2 ]] || fail "want two ready API replicas, have ${ready:-0}" ""
+ok "two API replicas are ready"
+# Admissions run all through this, while one API pod is evicted, as
+# kubectl drain would. Every one must get a verdict from the API itself:
+# one decided from the cache would mean the API failed it.
+since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+rm -f "$work/stop"
+(
+  while [[ ! -e "$work/stop" ]]; do
+    if try_pod t-replica "$REPO@$SIGNED" && [[ "$rc" -eq 0 ]]; then echo admitted
+    elif grep -qF "could not decide" <<<"$out"; then echo undecided
+    else echo "other: $out"; fi
+  done >"$work/replica-admissions"
+) &
+admissions=$!
+sleep 3
+read -r first second <<<"$(k -n drawbridge-system get pods -l app=drawbridge-api -o jsonpath='{.items[*].metadata.name}')"
+evict "$first" || fail "the first API pod could not be evicted" "$out"
+ok "one API pod may be evicted"
+if evict "$second"; then fail "the disruption budget let the second API pod be evicted too" "$out"; fi
+grep -qF "disruption budget" <<<"$out" || fail "the second eviction was refused, but not by the disruption budget" "$out"
+ok "the disruption budget refuses to evict the other while the first is replaced"
+k -n drawbridge-system wait --for=delete "pod/$first" --timeout=120s >/dev/null
+wait_ready drawbridge-api 2
+sleep 5
+touch "$work/stop"
+wait "$admissions"
+admitted=$(grep -c '^admitted$' "$work/replica-admissions" || true)
+undecided=$(grep -c '^undecided$' "$work/replica-admissions" || true)
+other=$(grep -c '^other' "$work/replica-admissions" || true)
+from_cache=$(cache_uses_since "$since")
+echo "  ($admitted admitted, $undecided could not decide, $other otherwise denied, $from_cache from the cache)"
+[[ $undecided -eq 0 && $other -eq 0 && $from_cache -eq 0 && $admitted -gt 0 ]] \
+  || fail "admissions failed while an API pod was replaced" "$(grep -v '^admitted$' "$work/replica-admissions" | head -3)"
+ok "every admission got a verdict from the API while one of its pods was replaced"
+
+# Postgres is one instance: how long the gate is without it, and that the
+# API reconnects by itself. Pods judged in the last minute are decided
+# from the webhooks' caches meanwhile; the rest are denied.
+old_db=$(k -n drawbridge-system get pod drawbridge-db-0 -o jsonpath='{.metadata.uid}')
+down_at=$SECONDS
+k -n drawbridge-system delete pod drawbridge-db-0 --wait=false >/dev/null
+# Only an answer after the old Postgres is gone counts.
+until uid=$(k -n drawbridge-system get pod drawbridge-db-0 -o jsonpath='{.metadata.uid}' 2>/dev/null) &&
+  [[ -n "$uid" && "$uid" != "$old_db" ]]; do
+  ((SECONDS - down_at < 120)) || fail "Postgres was not replaced" ""
+  sleep 0.5
+done
+until api verdict "$SIGNED" >/dev/null 2>&1; do
+  ((SECONDS - down_at < 240)) || fail "verdicts did not come back within 4 minutes of Postgres restarting" ""
+  sleep 1
+done
+ok "with Postgres restarted, verdicts came back after $((SECONDS - down_at)) s, with no API restart"
+restarts=$(k -n drawbridge-system get pods -l app=drawbridge-api \
+  -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.restartCount}{" "}{end}{end}')
+[[ "$restarts" =~ ^(0 )+$ ]] || fail "an API container restarted while Postgres was down" "$restarts"
+start_forward
 
 section "rotation"
 # The API's and the webhook's SVIDs live two minutes and are renewed at
@@ -398,6 +504,7 @@ section "rotation"
 serial_before=$(api_serial) || fail "cannot read the API's certificate" "$(cat "$work/forward.log")"
 db_serial_before=$(db_serial) || fail "cannot read Postgres's certificate" ""
 reloads_before=$(reloads)
+since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 end=$((SECONDS + 240))
 admitted=0 undecided=0 other=0
 while ((SECONDS < end)); do
@@ -410,10 +517,11 @@ while ((SECONDS < end)); do
   fi
   sleep 2
 done
-echo "  ($admitted admitted, $undecided could not decide, $other otherwise denied)"
-[[ $undecided -eq 0 && $other -eq 0 && $admitted -gt 0 ]] \
-  || fail "admissions failed while certificates rotated" "$undecided could not decide, $other other, last: $out"
-ok "every admission got a verdict while certificates rotated"
+from_cache=$(cache_uses_since "$since")
+echo "  ($admitted admitted, $undecided could not decide, $other otherwise denied, $from_cache from the cache)"
+[[ $undecided -eq 0 && $other -eq 0 && $from_cache -eq 0 && $admitted -gt 0 ]] \
+  || fail "admissions failed while certificates rotated" "$undecided could not decide, $other other, $from_cache from the cache, last: $out"
+ok "every admission got a verdict from the API while certificates rotated"
 while IFS='=' read -r pod after; do
   before=$(grep "^$pod=" <<<"$reloads_before" | cut -d= -f2)
   [[ $((after - ${before:-0})) -ge 3 ]] \
@@ -437,7 +545,7 @@ ok "the API's and Postgres's certificates rotated with no restart"
 api summary >/dev/null # so at least one connection is open
 conn_serials=$(dbsql "SELECT s.client_serial FROM pg_stat_activity a JOIN pg_stat_ssl s USING (pid)
   WHERE a.usename = 'drawbridge_api'")
-stale=$(k -n drawbridge-system logs deploy/drawbridge-api -c api | python3 -I -c '
+stale=$(k -n drawbridge-system logs -l app=drawbridge-api -c api --tail=-1 | python3 -I -c '
 import datetime, json, sys
 issued = {}
 for line in sys.stdin:
