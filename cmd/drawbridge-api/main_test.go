@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -152,6 +154,7 @@ func TestRunRefusesBadConfiguration(t *testing.T) {
 		"other trust domain":  {"DRAWBRIDGE_TRUST_DOMAIN", "other.internal", "not in trust domain"},
 		"no identities file":  {"DRAWBRIDGE_IDENTITIES", "", "DRAWBRIDGE_IDENTITIES"},
 		"bad identities file": {"DRAWBRIDGE_IDENTITIES", cert, "identities file"},
+		"unverified database": {"DRAWBRIDGE_DATABASE_URL", "postgres://drawbridge_api@db.invalid/db?sslmode=require", "verify-full"},
 	} {
 		for k, v := range good {
 			t.Setenv(k, v)
@@ -187,5 +190,47 @@ func TestRegisterProcessMetrics(t *testing.T) {
 		if !strings.Contains(b.String(), want) {
 			t.Errorf("missing %q in:\n%s", want, b.String())
 		}
+	}
+}
+
+// The server waits for migrations it may not run itself, and gives up only
+// when it is stopped.
+func TestWaitForSchema(t *testing.T) {
+	var logs strings.Builder
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+	answers := [][]string{{"005_runtime_role.sql"}, nil, {}}
+	errs := []error{nil, errors.New("connection refused"), nil}
+	calls := 0
+	pending := func(context.Context) ([]string, error) {
+		i := calls
+		calls++
+		return answers[i], errs[i]
+	}
+	if err := waitForSchema(context.Background(), pending, log, time.Millisecond); err != nil || calls != 3 {
+		t.Fatalf("err = %v after %d calls, want nil after 3", err, calls)
+	}
+	for _, want := range []string{"waiting for migrations", "005_runtime_role.sql", "cannot read the schema version"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("log lacks %q:\n%s", want, logs.String())
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	never := func(context.Context) ([]string, error) { return []string{"999_future.sql"}, nil }
+	if err := waitForSchema(ctx, never, log, time.Hour); !errors.Is(err, context.Canceled) {
+		t.Errorf("stopped: err = %v, want context.Canceled", err)
+	}
+}
+
+func TestMigrateRefusesBadConfiguration(t *testing.T) {
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	t.Setenv("DRAWBRIDGE_DATABASE_URL", "")
+	if err := migrate(quiet); err == nil || !strings.Contains(err.Error(), "not set") {
+		t.Errorf("no URL: err = %v", err)
+	}
+	t.Setenv("DRAWBRIDGE_DATABASE_URL", "postgres://drawbridge:pw@db.invalid/db?sslmode=verify-full&sslcert=/c&sslkey=/k")
+	if err := migrate(quiet); err == nil || !strings.Contains(err.Error(), "remove the password") {
+		t.Errorf("password: err = %v", err)
 	}
 }

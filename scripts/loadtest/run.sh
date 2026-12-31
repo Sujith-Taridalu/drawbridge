@@ -30,6 +30,8 @@ fi
 mkdir -p "$out"
 docker exec drawbridge-db psql -U drawbridge -q -c "DROP DATABASE IF EXISTS $db" -c "CREATE DATABASE $db"
 go build -o "$out/drawbridge-api" ./cmd/drawbridge-api
+DRAWBRIDGE_DATABASE_URL="$url" "$out/drawbridge-api" migrate >"$out/migrate.log" 2>&1 ||
+  { echo "loadtest: migrate failed; see $out/migrate.log" >&2; exit 1; }
 
 # The binary itself, not "go run": $! is then the API, and the trap stops
 # exactly that process.

@@ -14,6 +14,7 @@ db: ## Start a throwaway Postgres in Docker, with a second database for tests
 	docker run -d --name drawbridge-db -p 127.0.0.1:5432:5432 \
 		-e POSTGRES_USER=drawbridge -e POSTGRES_PASSWORD=drawbridge -e POSTGRES_DB=drawbridge postgres:16
 	@until docker exec drawbridge-db pg_isready -U drawbridge >/dev/null 2>&1; do sleep 1; done
+	docker exec -i drawbridge-db psql -q -v ON_ERROR_STOP=1 -U drawbridge -d drawbridge < internal/store/roles.sql
 	docker exec drawbridge-db createdb -U drawbridge drawbridge_test
 
 db-stop: ## Stop and delete the throwaway Postgres
@@ -28,6 +29,7 @@ dev-pki: ## Make throwaway development certificates in .dev-pki/ (valid one day)
 	scripts/dev-pki.sh $(DEV_PKI) $(DEV_TD) api=/api@localhost operator=/operator prometheus=/prometheus
 
 run: dev-pki ## Run the API over mutual TLS with fresh dev certificates (then: . scripts/dev-env.sh)
+	DRAWBRIDGE_DATABASE_URL='$(DB_URL)' go run ./cmd/drawbridge-api migrate
 	DRAWBRIDGE_DATABASE_URL='$(DB_URL)' \
 	DRAWBRIDGE_SVID_CERT=$(DEV_PKI)/api.pem DRAWBRIDGE_SVID_KEY=$(DEV_PKI)/api-key.pem \
 	DRAWBRIDGE_SVID_BUNDLE=$(DEV_PKI)/bundle.pem DRAWBRIDGE_TRUST_DOMAIN=$(DEV_TD) \
