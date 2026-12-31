@@ -1017,7 +1017,10 @@ The load test (docs/LOADTEST.md) turned section 7's predictions into
 numbers and found three things worth fixing. The harness is a Python
 script that drives the API as a client (the CLI for uploads, vegeta for
 verdicts and listings), so it needs nothing the project does not already
-use; vegeta is a tool on the developer's machine, not a dependency.
+use; vegeta is a tool on the developer's machine, not a dependency. The
+synthetic findings are derived from SHA-256 rather than drawn from
+`random`, so every run uploads the same data and a before run and an
+after run differ only in the code.
 
 **Batched ingest.** Findings go to Postgres 1,000 at a time, as one JSON
 parameter that `jsonb_to_recordset` turns into rows, and one statement
@@ -1148,20 +1151,20 @@ webhooks and the API behind them on the other.
 | Series explosion through metrics labels | Label values come from code (route patterns, status codes, fixed words), never from requests; at most 500 series per metric, the rest under `overflow` | |
 | Impostor feeds the scraper false metrics | Prometheus checks the server's chain against the SPIRE bundle and its DNS name | It cannot check a SPIFFE ID, so a workload SPIRE registers with the API's or the webhook's DNS name can pose as either to the scraper and hide an alert. Registrations need cluster-admin. |
 | Test-only certificate code ships in a binary | `mtlstest` is not a `_test.go` file, so Go would let a binary import it; `TestOnlyTestsImportThisPackage` fails the test job if any non-test Go file, under any build tag, imports it | A copy of its code, rather than an import, would not be caught; review is the control for that. |
-| A large pod's verdict too big for the webhook | Each image verdict lists at most 10 violations and 10 waived findings and counts the rest; a test builds the largest request the API accepts and checks the answer fits the webhook's 4 MiB read | Found by the load test: a pod of 64 images with 300 findings each got a 4.7 MB answer, and the webhook would have denied it as "could not decide", without its reasons. |
+| A large pod's verdict too big for the webhook | Each image verdict lists at most 10 violations and 10 waived findings and counts the rest; a test builds the largest request the API accepts and checks the answer fits the webhook's 4 MiB read | Found by the load test: a pod of 64 images with 300 findings each got an answer of 4.0 to 4.7 MB, depending on its findings, at or past the 4 MiB the webhook reads; past it, the webhook denies the pod as "could not decide", without its reasons. |
 | Database password in a log | `store.Open` parses the URL itself and returns a fixed message when it does not parse; the parser's error, which quotes the URL, is dropped | Before, the same error came back from the first connection and was logged. |
 
 ## 7. What breaks first at scale
 
 1. **Ingest round trips.** Measured (docs/LOADTEST.md): two statements
-   per finding made a 10,000-finding scan take 9 s, missing the ingest
-   objective every time, and a 50,000-finding scan 33 s. Fixed in phase 5
-   with one statement per 1,000 findings: 0.47 s and 2.05 s.
+   per finding made a 10,000-finding scan take 9.3 s, missing the ingest
+   objective every time, and a 50,000-finding scan 38 s. Fixed in phase 5
+   with one statement per 1,000 findings: 0.48 s and 2.04 s.
 2. **Long transactions holding asset locks.** Followed from the first and
-   went with it: about 2 s instead of 30 to 40 for 50,000 findings.
-3. **Listing.** At 200,000 findings the default listing takes 162 ms at
-   p50 (242 ms before JIT was turned off), the unfiltered one 81 ms, and
-   a page at offset 40,000 267 ms. Its total (`count(*)` with the
+   went with it: about 2 s instead of about 40 for 50,000 findings.
+3. **Listing.** At 200,000 findings the default listing takes 158 ms at
+   p50 (238 ms before JIT was turned off), the unfiltered one 80 ms, and
+   a page at offset 40,000 261 ms. Its total (`count(*)` with the
    current-image filter) still tests every open finding. Fix: count
    current findings by joining the current image assets (which
    `findings_asset_idx` serves), or drop the exact total for "more

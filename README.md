@@ -156,11 +156,11 @@ service level objectives".
   findings through uploads, listings and verdicts;
   [docs/LOADTEST.md](docs/LOADTEST.md) records the machine, the method and
   the figures before and after three fixes: ingest batched 1,000 findings
-  to a statement (a 10,000-finding scan went from 9 s, past its
+  to a statement (a 10,000-finding scan went from 9.3 s, past its
   objective, to 0.5 s), image verdicts that list ten findings and count
-  the rest (a large pod's answer no longer exceeds what the webhook
+  the rest (a large pod's answer stays well under what the webhook
   reads), and no JIT compilation in the API's database sessions (the
-  default listing's p99 from 701 to 232 ms at 200,000 findings).
+  default listing's p99 from 448 to 227 ms at 200,000 findings).
 
 ### Verify an image
 
@@ -385,7 +385,7 @@ sonar-project.properties  SonarQube Cloud analysis settings
 - One API replica answered 40 to 50 verdicts a second for pods of 64
   images with 300 findings each on a laptop (docs/LOADTEST.md); past that,
   requests time out rather than being refused. Pods of one image ran at
-  400 a second with p99 under 11 ms.
+  400 a second with p99 under 10 ms.
 - A Windows path such as `C:\src\app` in a Trivy filesystem report is
   treated as relative and needs `--asset`.
 

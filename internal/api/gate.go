@@ -20,9 +20,10 @@ const (
 )
 
 // maxListedPerImage bounds the violations and waived findings each image
-// verdict lists; the counts give the rest. Without it, 64 images of 300
-// findings made a 4.7 MB answer, past what the webhook reads, so the pod
-// was denied with "could not decide" instead of its reasons.
+// verdict lists; the counts give the rest. Without it the answer grows
+// with the findings: 64 images of 300 made 4.0 to 4.7 MB, at or past what
+// the webhook reads, and past it the pod is denied with "could not decide"
+// instead of its reasons.
 const maxListedPerImage = 10
 
 // commitHash is a git commit: SHA-1 (40 hex) or SHA-256 (64 hex), or empty.

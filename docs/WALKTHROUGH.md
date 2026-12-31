@@ -462,7 +462,7 @@ three packages, `allow_test.go`, `deploy/prometheus/rules_test.yml`, and the
 
 ### 22. `scripts/loadtest/` and what it changed
 
-`loadtest.py` (`Run.go`, `trivy_report`, `vegeta`), `run.sh`, then
+`loadtest.py` (`Run.go`, `fraction`, `trivy_report`, `vegeta`), `run.sh`, then
 docs/LOADTEST.md. The three changes: `upsertFindingsSQL`, `ingestBatch`
 and the batch loop in `IngestScan` (`internal/store/postgres.go`);
 `Verdict.Brief` (`internal/policy/policy.go`) and `maxListedPerImage`
@@ -474,13 +474,15 @@ and the batch loop in `IngestScan` (`internal/store/postgres.go`);
 - Why does the harness go through the API instead of writing rows into
   Postgres, and why is an open-loop load generator (vegeta) the right
   tool for an admission path?
+- The synthetic findings come from SHA-256, not `random`. What does that
+  buy when comparing a before run with an after run?
 - `jsonb_to_recordset` takes the whole batch as one parameter. Why is
   that still safe from SQL injection, and what does it cost compared
   with `COPY`?
 - Why must `IngestScan` refuse a scan with the same fingerprint twice now,
   when the per-finding version did not have to?
-- What did a 4.7 MB verdict do to the webhook, and why is "list ten, count
-  all" safe for the decision?
+- What would a verdict answer over 4 MiB do to the webhook, and why is
+  "list ten, count all" safe for the decision?
 - What is JIT in Postgres, why did it slow a 64 ms query to 150 ms, and
   why is a startup parameter better than `ALTER DATABASE` here?
 - At 400 requests a second only 2.6% of 64-digest verdicts succeeded. Why

@@ -233,9 +233,9 @@ and no JIT in the API's database sessions.
 1. Before the fix a 10,000-finding ingest took 9 s against a 5 s
    objective. Why was it slow, how does `jsonb_to_recordset` fix it, and
    why is one JSON parameter still safe from injection?
-2. A 64-image pod's verdict was 4.7 MB and the webhook reads 4 MiB. What
-   would the pod have seen, why was that fail-closed but still wrong, and
-   why cap the list instead of raising the limit?
+2. A 64-image pod's verdict was 4.0 to 4.7 MB and the webhook reads 4 MiB.
+   What would the pod have seen past the limit, why was that fail-closed
+   but still wrong, and why cap the list instead of raising the limit?
 3. What is Postgres JIT, why did it make the default listing slower, and
    why turn it off in a startup parameter rather than in a migration?
 4. 64-digest verdicts topped out at 40 to 50 a second. How did you find
