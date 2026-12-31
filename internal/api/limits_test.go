@@ -161,6 +161,9 @@ func TestIngestsWaitForASlotThenAreShed(t *testing.T) {
 		close(st.release)
 		t.Fatalf("a fifth upload reached the database while %d were in progress", ingestSlots)
 	}
+	// A client that gives up while waiting is abandoned, not shed.
+	gone := httptest.NewRecorder()
+	h.ServeHTTP(gone, canceled("POST", "/v1/scans?source=trivy&scanners=vuln,misconfig,secret", report, testCaller))
 	close(st.release)
 	wg.Wait()
 	close(codes)
@@ -174,7 +177,8 @@ func TestIngestsWaitForASlotThenAreShed(t *testing.T) {
 	if code := upload().Code; code != http.StatusCreated {
 		t.Errorf("after the others finished: %d", code)
 	}
-	wantLines(t, scrape(t, h), `drawbridge_ingests_shed_total 1`)
+	wantLines(t, scrape(t, h), `drawbridge_ingests_shed_total 1`,
+		`drawbridge_http_abandoned_total{route="POST /v1/scans"} 1`)
 }
 
 // canceled is a request whose client has already hung up.

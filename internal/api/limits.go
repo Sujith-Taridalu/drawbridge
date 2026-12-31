@@ -121,6 +121,13 @@ const (
 // function that gives the slot back, or nil after answering 503: an
 // overloaded server is not the caller's fault, so it is not a 4xx.
 func (s *Server) ingestSlot(w http.ResponseWriter, r *http.Request) (release func()) {
+	// A free slot is taken at once. Without this first try, a select with
+	// a free slot and an ended context ready together picks one at random.
+	select {
+	case s.ingests <- struct{}{}:
+		return func() { <-s.ingests }
+	default:
+	}
 	timer := time.NewTimer(s.ingestWait)
 	defer timer.Stop()
 	select {
