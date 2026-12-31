@@ -34,10 +34,20 @@ groups:
         expr: 1 - sum(rate(drawbridge_http_request_duration_seconds_bucket{route="POST /v1/verdicts",le="0.3"}[6h])) / sum(rate(drawbridge_http_request_duration_seconds_count{route="POST /v1/verdicts"}[6h]))
 
       # Ingest: 99% of ingests of at most 10,000 findings succeed within
-      # 5 seconds. Good means result="ok" and at most 5 s; every small
-      # ingest counts, failed ones included.
+      # 5 seconds. Good means result="ok" and at most 5 s. Every small
+      # ingest counts, failed ones included, and so does every upload shed
+      # for want of a slot (its size is unknown, so it counts as small:
+      # an overloaded server is not the caller's fault). An ingest the
+      # client abandoned counts only if it had already taken over 5 s:
+      # then it had already failed the objective; before that it has no
+      # outcome. "or vector(0)" stands in for series that do not exist yet.
+      - record: drawbridge:ingest_counted:increase6h
+        expr: |
+          (sum(increase(drawbridge_ingest_duration_seconds_count{size="le_10k"}[6h])) or vector(0))
+          - (sum(increase(drawbridge_ingest_duration_seconds_bucket{size="le_10k",result="abandoned",le="5"}[6h])) or vector(0))
+          + sum(increase(drawbridge_ingests_shed_total[6h]))
       - record: drawbridge:ingest_bad:ratio_increase6h
-        expr: 1 - sum(increase(drawbridge_ingest_duration_seconds_bucket{size="le_10k",result="ok",le="5"}[6h])) / sum(increase(drawbridge_ingest_duration_seconds_count{size="le_10k"}[6h]))
+        expr: 1 - (sum(increase(drawbridge_ingest_duration_seconds_bucket{size="le_10k",result="ok",le="5"}[6h])) or vector(0)) / drawbridge:ingest_counted:increase6h
 
   - name: drawbridge-alerts
     rules:
@@ -72,11 +82,11 @@ groups:
       # Ingests come a few an hour, too few for a short window to mean
       # anything; one window of six hours, and only with ten ingests in it.
       - alert: DrawbridgeIngestsSlowOrFailing
-        expr: drawbridge:ingest_bad:ratio_increase6h > (6 * 0.01) and sum(increase(drawbridge_ingest_duration_seconds_count{size="le_10k"}[6h])) >= 10
+        expr: drawbridge:ingest_bad:ratio_increase6h > (6 * 0.01) and drawbridge:ingest_counted:increase6h >= 10
         labels: {severity: ticket}
         annotations:
           summary: "{{ $value | humanizePercentage }} of small ingests failed or took over 5 seconds in the last 6 hours"
-          description: Uploads from CI are slow or failing. Compare drawbridge_ingest_duration_seconds by result, and the database pool.
+          description: Uploads from CI are slow, failing or shed. Compare drawbridge_ingest_duration_seconds by result, drawbridge_ingests_shed_total, and the database pool.
 
       # SPIRE renews at half the lifetime. Under a quarter left means a
       # renewal is overdue; at zero, every caller of this process, or every

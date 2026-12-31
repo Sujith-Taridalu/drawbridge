@@ -309,3 +309,24 @@ API against an anchor kept outside the cluster.
 5. The API's role can only insert five columns and read. Name every other
    way it might try to change the log, and what stops each one (the store
    test tries them all).
+
+## Task: phase 5, limits and abandoned requests
+
+Each identity now has a token bucket sized by its role, checked before the
+role check; uploads take one of four slots or get 503; a request whose
+client hung up is logged at info as 499 and counted apart, its time still
+in the latency histogram; the CLI retries only reads and keyed uploads.
+
+1. How does the API tell a client that hung up from a request the server
+   failed, why did that need a server-side deadline, and why is a 500
+   after the client left recorded as 499 while a 404 keeps its status?
+2. An abandoned request is neither a success nor a failure for
+   availability, but its time still counts for latency. Why each half,
+   and what stops this from hiding a slow API or a wrongful denial?
+3. Why is the rate limit checked after authentication but before
+   authorization, and why do unlisted identities share a single bucket?
+4. The gate's budget is set above what the load test measured. Why not
+   protect the API from the gate, and what does that leave unsolved?
+5. Why does the ingest semaphore answer 503 rather than 429, take its slot
+   before reading the body, and count a shed upload against the ingest
+   objective?

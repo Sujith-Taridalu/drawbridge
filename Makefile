@@ -32,7 +32,7 @@ DEV_TD  := dev.drawbridge.internal
 
 dev-pki: ## Make throwaway development certificates in .dev-pki/ (valid one day)
 	scripts/dev-pki.sh $(DEV_PKI) $(DEV_TD) api=/api@localhost operator=/operator prometheus=/prometheus \
-		db=/db@localhost migrate=/migrate
+		db=/db@localhost migrate=/migrate loadgate=/loadtest/gate
 
 run: dev-pki ## Run the API over mutual TLS with fresh dev certificates (then: . scripts/dev-env.sh)
 	scripts/dev-db.sh certs

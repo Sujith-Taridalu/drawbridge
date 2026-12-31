@@ -55,6 +55,9 @@ type Config struct {
 	// serves; the caller adds its own (database pool, certificate expiry).
 	// Nil means a registry of the server's own.
 	Metrics *metrics.Registry
+	// RequestTimeout is the server's deadline for one request; zero means
+	// RequestTimeout, which matches the HTTP server's WriteTimeout.
+	RequestTimeout time.Duration
 }
 
 // Server wires the routes to the store.
@@ -68,6 +71,11 @@ type Server struct {
 	policy     policy.Policy
 	registry   *metrics.Registry
 	metrics    *apiMetrics
+
+	limits         *limiter      // per-identity request budgets
+	ingests        chan struct{} // ingest slots
+	ingestWait     time.Duration // how long an upload waits for a slot
+	requestTimeout time.Duration
 }
 
 // New validates the configuration and builds a Server. It refuses to start
@@ -95,9 +103,15 @@ func New(st Store, cfg Config) (*Server, error) {
 	if cfg.Metrics == nil {
 		cfg.Metrics = metrics.NewRegistry()
 	}
+	if cfg.RequestTimeout <= 0 {
+		cfg.RequestTimeout = RequestTimeout
+	}
 	return &Server{store: st, peers: cfg.Peers, identities: cfg.Identities, maxBody: cfg.MaxBodyBytes,
 		log: cfg.Logger, now: cfg.Now, policy: cfg.Policy,
-		registry: cfg.Metrics, metrics: newAPIMetrics(cfg.Metrics)}, nil
+		registry: cfg.Metrics, metrics: newAPIMetrics(cfg.Metrics),
+		limits:  &limiter{now: cfg.Now, buckets: map[string]*bucket{}},
+		ingests: make(chan struct{}, ingestSlots), ingestWait: ingestQueueWait,
+		requestTimeout: cfg.RequestTimeout}, nil
 }
 
 // Handler returns the full HTTP handler: routes wrapped in middleware.
@@ -107,19 +121,31 @@ func (s *Server) Handler() http.Handler {
 		mux.Handle(rt.pattern, s.authorize(rt))
 	}
 	// Outermost first: a request ID is assigned, the caller is
-	// authenticated, the request is counted, logged with both, then panics
-	// are caught, then the route checks the caller's roles and runs.
-	return s.withRequestID(s.withAuthentication(s.withMetrics(s.withLogging(s.withRecovery(mux)))))
+	// authenticated, the server's deadline is set, the request is counted,
+	// logged with all three, then panics are caught, and the route checks
+	// the caller's budget, then its roles, and runs. Nothing between
+	// withMetrics and the mux may replace the request: the mux records the
+	// route on the request it is given, and withMetrics reads it there.
+	return s.withRequestID(s.withAuthentication(s.withDeadline(s.withMetrics(s.withLogging(s.withRecovery(mux))))))
 }
 
-// writeJSON sends v as a JSON response.
+// writeJSON sends v as a JSON response. It encodes before it writes, so
+// the two ways this can fail are told apart: a value that cannot be
+// encoded is our bug, answered with a 500 and logged as an error; a write
+// that fails is a client that went away while the answer was on its way,
+// logged at info like any other abandoned request.
 func (s *Server) writeJSON(w http.ResponseWriter, status int, v any) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		s.log.Error("encode response", "error", err)
+		status, body = http.StatusInternalServerError, []byte(`{"error":"internal error"}`)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(v); err != nil {
-		s.log.Error("write response", "error", err)
+	if _, err := w.Write(append(body, '\n')); err != nil {
+		s.log.Info("the client went away while the answer was written", "error", err)
 	}
 }
 
@@ -131,7 +157,15 @@ func (s *Server) writeError(w http.ResponseWriter, status int, msg string) {
 // internalError logs the real cause and tells the client nothing about it.
 // Database errors can contain hostnames, usernames and query text; those
 // belong in our logs, not in a response.
+//
+// When the client has gone, the error is the cancellation reaching the
+// database, not a fault: it is logged at info, and the request is counted
+// as abandoned (outcome), not as a server error.
 func (s *Server) internalError(w http.ResponseWriter, r *http.Request, err error) {
-	s.log.Error("internal error", "error", err, "request_id", requestID(r.Context()), "path", r.URL.Path)
+	if clientGone(r) {
+		s.log.Info("abandoned by the client", "error", err, "request_id", requestID(r.Context()), "path", r.URL.Path)
+	} else {
+		s.log.Error("internal error", "error", err, "request_id", requestID(r.Context()), "path", r.URL.Path)
+	}
 	s.writeError(w, http.StatusInternalServerError, "internal error")
 }

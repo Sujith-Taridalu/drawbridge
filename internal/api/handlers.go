@@ -66,6 +66,11 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "Idempotency-Key is too long")
 		return
 	}
+	release := s.ingestSlot(w, r)
+	if release == nil {
+		return
+	}
+	defer release()
 
 	// Cap the body before reading any of it. Without a cap, one request
 	// could make the server buffer gigabytes.
@@ -110,7 +115,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	in.RequestID = requestID(r.Context())
 
 	sum, err := s.store.IngestScan(r.Context(), in)
-	s.observeIngest(start, len(in.Findings), err)
+	s.observeIngest(r, start, len(in.Findings), err)
 	if err != nil {
 		s.internalError(w, r, err)
 		return

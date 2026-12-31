@@ -64,6 +64,8 @@ tests:
         values: '0+5x400'
       - series: 'drawbridge_ingest_duration_seconds_bucket{size="gt_10k",result="ok",le="5"}'
         values: '0+0x400'
+      - series: 'drawbridge_ingests_shed_total'
+        values: '0x400'
     alert_rule_test:
       - eval_time: 370m
         alertname: DrawbridgeIngestsSlowOrFailing
@@ -71,7 +73,7 @@ tests:
           - exp_labels: {severity: ticket}
             exp_annotations:
               summary: 50% of small ingests failed or took over 5 seconds in the last 6 hours
-              description: Uploads from CI are slow or failing. Compare drawbridge_ingest_duration_seconds by result, and the database pool.
+              description: Uploads from CI are slow, failing or shed. Compare drawbridge_ingest_duration_seconds by result, drawbridge_ingests_shed_total, and the database pool.
 
   # A one-hour SVID issued at 0. At 40 minutes 20 are left: renewal is
   # late but under a quarter has not been reached. At 50 minutes 10 are left.
@@ -156,3 +158,63 @@ tests:
     alert_rule_test:
       - {eval_time: 80m, alertname: DrawbridgeAuditEventLost, exp_alerts: []}
       - {eval_time: 80m, alertname: DrawbridgeAuditWritesFailing, exp_alerts: []}
+
+  # Abandoned ingests. Two a minute finish fast; two a minute are given up
+  # on by their client within 5 s: those have no outcome, so nothing is
+  # wrong.
+  - interval: 1m
+    input_series:
+      - series: 'drawbridge_ingest_duration_seconds_count{size="le_10k",result="ok"}'
+        values: '0+2x400'
+      - series: 'drawbridge_ingest_duration_seconds_bucket{size="le_10k",result="ok",le="5"}'
+        values: '0+2x400'
+      - series: 'drawbridge_ingest_duration_seconds_count{size="le_10k",result="abandoned"}'
+        values: '0+2x400'
+      - series: 'drawbridge_ingest_duration_seconds_bucket{size="le_10k",result="abandoned",le="5"}'
+        values: '0+2x400'
+      - series: 'drawbridge_ingests_shed_total'
+        values: '0x400'
+    promql_expr_test:
+      - expr: drawbridge:ingest_counted:increase6h
+        eval_time: 370m
+        exp_samples: [{labels: '{__name__="drawbridge:ingest_counted:increase6h"}', value: 720}]
+    alert_rule_test:
+      - {eval_time: 370m, alertname: DrawbridgeIngestsSlowOrFailing, exp_alerts: []}
+
+  # But an ingest abandoned after more than 5 s had already failed: one a
+  # minute fast and fine, one a minute slow and then given up on.
+  - interval: 1m
+    input_series:
+      - series: 'drawbridge_ingest_duration_seconds_count{size="le_10k",result="ok"}'
+        values: '0+1x400'
+      - series: 'drawbridge_ingest_duration_seconds_bucket{size="le_10k",result="ok",le="5"}'
+        values: '0+1x400'
+      - series: 'drawbridge_ingest_duration_seconds_count{size="le_10k",result="abandoned"}'
+        values: '0+1x400'
+      - series: 'drawbridge_ingest_duration_seconds_bucket{size="le_10k",result="abandoned",le="5"}'
+        values: '0x400'
+      - series: 'drawbridge_ingests_shed_total'
+        values: '0x400'
+    alert_rule_test:
+      - eval_time: 370m
+        alertname: DrawbridgeIngestsSlowOrFailing
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: 50% of small ingests failed or took over 5 seconds in the last 6 hours
+              description: Uploads from CI are slow, failing or shed. Compare drawbridge_ingest_duration_seconds by result, drawbridge_ingests_shed_total, and the database pool.
+
+  # Shed uploads count against the objective, even when no ingest ran at
+  # all: the server was too busy, and none of the "ok" series exist.
+  - interval: 1m
+    input_series:
+      - series: 'drawbridge_ingests_shed_total'
+        values: '0+1x400'
+    alert_rule_test:
+      - eval_time: 370m
+        alertname: DrawbridgeIngestsSlowOrFailing
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: 100% of small ingests failed or took over 5 seconds in the last 6 hours
+              description: Uploads from CI are slow, failing or shed. Compare drawbridge_ingest_duration_seconds by result, drawbridge_ingests_shed_total, and the database pool.

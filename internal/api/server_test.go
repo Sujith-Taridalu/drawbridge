@@ -18,6 +18,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -79,6 +80,24 @@ type fakeStore struct {
 	auditErr   error
 	auditAfter int64
 	auditLimit int
+
+	// hang makes IngestScan, Summary and ImageEvidence wait until the
+	// request's context ends and return its error, as a query does when
+	// it is canceled. ingesting, if set, gets a value when an ingest
+	// starts, and the ingest then waits for release.
+	hang      bool
+	ingesting chan struct{}
+	release   chan struct{}
+	mu        sync.Mutex // IngestScan may run concurrently
+}
+
+// wait is what a hanging query does.
+func (f *fakeStore) wait(ctx context.Context) error {
+	if !f.hang {
+		return nil
+	}
+	<-ctx.Done()
+	return ctx.Err()
 }
 
 func (f *fakeStore) Ping(context.Context) error { return f.err }
@@ -90,7 +109,16 @@ func (f *fakeStore) GetScan(_ context.Context, id int64) (store.ScanSummary, err
 	return store.ScanSummary{ScanID: 1, Source: "trivy", UploadedBy: "spiffe://ci.drawbridge.internal/gate-job"}, f.err
 }
 
-func (f *fakeStore) IngestScan(_ context.Context, in store.ScanInput) (store.ScanSummary, error) {
+func (f *fakeStore) IngestScan(ctx context.Context, in store.ScanInput) (store.ScanSummary, error) {
+	if f.ingesting != nil {
+		f.ingesting <- struct{}{}
+		<-f.release
+	}
+	if err := f.wait(ctx); err != nil {
+		return store.ScanSummary{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.scan = in
 	return store.ScanSummary{ScanID: 1, Source: in.Source, Assets: len(in.Assets),
 		Findings: len(in.Findings), New: len(in.Findings), Duplicate: f.duplicate}, f.err
@@ -117,14 +145,20 @@ func (f *fakeStore) ApplyEnrichment(_ context.Context, items []store.Enrichment,
 	return len(items), f.err
 }
 
-func (f *fakeStore) Summary(_ context.Context, _ time.Time, since *time.Time) (store.Summary, error) {
+func (f *fakeStore) Summary(ctx context.Context, _ time.Time, since *time.Time) (store.Summary, error) {
+	if err := f.wait(ctx); err != nil {
+		return store.Summary{}, err
+	}
 	f.summarySince = since
 	return store.Summary{Open: 3}, f.err
 }
 
 func (f *fakeStore) OpenFindings(context.Context) ([]policy.Finding, error) { return f.open, f.err }
 
-func (f *fakeStore) ImageEvidence(_ context.Context, digests []string) (map[string]policy.ImageEvidence, error) {
+func (f *fakeStore) ImageEvidence(ctx context.Context, digests []string) (map[string]policy.ImageEvidence, error) {
+	if err := f.wait(ctx); err != nil {
+		return nil, err
+	}
 	f.askedFor = digests
 	return f.evidence, f.err
 }
@@ -290,7 +324,11 @@ func TestRouteAccess(t *testing.T) {
 			ids[id] = roles
 		}
 	}
-	srv, _ = New(&fakeStore{}, Config{Peers: fakePeers{}, Identities: ids,
+	// A second passes between requests, so no budget runs out: this test
+	// is about roles; TestBudgets is about limits.
+	tick := time.Now()
+	clock := func() time.Time { tick = tick.Add(time.Second); return tick }
+	srv, _ = New(&fakeStore{}, Config{Peers: fakePeers{}, Identities: ids, Now: clock,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	h := srv.Handler()
 	for _, rt := range routes {

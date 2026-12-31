@@ -146,11 +146,14 @@ class Run:
                 return int(line.split()[1])
         sys.exit(f"loadtest: no open count in: {done.stdout}")
 
-    def vegeta(self, targets: str, rate: int, seconds: int) -> dict:
+    def vegeta(self, targets: str, rate: int, seconds: int, *, as_gate: bool = False) -> dict:
+        # Verdicts go as the gate (run.sh gives this identity the gate role
+        # in its own copy of the identities file), within the gate's budget.
+        cert, key = ((".dev-pki/loadgate.pem", ".dev-pki/loadgate-key.pem") if as_gate
+                     else (env("DRAWBRIDGE_SVID_CERT"), env("DRAWBRIDGE_SVID_KEY")))
         attack = subprocess.run(
             ["vegeta", "attack", "-targets", targets, "-rate", str(rate), "-duration", f"{seconds}s",
-             "-timeout", "10s", "-cert", env("DRAWBRIDGE_SVID_CERT"), "-key", env("DRAWBRIDGE_SVID_KEY"),
-             "-root-certs", env("DRAWBRIDGE_SVID_BUNDLE")],
+             "-timeout", "10s", "-cert", cert, "-key", key, "-root-certs", env("DRAWBRIDGE_SVID_BUNDLE")],
             capture_output=True, check=True)
         report = subprocess.run(["vegeta", "report", "-type", "json"], input=attack.stdout,
                                 capture_output=True, check=True)
@@ -188,7 +191,7 @@ class Run:
                         json.dump(request, b)
                     t.write(f"POST {base}/v1/verdicts\nContent-Type: application/json\n@{body}\n\n")
             for rate in RATES:
-                row = self.vegeta(path, rate, VERDICT_SECONDS)
+                row = self.vegeta(path, rate, VERDICT_SECONDS, as_gate=True)
                 row.update({"at": at, "digests": per})
                 self.results["verdicts"].append(row)
                 print(f"  verdicts x{per} at {rate}/s: p50 {row['p50_ms']} ms, p99 {row['p99_ms']} ms, "

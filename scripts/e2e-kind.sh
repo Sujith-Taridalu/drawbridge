@@ -558,6 +558,35 @@ EOF
 no_identity() { out=$(k -n drawbridge-system logs impostor -c spiffe-helper 2>&1); grep -qi "no identity issued" <<<"$out"; }
 check "a pod with the webhook's label but another service account gets no identity from SPIRE" no_identity
 
+section "limits"
+# Identities not in policy/identities.json share one small budget, checked
+# before the role check, so a flood from them is cut off before it becomes
+# a flood of authz.denied events in the audit log.
+scripts/mint-svid.sh "spiffe://$TD/operator/flooder" "$work/as-flooder" 5m
+start_forward
+flood() {
+  local i
+  for i in $(seq 40); do
+    curl -sS -o /dev/null -D "$work/flood-$i.headers" -w '%{http_code}\n' \
+      --cert "$work/as-flooder/svid.pem" --key "$work/as-flooder/svid_key.pem" \
+      --cacert "$work/as-flooder/bundle.pem" \
+      --resolve drawbridge-api.drawbridge-system.svc:18445:127.0.0.1 \
+      https://drawbridge-api.drawbridge-system.svc:18445/v1/summary
+  done
+}
+codes=$(flood | sort | uniq -c)
+by_role=$(awk '$2 == 403 {print $1}' <<<"$codes")
+by_budget=$(awk '$2 == 429 {print $1}' <<<"$codes")
+[[ -n "$by_budget" && $((${by_role:-0} + by_budget)) -eq 40 ]] ||
+  fail "40 quick requests from an unlisted identity were not cut off" "$codes"
+ok "a flood from an unlisted identity is cut off with 429 ($by_budget of 40)"
+grep -qi '^retry-after: [1-9]' "$work"/flood-*.headers || fail "no 429 said when to retry" "$codes"
+ok "and a 429 says when to retry"
+flooder_events=$(api audit events --kind authz.denied | grep -c "operator/flooder" || true)
+[[ "$flooder_events" -eq "${by_role:-0}" ]] ||
+  fail "the audit log has $flooder_events refusals of the flooder, want ${by_role:-0}" "$codes"
+ok "only the requests within the budget reached the role check and the audit log ($flooder_events)"
+
 section "audit log"
 # Last, because it ends by tampering with the log. Everything above was
 # recorded as it happened; these checks find a few of those events.

@@ -191,6 +191,14 @@ func (s *Server) routes() []route {
 func (s *Server) authorize(rt route) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		caller := Caller(r.Context())
+		// The budget comes before the role check and its audit event, so
+		// a flood of refused requests cannot become a flood of events.
+		// Health probes have no budget: the API's own readiness check
+		// shares the strangers' bucket, and a flood there must not make
+		// the API look down.
+		if !rt.anyCaller && !s.withinBudget(w, r) {
+			return
+		}
 		if !rt.anyCaller && !s.identities.mayCall(caller, rt.roles) {
 			s.log.Warn("forbidden", "caller", caller, "route", rt.pattern, "request_id", requestID(r.Context()))
 			// An identity trying what it may not do is worth an auditor's

@@ -19,6 +19,7 @@ import os
 import re
 import socket
 import ssl
+import time
 import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Iterator
@@ -35,6 +36,15 @@ STALE_VALUE = "stale-certificate"
 # Bounds what the client reads from one response.
 _MAX_RESPONSE = 64 * 1024 * 1024
 
+# When the API says "not now" (429 over this identity's budget, 503 no
+# ingest slot), a request that is safe to repeat is tried again after the
+# wait the API names, up to _ATTEMPTS times in all. A wait longer than
+# _MAX_WAIT is not worth blocking a CI job for: the error says how long.
+_BUSY = (429, 503)
+_ATTEMPTS = 3
+_MAX_WAIT = 30
+_sleep = time.sleep  # tests replace it
+
 # A SPIFFE ID with a path, as the API's identities are written. The server's
 # ID is compared for equality, so this only catches typos early.
 _SPIFFE_ID = re.compile(r"^spiffe://[a-z0-9._-]{1,255}(/[A-Za-z0-9._-]+)+$")
@@ -43,10 +53,20 @@ _SPIFFE_ID = re.compile(r"^spiffe://[a-z0-9._-]{1,255}(/[A-Za-z0-9._-]+)+$")
 class APIError(Exception):
     """The API answered with an error status, or could not be reached (status 0)."""
 
-    def __init__(self, status: int, message: str):
-        super().__init__(f"HTTP {status}: {message}" if status else message)
+    def __init__(self, status: int, message: str, retry_after: int | None = None):
+        text = f"HTTP {status}: {message}" if status else message
+        if retry_after is not None:
+            text += f" (the API asks to retry after {retry_after} s)"
+        super().__init__(text)
         self.status = status
         self.message = message
+        self.retry_after = retry_after
+
+
+def _retry_after(headers: Any) -> int | None:
+    """Retry-After in whole seconds, as the API sends it; None if absent or not a small number."""
+    value = (headers.get("Retry-After") or "").strip()
+    return int(value) if value.isdigit() and len(value) <= 6 else None
 
 
 @dataclass(frozen=True)
@@ -170,12 +190,22 @@ class Client:
             query = {k: v for k, v in params.items() if v not in (None, "")}
             if query:
                 target += "?" + urllib.parse.urlencode(query)
-        status, reason, resp_headers, body = self._send(method, target, data, headers or {})
-        if status == 401 and resp_headers.get(STALE_HEADER) == STALE_VALUE:
-            # The certificate went stale between handshake and request. The
-            # retry builds a new context, so it uses whatever is on disk now.
-            # Only this refusal is retried, and only once.
-            status, reason, resp_headers, body = self._send(method, target, data, headers or {})
+        headers = headers or {}
+        # Safe to repeat: a read, or an upload the API recognizes by its
+        # key and does not store twice. Anything else (a waiver, scores, a
+        # waiver file) is sent once, and a refusal is reported.
+        repeatable = method == "GET" or "Idempotency-Key" in headers
+        for attempt in range(1, _ATTEMPTS + 1):
+            status, reason, resp_headers, body = self._send(method, target, data, headers)
+            if status == 401 and resp_headers.get(STALE_HEADER) == STALE_VALUE:
+                # The certificate went stale between handshake and request.
+                # The retry builds a new context, so it uses whatever is on
+                # disk now. Only this refusal is retried, and only once.
+                status, reason, resp_headers, body = self._send(method, target, data, headers)
+            wait = _retry_after(resp_headers) if status in _BUSY else None
+            if wait is None or not repeatable or wait > _MAX_WAIT or attempt == _ATTEMPTS:
+                break
+            _sleep(wait)
         if 200 <= status < 300:
             return json.loads(body)
         # The API reports errors as {"error": "..."}.
@@ -183,7 +213,7 @@ class Client:
             message = json.loads(body)["error"]
         except (ValueError, KeyError, TypeError):
             message = reason
-        raise APIError(status, str(message))
+        raise APIError(status, str(message), wait)
 
     def upload_scan(
         self,
