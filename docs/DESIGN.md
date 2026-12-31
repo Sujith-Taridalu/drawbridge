@@ -906,7 +906,8 @@ git itself, so it never searches PATH for a program to run.
 
 **Still static, for phase 5.** The webhook's serving certificate, which
 the kube-apiserver checks against the caBundle, is made by `gate-up.sh`
-and lives 30 days; Postgres still has a password in a Secret.
+and lives 30 days; Postgres still has a password in a Secret. (Phase 5
+removed the password: "Database credentials" below.)
 
 **The test certificate factory is test code, and a test keeps it so.**
 `internal/mtls/mtlstest` makes CAs and SVIDs for the tests of three
@@ -1059,6 +1060,126 @@ bigger table crosses it again); `postgresql.conf` (not ours to change on
 a managed database). JIT helps long analytical queries, which this
 service does not run.
 
+### Database credentials: certificates, not passwords (phase 5)
+
+**Decision.** Postgres signs callers in by their SPIRE certificates, and
+serves its own. There is no database password anywhere in the cluster.
+- The API and the migrations Job connect with `sslmode=verify-full`,
+  which checks Postgres's SVID against SPIRE's bundle and the Service's
+  DNS name, and present their own SVID as the client certificate.
+- `pg_hba.conf` (in `deploy/kind/drawbridge.yaml`) lets the superuser
+  in only over the Unix socket inside the pod, refuses every plain TCP
+  connection (`hostnossl ... reject`), and allows only the two roles over
+  TLS, each only with a certificate (`cert map=spiffe`).
+- Postgres accepts TLS 1.3 only, and the API asks for TLS 1.3 only.
+
+*Rejected:* Vault's database secrets engine. It issues short-lived
+passwords, but adds a server, its storage and unsealing, a way for the
+API to sign in to Vault, and Vault's own admin credential for Postgres: a
+second root of trust to defend. *Rejected:* a broker of our own, which
+would be a home-made Vault. *Rejected:* keeping the password in a Secret
+(phase 4): a static secret that anyone who can read Secrets in the
+namespace can replay, and the database traffic was not encrypted.
+
+**What Postgres actually checks: the CN, not the SPIFFE ID.** Postgres
+matches a client certificate by its CN (or by its whole subject with
+`clientname=DN`); it does not read the URI SAN that holds the SPIFFE ID.
+SPIRE sets the CN to the first DNS name in the workload's registration
+(`deploy/kind/spire-identities.yaml`), and `pg_ident.conf` maps
+`drawbridge-api.drawbridge-system.svc` to `drawbridge_api` and
+`drawbridge-migrate.drawbridge-system.svc` to `drawbridge`. So the
+binding is "a certificate from SPIRE's CA with this DNS name", weaker
+than the SPIFFE ID the API checks for its own callers. The spike, and now
+the e2e test, show it: an SVID for another ID, registered with the API's
+DNS name, gets the API's role. Only someone who can create SPIRE
+registrations can do this, and they can already mint any identity.
+*Rejected:* `clientname=DN`, because SPIRE's subject holds nothing more
+than the CN. *Rejected:* a TLS proxy beside Postgres that checks SPIFFE
+IDs and connects over the socket: one more component on the data path,
+and Postgres would see every caller as the proxy. URI SAN matching in
+Postgres itself is only a mailing-list proposal.
+
+**Two roles; the API owns nothing** (`internal/store/roles.sql`).
+- `drawbridge` owns the database and its schema. Only
+  `drawbridge-api migrate` signs in as it, from a Job with its own
+  identity (`deploy/kind/migrate.yaml`), which `gate-up.sh` runs before it
+  waits for the API.
+- `drawbridge_api` is the API's: rows only. Migration 005 grants it
+  `SELECT, INSERT, UPDATE, DELETE` on every table and sets the same as the
+  default for tables later migrations make. It may read
+  `schema_migrations` but not write it, so it cannot make a migration run
+  again.
+- Both roles are made by a superuser once, when the database is made
+  (initdb in the cluster, `make db`, CI, the store tests), because the
+  role that runs migrations may change the schema but not make roles.
+- The server no longer migrates at start. It calls `store.Pending` and,
+  until nothing is pending, logs what it waits for and does not listen,
+  so it is not ready. *Rejected:* exiting instead, which turns "the Job
+  has not finished" into a crash loop with growing back-off.
+- The store tests run every query as `drawbridge_api` (Postgres accepts
+  `role` as a startup parameter), so a query that needs more than the
+  grants fails the suite. Without migration 005's grants, 19 tests fail.
+
+*Rejected:* the API migrating as the owner, as before. Then a compromised
+API can drop or alter any table, and the audit log that comes next would
+be the API's to rewrite.
+
+**The superuser.** Reachable only over the socket, by peer
+authentication as the `postgres` OS user: anyone who can exec into the
+database pod is superuser. The image's entrypoint will not run initdb
+without a superuser password, so an init container writes a random one to
+an in-memory volume. Nobody stores or uses it, and `pg_hba.conf` has no
+password line for it to match. *Rejected:*
+`POSTGRES_HOST_AUTH_METHOD=trust`, which writes `host all all all trust`
+into the data directory's own `pg_hba.conf`, one dropped `hba_file`
+setting away from an open database.
+
+**Rotation, server side.** Postgres reloads its certificate and CA bundle
+on SIGHUP without dropping a connection. spiffe-helper sends it on each
+renewal (`pid_file_name`, `renew_signal`), to the PID in Postgres's own
+`external_pid_file`, and the pod shares one process namespace so the
+helper can see the postmaster. The spike found why the PID file must be
+Postgres's own: spiffe-helper also signals after its first write, and a
+PID file written by a wrapper before the entrypoint ran let that signal
+hit the entrypoint during initdb, which left a broken data directory. The
+postmaster writes `external_pid_file` only once it runs with its signal
+handlers. The e2e test starts from a fresh volume every run, and checks
+that Postgres's certificate changes with no restart. *Rejected:*
+restarting Postgres on renewal (drops every connection twice an hour);
+a sidecar running `pg_ctl reload` (needs the superuser's socket).
+
+**Rotation, client side.** lib/pq reads the certificate files each time
+it opens a connection (checked in the spike), so new connections carry
+the renewed certificate. Postgres checks a client certificate only when a
+connection opens, and the spike saw a pooled connection still working
+five minutes after its certificate expired. So the pool retires
+connections at a third of the client certificate's lifetime
+(`connMaxAge`; 40 s for the e2e test's two-minute SVIDs, 20 minutes for
+an hour, at most 30). spiffe-helper renews at half, so a new connection's
+certificate has at least half its lifetime left; a third leaves a margin
+for `database/sql`, which closes an expired connection when it is next
+returned to the pool or swept. The e2e test checks, after four minutes of
+rotations, that every API connection's certificate serial is one the API
+was issued during the run and has not expired. *Rejected:* a fixed age in
+configuration, which a shorter SVID lifetime would silently outgrow.
+
+**No downgrade.** `store.Open` refuses a database URL that reaches past
+loopback unless it has `sslmode=verify-full`, a client certificate and
+no password (`checkTransport`). With `hostaddr`, it judges the address
+lib/pq connects to, not the name. On loopback or a Unix socket a password
+over plain TCP is still allowed: CI's service containers (GitHub starts
+them without configuration files, decision (a) of the phase 5 plan) and
+nothing else. `make db` now runs Postgres the way the cluster does (TLS
+1.3, no plain TCP, the API and migrations signing in with `.dev-pki`
+certificates, `scripts/dev-db.sh`), and keeps a throwaway superuser
+password, over TLS and from this machine only, for the tests. The load
+test signs in with the development certificates too.
+
+**What it cost.** Nothing the load test can see: run straight after
+`main` on the same machine, every figure with TLS to the database was
+within the spread of two runs (docs/LOADTEST.md, "Database TLS"). The
+handshake is paid once per pooled connection, not per request.
+
 ### Accepted risks
 
 Findings the owner has reviewed and accepted rather than fixed. Each has
@@ -1086,7 +1207,8 @@ matches. That hides the finding without changing the risk.
 
 The upsert, resolution and locking logic is SQL. A mocked database would
 test that the code calls the mock. The store tests therefore run against a
-real Postgres and are skipped when none is configured. The HTTP layer is
+real Postgres and are skipped when none is configured. They run their
+queries as `drawbridge_api`, the API's own role. The HTTP layer is
 tested separately against a fake store, so those tests need no database.
 
 ## 6. Threat model
@@ -1100,7 +1222,8 @@ with an SVID from the trust bundle get past the handshake, and only to the
 routes their roles allow. (2) Scanner report content to the
 parser: reports describe attacker-influenced things (package names, file
 paths, image labels), so their content is untrusted even when the uploader
-is authenticated. (3) API to database. (4) Prioritizer to external feeds. (5) CI: pull request
+is authenticated. (3) API to database: since phase 5, verified TLS 1.3 both ways, and
+the API's role holds rows only. (4) Prioritizer to external feeds. (5) CI: pull request
 code, third-party actions and base images on one side; the registry,
 signing identity and the gate's decision on the other. (6) The cluster:
 whoever creates pods on one side; the kube-apiserver, the two admission
@@ -1123,7 +1246,7 @@ webhooks and the API behind them on the other.
 | Information leak in errors | Internal errors are logged with a request ID and returned as a generic message | |
 | Log forging | Caller-supplied request IDs are accepted only if short and plain | |
 | Poisoned threat feed | Feeds fetched over HTTPS only; size capped; strict parsing; values range-checked again by the API | A compromised feed could still raise or lower scores within valid ranges. Offline snapshots allow pinning. |
-| Compromised database credentials | Pool is bounded | Static password in an environment variable. Phase 5: short-lived credentials from a broker. |
+| Compromised database credentials | No password: the API signs in with its SVID (an hour in the cluster, renewed at half), checked by Postgres against SPIRE's bundle; the key lives in an in-memory volume; connections retire at a third of the certificate's lifetime; the API's role owns nothing | A stolen key and certificate sign in as the API until the certificate expires. |
 | Tampering with history | None | Phase 5: hash-chained audit log. |
 | Image swapped between scan and publish | Built once as an OCI tarball; its manifest digest is recomputed and compared in every job; pushed with `--preserve-digests` and re-hashed from the registry before signing; signed by digest, never by tag | The sign job trusts the artifact store for availability, not integrity. |
 | Unscanned or rejected image published | Nothing is pushed before the gate passes; sign needs gate; at deploy time, policy-controller admits only digests signed by ci.yml on main | A person with write access can still push to the registry by hand, but the cluster will not run it. |
@@ -1152,6 +1275,13 @@ webhooks and the API behind them on the other.
 | Impostor feeds the scraper false metrics | Prometheus checks the server's chain against the SPIRE bundle and its DNS name | It cannot check a SPIFFE ID, so a workload SPIRE registers with the API's or the webhook's DNS name can pose as either to the scraper and hide an alert. Registrations need cluster-admin. |
 | Test-only certificate code ships in a binary | `mtlstest` is not a `_test.go` file, so Go would let a binary import it; `TestOnlyTestsImportThisPackage` fails the test job if any non-test Go file, under any build tag, imports it | A copy of its code, rather than an import, would not be caught; review is the control for that. |
 | A large pod's verdict too big for the webhook | Each image verdict lists at most 10 violations and 10 waived findings and counts the rest; a test builds the largest request the API accepts and checks the answer fits the webhook's 4 MiB read | Found by the load test: a pod of 64 images with 300 findings each got an answer of 4.0 to 4.7 MB, depending on its findings, at or past the 4 MiB the webhook reads; past it, the webhook denies the pod as "could not decide", without its reasons. |
+| Another workload signs in to Postgres as the API | Postgres maps only the certificate's CN, which SPIRE takes from the registration's DNS name; registrations need cluster-admin; the database's NetworkPolicy admits only the API's and the migrations Job's labels | The e2e test shows the gap: an SVID for another ID with the API's DNS name gets `drawbridge_api`. Closes if Postgres matches URI SANs, or behind a proxy that checks SPIFFE IDs. |
+| The API changes or drops the schema | `drawbridge_api` holds row privileges only and cannot write `schema_migrations`; tested by running every store test as that role, and in the e2e test | Row privileges still let a compromised API delete rows. The audit log (next) records changes; it cannot prevent them. |
+| Schema owner's identity misused | Only the migrations Job's SVID maps to `drawbridge`; SPIRE issues it only to pods running as the `drawbridge-migrate` service account | Whoever can create pods as that account in `drawbridge-system`, or mint SVIDs, owns the schema. |
+| Superuser reached through the pod | Socket only, by peer; no network line in `pg_hba.conf`; the initdb password is random, in memory, never stored | Anyone allowed to exec into `drawbridge-db-0` is superuser (the e2e test is, to look inside). |
+| spiffe-helper in the database pod sees Postgres | The pod shares one process namespace so the helper can send SIGHUP; both run as uid 999; the helper image is pinned by digest | A compromised helper could signal Postgres or read its files through `/proc`. It already holds the database's private key. |
+| Downgrade to plain or unverified database traffic | Postgres: `hostnossl ... reject`, TLS 1.3 minimum. API: refuses a URL beyond loopback without `verify-full`, a client certificate and no password, and asks for TLS 1.3 | A password on loopback (CI's throwaway service containers) is still accepted. |
+| Pooled database connection outlives its certificate | The pool retires connections at a third of the certificate's lifetime; the e2e test checks every open connection's serial after four minutes of rotation | |
 | Database password in a log | `store.Open` parses the URL itself and returns a fixed message when it does not parse; the parser's error, which quotes the URL, is dropped | Before, the same error came back from the first connection and was logged. |
 
 ## 7. What breaks first at scale

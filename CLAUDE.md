@@ -46,7 +46,7 @@ Dockerfile              the image: API and webhook (distroless, non-root)
 ## Commands
 
 ```sh
-make db                 # throwaway Postgres in Docker (plus a test database)
+make db                 # throwaway Postgres in Docker, TLS and certificate sign-in (plus a test database)
 make run                # run the API over mutual TLS with dev certificates
 . scripts/dev-env.sh    # then point the CLI at it (from the repository root)
 make test               # Go and Python tests that need no database
@@ -101,6 +101,6 @@ make e2e-kind           # deploy gate end-to-end test on a throwaway cluster
 4. Zero Trust: SPIFFE/SPIRE identities and mutual TLS; remove the token.
    **Done** (on kind). Next: GitHub OIDC for CI, scans attested by CI.
 5. Hardening: short-lived database credentials, hash-chained audit log,
-   metrics, rate limits, load test. **In progress:** metrics, SLOs and the
-   load test done.
+   metrics, rate limits, load test. **In progress:** metrics, SLOs, the
+   load test and database certificate sign-in done.
 6. Stretch: simulated attestation check before secrets are released.

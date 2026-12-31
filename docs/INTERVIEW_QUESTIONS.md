@@ -264,3 +264,26 @@ started again after each handshake the API refuses on purpose.
    and why is it still minted for 15 minutes rather than longer?
 5. Restarting the forward after a refused handshake could hide a real
    problem. What would it hide, and which checks still catch it?
+
+## Task: phase 5, database credentials
+
+Postgres now signs callers in by SPIRE certificate over TLS 1.3, with no
+password; the API runs as a role that owns nothing, a migrations Job with
+its own identity owns the schema, and pooled connections retire at a third
+of the certificate's lifetime.
+
+1. You chose Postgres certificate sign-in with SPIRE over Vault's database
+   secrets engine. What does each give you, what does each add to defend,
+   and what is the one thing Postgres's certificate check cannot see?
+2. A pooled connection kept working five minutes after its certificate
+   expired. Why, and why is the fix a connection age of a third of the
+   certificate's lifetime rather than a half?
+3. Why did migrations move out of the API into a Job, what can each of
+   the two roles do, and why can the runtime role read
+   `schema_migrations` but not write it?
+4. How does Postgres learn that its own certificate was renewed, and what
+   went wrong in the spike when the PID file came from a wrapper script?
+5. The API refuses a database beyond loopback without verify-full and a
+   client certificate, but CI still uses a password on loopback. Why is
+   that line drawn at loopback, and what does `hostaddr` have to do with
+   it?
