@@ -38,6 +38,12 @@ func Open(ctx context.Context, dsn string) (*Postgres, error) {
 	if err != nil {
 		return nil, err
 	}
+	return openPool(ctx, cfg, maxAge)
+}
+
+// openPool opens the pool for a checked configuration, retiring each
+// connection after maxAge.
+func openPool(ctx context.Context, cfg pq.Config, maxAge time.Duration) (*Postgres, error) {
 	// TLS 1.3 whenever TLS is used, as the cluster's Postgres requires: a
 	// server offering less is misconfigured or not ours.
 	cfg.SSLMinProtocolVersion = pq.SSLProtocolVersionTLS13

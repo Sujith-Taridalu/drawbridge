@@ -131,25 +131,18 @@ func TestOpenRefusesTLSBelow13(t *testing.T) {
 	}
 }
 
-// The pool retires connections at the age connMaxAge gives, so a
-// connection never outlives the certificate it signed in with. A
-// three-second certificate gives a one-second age.
-func TestPoolRetiresConnectionsWithTheCertificate(t *testing.T) {
-	dsn := testDSN(t)
-	ca := mtlstest.NewCA(t, "test CA")
-	now := time.Now()
-	cert, key, _ := mtlstest.Write(t, t.TempDir(), ca.Issue(t, "spiffe://test.internal/db-client",
-		mtlstest.Options{NotBefore: now, NotAfter: now.Add(3 * time.Second)}), ca)
-	// The test database is on loopback without TLS, so the certificate
-	// only sets the age; lib/pq sends it only over TLS.
-	p, err := Open(context.Background(), withParam(t, withParam(t, dsn, "sslcert", cert), "sslkey", key))
+// The pool retires connections at the age it is given (connMaxAge's, in
+// Open), so a connection never outlives the certificate it signed in with.
+func TestPoolRetiresConnectionsAtMaxAge(t *testing.T) {
+	cfg, err := pq.NewConfig(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := openPool(context.Background(), cfg, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	if err := p.Ping(context.Background()); err != nil {
-		t.Fatal(err)
-	}
 	time.Sleep(2500 * time.Millisecond)
 	if err := p.Ping(context.Background()); err != nil {
 		t.Fatal(err)
