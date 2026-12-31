@@ -330,3 +330,23 @@ in the latency histogram; the CLI retries only reads and keyed uploads.
 5. Why does the ingest semaphore answer 503 rather than 429, take its slot
    before reading the body, and count a shed upload against the ingest
    objective?
+
+## Task: phase 5, verdict cache and two API replicas
+
+The webhook now decides a pod from verdicts under a minute old, only when
+the API cannot answer and only if every image has one; the API runs two
+replicas with a disruption budget; DESIGN.md records two options for
+verdict load and what Postgres as one instance costs.
+
+1. Why is the cache "stale if error" rather than a cache consulted first,
+   and what would each choice do to a waiver revoked while the API is up?
+2. Which failures may the cache answer, which may it not, and why must a
+   403 from the API never be overruled by it?
+3. How long can a stale allow last, counted from what, and why does using
+   a cached verdict not renew it? What is the off switch, and its cost?
+4. A pod decided from the cache is missing from the API's hash-chained
+   audit log. Where is it recorded instead, and how does the availability
+   objective still see the outage?
+5. With two API replicas and a disruption budget, what is still a single
+   point of failure, what did a restart of it cost on kind, and what would
+   you do about it in production?

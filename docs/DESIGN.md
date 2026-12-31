@@ -613,7 +613,10 @@ the threat model.
 **Failure: closed, with a way around.** `failurePolicy: Fail` and a
 5-second timeout; the webhook gives the API 3 seconds, so the deployer
 hears "could not decide: …" from us, not a timeout. Two webhook replicas
-and a disruption budget keep an upgrade from blocking pods. The gate never
+and a disruption budget keep an upgrade from blocking pods. Since phase 5
+the API runs two replicas too, and the webhook decides from verdicts under
+a minute old when the API cannot answer (section "Verdict cache and two
+API replicas"). The gate never
 covers kube-system, the other system namespaces, cosign-system or its own
 namespace, or it could not start or restart itself. A pod that is already
 running is not touched by an outage: restarting a container is not an
@@ -1436,6 +1439,106 @@ and counted as a 500. Now:
   the latency histogram too, which would hide exactly the slowness that
   makes clients give up.
 
+### Verdict cache and two API replicas (phase 5)
+
+**The webhook keeps recent verdicts, and uses them only when the API
+cannot answer.** Before this, an API that was down or restarting denied
+every pod as "could not decide", even one whose images were judged a
+second earlier. Now each webhook replica keeps the API's verdicts by digest
+(`internal/admission/cache.go`) and uses them on one condition: the call
+failed in a way that says nothing about the images. That means the API
+could not be reached, did not finish answering, failed with a 5xx, or
+answered 429. It is HTTP's "stale if error" (RFC 5861): while the API
+answers, every pod is judged by the API exactly as before. The rules:
+
+- **A verdict lives at most a minute from when the API gave it**
+  (`DRAWBRIDGE_VERDICT_CACHE_TTL`, 1m by default and at most 1m; `0s`
+  turns the cache off). Using a verdict does not renew it, so however long
+  an outage lasts, no verdict outlives the minute after the API's last
+  answer. The e2e test waits that minute and sees the pod denied.
+- **The cache never overrules an answer.** A 403 because the webhook lost
+  its role, or a 400, is the API's decision and is returned as an error,
+  so the pod is denied.
+- **All of a pod's images, or none.** If any image has no fresh verdict,
+  the API's error stands and the pod is denied as "could not decide".
+  A pod partly judged from the past and partly not judged at all would be
+  harder to explain than a denial.
+- **Denials are kept too.** During an outage a pod with a known bad image
+  is denied with its real reasons instead of "could not decide". A
+  cached denial cannot let anything in, so keeping denials costs nothing.
+- **It says so everywhere.** The deployer gets a warning ("decided from
+  verdicts up to N s old"). The API server's audit log gets
+  `gate.drawbridge.dev/verdicts: cache` beside the decision, the webhook's
+  log a `cached` count, and `drawbridge_webhook_admissions_from_cache_total`
+  counts each such admission. The failed call is still counted in
+  `drawbridge_webhook_verdict_requests_total{result="error"}`, because the
+  cache wraps the instrumented client (`verdictSource`, tested). The
+  availability objective therefore measures the API, and the cache cannot
+  hide an outage from it.
+- **Bounded.** At most 4,096 digests per replica. When the cache is
+  full, new verdicts are not kept until old ones expire. A verdict keeps
+  only the reasons a denial message could show.
+
+**What it costs.** The risk is a stale allow. Suppose a waiver is revoked,
+a CVE is added to KEV, or a new scan finds something, and the API then
+goes down. A pod whose images were allowed in the minute before the
+outage is still admitted until that minute is up. Whoever can make the API
+fail can choose when that happens, but cannot stretch it past the minute,
+and a revocation that must not wait has `0s`. The other cost is
+evidence: a pod decided from the cache leaves no `admission.denied` event
+in the API's hash-chained log, because the API never heard of it. The
+Kubernetes audit log is the record for those admissions, with the
+decision and the `verdicts: cache` mark, and it is not chained.
+
+*Rejected:*
+- **A cache used first, for a few seconds.** It would cut verdict calls,
+  which helps admission latency (section 7, item 6), but every revocation
+  and KEV listing would then take up to the TTL to apply even while the
+  API is healthy. That trade is not worth it while one call per pod is
+  cheap.
+- **A cache in the API.** It cannot help when the API is the thing that
+  is down.
+- **A shared cache (Redis).** A new component in the decision path, and
+  a new thing to fail and to secure.
+- **Caching allows only.** It would turn known denials into "could not
+  decide", which is worse for the deployer and equal for safety.
+- **A longer TTL.** Every minute added is a minute a revoked waiver still
+  admits during an outage.
+
+**Two API replicas.** The API keeps nothing of its own: findings,
+waivers, idempotency keys and the audit chain are all in Postgres (the
+chain's advisory lock works across connections from any replica). So a
+second replica needs only manifests: `replicas: 2`, a
+PodDisruptionBudget of `minAvailable: 1`, a rollout that starts a new
+pod before it stops an old one (`maxUnavailable: 0`), a spread over
+nodes where there are several, and the webhook's `preStop` sleep of 5
+seconds, so a terminating pod answers while it leaves the Service. The
+e2e test evicts one API pod while admissions run, as `kubectl drain`
+would. Every admission got its verdict from the API, none from the cache,
+and the budget refused to evict the second pod until the first was
+replaced. Per replica: request budgets and ingest slots, so two replicas
+allow twice each (section "Limits"), and the metrics. A port-forward
+reads one pod; a cluster Prometheus would need one address per pod, as
+the webhook's metrics have, and a network-policy rule. That is not built.
+
+**Postgres is still one instance, and now the single point of failure.**
+When it is down, every verdict the cache cannot answer is a denial, and
+uploads fail; CI's keyed uploads are retried. Measured on kind (e2e,
+"replicas"): Postgres stopped cleanly and was ready again about
+9 seconds later, and the first verdict answered 13 seconds after the
+pod was deleted. The API reconnected by itself, with no restart. Its
+data is on a node-local volume. A pod restart loses nothing committed,
+but losing the node or its disk loses everything: there are no backups
+and no replica, so the data a failure could lose is all of it, and
+recovery means a new database and every report uploaded again. *Rejected
+for now:* a replicated Postgres with automatic failover (CloudNativePG,
+Patroni). It is an operator, CRDs, replication and fencing to explain,
+and certificate sign-in would have to work for every member. In
+production the answer is a managed Postgres with a standby and
+point-in-time recovery, or CloudNativePG with a synchronous replica and
+WAL archiving. Either way, the RTO and RPO become numbers someone
+chose.
+
 ### Accepted risks
 
 Findings the owner has reviewed and accepted rather than fixed. Each has
@@ -1520,7 +1623,7 @@ webhooks and the API behind them on the other.
 | Namespace label turns off signature checks (`webhooks.knative.dev/exclude`) | A ValidatingAdmissionPolicy refuses the label; gate-up refuses to start if a namespace has it | cluster-admin can delete the policy. |
 | A waiver created outside review | Ad-hoc waivers need `waiver-admin`, which nobody holds; file waivers need `waiver-loader` and record the loader and the commit; `drawbridge waivers` lists them, they expire within 90 days and cannot waive KEV, secrets or unscored findings | The commit is the loader's claim, not proof. |
 | Forged clean scan | Uploads need the uploader role (the operator and CI's gate job); the webhook cannot upload; each scan records its uploader; a scan must cover vulnerabilities and secrets to vouch for an image | An uploader can still upload a clean scan for any digest and get it admitted (the e2e test does, with fixtures). Later: scans attested by CI, checked by the API. |
-| Drawbridge unavailable | Fail closed ("could not decide"); two webhook replicas and a disruption budget; running pods are unaffected; break-glass to audit mode | While the API is down, no new pod starts outside the exempt namespaces. |
+| Drawbridge unavailable | Fail closed ("could not decide"); two webhook replicas and two API replicas, each with a disruption budget; pods whose images were judged in the last minute are decided from the webhook's cache; running pods are unaffected; break-glass to audit mode | While the API or Postgres is down, no other new pod starts outside the exempt namespaces. Postgres is one instance. |
 | Traffic between webhook and API read on the node network | Mutual TLS 1.3 | |
 | A pod impersonates the webhook or API on the network | NetworkPolicies select pods by label; mutual TLS decides who the peer is | A pod labelled as the webhook gets through the NetworkPolicy, and then fails the handshake (the e2e test shows both). |
 | Running pods not re-evaluated | Admission judges each pod once; audit-mode admissions are marked would-deny in the audit log | A pod admitted before its image gained a KEV finding keeps running. A periodic report of running pods against current verdicts would close it. |
@@ -1543,6 +1646,10 @@ webhooks and the API behind them on the other.
 | Audit write lost beside a deploy denial (lock or database trouble) | The answer is sent anyway; the loss is logged with the request ID and counted; any loss opens a ticket, ten in ten minutes page; the Kubernetes audit log still has the admission and its decision | That record has no violations and is not chained. |
 | A caller floods the log with refused requests | Only verified identities are recorded, by route pattern, never the path; each event is a few hundred bytes; the budget is checked before the role check, and identities not in the file share one small bucket (the e2e test floods it) | Up to that bucket's 5 a second, per replica, are still recorded. |
 | A caller with a valid identity floods the API | A token bucket per identity, sized by role; 429 with `Retry-After`; health probes exempt so readiness cannot be starved | Per replica. The gate's budget is above the API's measured capacity on purpose, so a stolen webhook identity can still overload verdicts; nothing sheds verdict load yet. |
+| An attacker makes the API fail so the webhook decides from old verdicts | The cache answers only when the API could not answer, never instead of asking; a verdict lives a minute from the API's answer and is not renewed by use; a pod with any image not cached is denied; a refusal (403, 400) is never overruled; every such admission is marked to the deployer, in the API server's audit log and in a counter | For up to that minute an allow given before a revocation, KEV listing or new scan still admits. `DRAWBRIDGE_VERDICT_CACHE_TTL=0s` closes it at the cost of denying everything in an outage. |
+| A pod creator fills the webhook's cache with distinct digests | At most 4,096 entries per replica; a full cache keeps no new verdicts until old ones expire; reasons are bounded per verdict | During an outage, pods whose verdicts were not kept are denied as without a cache. |
+| Admissions decided from the cache are missing from the API's audit chain | The API server's audit log records each one with its decision and `verdicts: cache` | That record is not chained. |
+| Postgres lost with its node or disk | None yet: one instance on a node-local volume, no backups | Everything is lost. Production needs a managed or replicated Postgres with point-in-time recovery (section 5, "Verdict cache and two API replicas"). |
 | A temporary table named `audit_events` feeds the chain a fake last event | The chain's functions run with `search_path = pg_catalog` and name `public.audit_events`; a test creates the shadow table | |
 | Database password in a log | `store.Open` parses the URL itself and returns a fixed message when it does not parse; the parser's error, which quotes the URL, is dropped | Before, the same error came back from the first connection and was logged. |
 
@@ -1563,14 +1670,20 @@ webhooks and the API behind them on the other.
    pages: yes/no"; then keyset pagination and a join for sources.
 4. **Enrichment.** Every open finding is re-scored each run. Fix: score
    per distinct CVE, then update findings in bulk.
-5. **A single Postgres.** The API is stateless and scales horizontally;
-   the database does not. Fix: read replicas for listings, then partition
-   findings by asset.
+5. **A single Postgres.** The API runs two replicas and could run more;
+   the database is one instance, and it is now what takes the gate down:
+   a restart cost about 13 seconds of verdicts on kind, and losing its
+   node would lose everything (section 5, "Verdict cache and two API
+   replicas"). Fix: a standby with failover and point-in-time recovery
+   first, then read replicas for listings, then findings partitioned by
+   asset.
 6. **Admission latency.** Every new pod costs one verdict call (one per
    pod, not per image) and a signature check of 1.5 to 2 seconds per
    image, uncached as far as we could see. A rollout of hundreds of pods
-   feels it first. Fix: cache verdicts per digest for seconds in the
-   webhook, and signature results per digest in front of policy-controller.
+   feels it first. The verdict cache built in phase 5 does not help here:
+   it answers only when the API cannot. Fix: let it answer first for a
+   few seconds too, at the cost of revocations taking that long to apply,
+   and cache signature results per digest in front of policy-controller.
 
 7. **Verdicts for large pods.** One replica answered 40 to 50 verdicts a
    second for pods of 64 images with 300 findings each on the test
@@ -1578,8 +1691,35 @@ webhooks and the API behind them on the other.
    the database; past that, almost every request times out instead of
    the excess being refused. Still open: the per-identity limits leave
    the gate's budget above this on purpose (section 5, "Limits"), and the
-   verdict cache serves only when the API fails. The fix is a limit on
-   verdict work in flight, refusing the excess quickly.
+   verdict cache answers only when the API fails. Two options, not built:
+
+   - **Refuse excess verdict work quickly.** A limit on verdicts in
+     flight per replica, like the ingest slots, answering 503 at once
+     when it is full, so past capacity the gate sheds load instead of
+     timing out. It is cheap to build, and it keeps the requests that
+     are let in fast. What it costs: it adds no capacity. Every refused
+     request is still a pod denied as "could not decide" (or decided
+     from the cache), now in milliseconds rather than after 3 seconds,
+     and each one counts against the availability objective. The limit
+     must be sized per replica from the load test and re-measured
+     whenever the query changes. Too low, and it denies pods the API
+     could have judged.
+   - **Move fewer rows.** Have the evidence query return only the
+     findings that could break policy (risk above the limit or unscored,
+     KEV, secrets, and the waivers that might cover them), plus counts
+     per digest, and keep the decision itself in `internal/policy`.
+     This raises capacity instead of shedding it: most of the 19,200
+     rows per request are findings no rule would act on. What it costs:
+     the SQL filter restates part of the policy, and if the two drift, a
+     finding the filter drops but the policy would deny on is a wrongful
+     allow. So the filter must stay a superset of what the policy reads,
+     a test against real Postgres must check that the policy decides the
+     same on the filtered rows as on all of them, and every policy change
+     must update both. Verdict answers would also list fewer findings,
+     with counts for the rest.
+
+   The first protects the API, the second makes the work smaller; they
+   can be combined, the second first.
 
 Items 1 to 3 and 7 are measured (docs/LOADTEST.md, with the machine and
 method); the others are still predictions.
