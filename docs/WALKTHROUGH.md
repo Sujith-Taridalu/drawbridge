@@ -575,6 +575,49 @@ by a caller.
   about that? What does a passing `verify` never prove?
 - Why does verification run in the CLI and not in an API endpoint?
 
+### 25. Limits and abandoned requests: `internal/api/limits.go`
+
+`roleBudgets`, `limiter.take` and `budgetFor`, then where
+`withinBudget` is called in `authorize` (`auth.go`), and why before
+the role check. Then `ingestSlot` and where `handleIngest` takes it
+(`handlers.go`). Then abandonment: `withDeadline`, `clientGone` and
+`outcome`, and where they are read: `withMetrics` (`metrics.go`),
+`withLogging` (`middleware.go`), `internalError` (`server.go`) and
+`observeIngest`. The order of the middleware in `Handler`
+(`server.go`) matters; read its comment. The ingest objective's two
+recording rules in `deploy/prometheus/rules.yml`. The CLI's retry loop in
+`_request` (`python/drawbridge/client.py`). Tests:
+`internal/api/limits_test.go`,
+`TestWhenTheWebhookGivesUpItCountsTheFailureAndDenies`,
+`python/tests/test_retry.py`, the ingest cases in
+`deploy/prometheus/rules_test.yml`, and the "limits" section of
+`scripts/e2e-kind.sh`.
+
+Go ideas: a mutex around a map, a buffered channel as a semaphore, a
+`select` over a channel, a timer and a context, `context.WithTimeout`
+and the difference between `Canceled` and `DeadlineExceeded`, why a
+middleware must not replace the request the mux will record its route on.
+
+- Walk through `take` for a reader's 41st request in one second. What
+  does it return, and what `Retry-After` does the client see?
+- Why is the budget checked before the role check, and what would an
+  attacker with an unlisted SVID be able to do to the audit log otherwise?
+- Why do all unlisted identities share one bucket? What would one bucket
+  each cost, and who could make that happen?
+- Why are the health probes exempt, and what does that leave open?
+- Why is the gate's budget above the API's measured capacity, and what
+  does that mean for the 64-image verdicts in docs/LOADTEST.md?
+- Why is an ingest slot taken before the body is read, and what can a
+  slow uploader do because of that?
+- A request's context was canceled. How does the API know whether the
+  client left or the server's own deadline passed, and why did that need
+  a deadline the API did not have before?
+- Why does a 404 written after the client left keep its status, while a
+  500 becomes 499?
+- An abandoned request's duration is still observed. What would be
+  hidden if it were not?
+- The CLI retries a keyed upload but not a waiver. Why?
+
 ## System design practice
 
 Use the project as rehearsal. Take ten minutes each, out loud:

@@ -273,6 +273,57 @@ development PKI has no gate identity; adding one only for the load test
 would put a second identity with the gate's role into
 `policy/identities.json`.
 
+## Limits and abandoned requests (phase 5)
+
+Phase 5 added a request budget per identity, ingest slots, and a separate
+count for requests the client abandons (DESIGN.md, "Limits"). The same
+harness ran on `main` (before) and on the branch (after), one straight
+after the other, on the same machine and database. One change to the
+harness: on the branch, verdicts are sent as a load-test identity with
+the `gate` role, because the operator is a reader and a reader's budget
+is 20 a second. Raw results: `loadtest/2026-12-31-limits-before.json`
+and `loadtest/2026-12-31-limits-after.json`.
+
+| Measure | Before | After |
+|---|---|---|
+| 10k new findings, median s | 0.49 | 0.49 |
+| 50k new findings, median s | 2.41 | 2.06 |
+| Default listing at 199,200, p50 / p99 ms | 159.1 / 231.0 | 159.3 / 221.0 |
+| Page at offset 40,000 at 199,200, p50 / p99 ms | 260.8 / 404.6 | 268.2 / 337.9 |
+| One digest at 400/s at 199,200, p50 / p99 ms | 3.3 / 21.6 | 3.3 / 6.8 |
+| 64 digests at 50/s at 199,200, p50 / p99 ms, success | 2046.7 / 6973.1, 100.00% | 2269.9 / 7605.2, 100.00% |
+| 64 digests at 100/s at 199,200, success | 36.95% | 38.20% |
+| 64 digests at 400/s at 199,200, success | 2.41% | 2.54% |
+| Answers of 429 | none | none |
+| Requests the API logged as 500 (`ERROR`) | 24,677 | 0 |
+| Requests logged as 499 (abandoned, `INFO`) | 0 | 25,192 |
+
+**The limits cost nothing this harness can see.** A token is taken under
+one mutex per request; every difference above is within what two runs of
+the same code differ by (the before run's 21.6 ms p99 at 400 a second is
+a few slow requests out of 8,000). No request was refused for budget: the
+gate's budget is 500 a second, above the 400 the harness sends.
+
+**What the abandoned-request change found.** Every 64-digest verdict that
+vegeta gave up on at its 10 s timeout had been logged by the API as an
+internal error, `list waivers: context canceled`, and counted as a 500:
+24,677 of them in one run, burying any real error in the log. On the
+branch the same requests are 499s at info, counted in
+`drawbridge_http_abandoned_total`, and still timed in the latency
+histogram: all 25,192 are `POST /v1/verdicts`, each between 9.9 and
+10.1 s, so every one counts as slow against the latency objective. The run also showed five
+`write response: broken pipe` errors: clients that left while a 200
+was being written. That was fixed after the run (an answer is encoded
+before it is written, and a failed write is logged at info); the fix has
+a unit test and was not re-measured.
+
+**What the limits do not change.** The 64-digest steps saturate exactly
+as before: a 64-image verdict moves 19,200 rows, and past 40 to 50 a
+second most requests time out. The gate's budget is above that on
+purpose, since a verdict refused for budget is a pod denied; shedding
+verdict load would take a limit on verdict work in flight, which is not
+built (DESIGN.md, section 7).
+
 ## Reading the API's own metrics
 
 The run ends by scraping `/metrics` as the development Prometheus

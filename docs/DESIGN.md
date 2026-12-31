@@ -1340,6 +1340,102 @@ is optional, and without it a denial is not recorded. A caller other than
 the gate that sends an admission is refused and recorded as
 `authz.denied`: only the gate may say which pod it is asking about.
 
+### Limits, and requests the client abandons (phase 5)
+
+**A budget per identity.** Each identity in `policy/identities.json` has
+a token bucket (`internal/api/limits.go`), sized by the largest budget
+among its roles:
+
+| Role | Requests a second | Burst |
+|---|---|---|
+| `gate` | 500 | 1,000 |
+| `reader`, `auditor` | 20 | 40 |
+| `uploader`, `prioritizer` | 5 | 20 |
+| `waiver-loader`, `waiver-admin`, `metrics` | 2 | 10 |
+| any identity not in the file (one bucket for all of them) | 5 | 10 |
+
+Over budget, the answer is 429 with `Retry-After` in whole seconds,
+rounded up, so a client that waits that long finds a token. The bucket is
+checked after authentication, because the identity is what is limited,
+and before the role check, because the role check writes an
+`authz.denied` event: without that order a flood of refused requests
+would be a flood of audit events. Identities that are not in the file
+share one bucket, so the number of buckets is the number of listed
+identities plus one, whatever names callers present. The health probes
+have no budget: the API's own readiness check is not in the file, and a
+flood in the strangers' bucket must not make the API look down. Budgets
+are per replica, so two replicas allow twice as much.
+
+The gate's budget is deliberately above anything the load test measured
+(400 one-digest verdicts a second, p99 7 ms): a verdict refused for
+budget is a pod denied as "could not decide", so this limit only stops a
+runaway or stolen webhook identity from taking everything. It does not
+shed load: 64-image verdicts still saturate at 40 to 50 a second (section
+7, item 7), and past that most of them time out rather than a few being
+refused quickly. That would take a limit on verdict work in flight,
+which is not built.
+
+*Rejected:* `golang.org/x/time/rate`, a dependency for about 40 lines.
+*Rejected:* limits by IP address. Callers arrive through a few node
+addresses and port-forwards, and the identity, not the address, is what
+the API authenticates. *Rejected:* per-route budgets: more numbers to
+tune, with no caller that needs them.
+
+**Ingest slots.** At most four ingests run at once, of the database
+pool's 20 connections, so verdicts always find a connection. A slot is
+taken before the body is read, so the slots also bound the memory uploads
+hold (four times the 64 MiB body limit). An upload waits up to a second
+for one, then gets 503 with `Retry-After: 2`. 503, not 429, because an
+overloaded server is not the caller's fault, and for the same reason a
+shed upload counts against the ingest objective. *Cost:* a slow uploader
+holds its slot for as long as it takes to send the body, up to the read
+timeout (2 minutes), so a holder of `uploader` can keep other uploads
+waiting; it cannot touch verdicts, which take no slot.
+
+**The CLI retries only what is safe to repeat.** On 429 or 503 it waits
+the `Retry-After` the API sent and tries again, up to three attempts and
+30 seconds a wait, for reads and for uploads with an idempotency key,
+which the API stores once. Waivers, scores and the waiver file are sent
+once, and the error says how long the API asked to wait. The webhook does
+not retry at all: its budget is 3 seconds, and its budget at the API is
+far above its traffic.
+
+**Requests the client abandons.** A client that hangs up before the
+answer (a webhook that gave up at its 3 s timeout, an operator's Ctrl-C)
+cancels the request's context, the cancellation reaches the database, and
+the query fails. Before this change that was logged as an internal error
+and counted as a 500. Now:
+
+- *How it is told apart.* Every request gets the server's own deadline,
+  `RequestTimeout` (2 minutes, which is also the HTTP server's
+  `WriteTimeout`). So the context says who ended it:
+  `context.Canceled` means the client went away,
+  `context.DeadlineExceeded` means the server ran out of time. A request
+  is abandoned when its context is `Canceled` and the handler answered
+  with a server error. A deadline, or a database error while the client
+  is still waiting, is a real failure.
+- *What is recorded.* It is logged at info, with status 499 (nginx's
+  convention; no client ever receives it), and counted in
+  `drawbridge_http_abandoned_total{route}`, not in
+  `drawbridge_http_requests_total`, which counts answers. An answer
+  that was decided (a 2xx or a 4xx) keeps its status even if the client
+  left; if the client left while it was being written, the failed write
+  is logged at info too. An answer is encoded before it is written, so a
+  value that cannot be encoded (our bug) is still a 500 and an error.
+- *Why that hides nothing.* Its duration still goes into the latency
+  histogram, so a server slow enough to make clients give up still burns
+  the latency objective. Verdict availability is measured at the webhook,
+  and when the webhook is the client that gives up it counts the failed
+  verdict request and denies the pod (a test checks both). The ingest
+  objective, which is about time as well as success, leaves out an
+  ingest abandoned within 5 seconds and counts one abandoned later as
+  bad: it had already failed.
+- *Rejected:* counting abandoned requests as failures, which lets an
+  operator's Ctrl-C burn the budget and counts a webhook timeout twice;
+  counting them as successes, which hides them; and leaving them out of
+  the latency histogram too, which would hide exactly the slowness that
+  makes clients give up.
+
 ### Accepted risks
 
 Findings the owner has reviewed and accepted rather than fixed. Each has
@@ -1399,7 +1495,7 @@ webhooks and the API behind them on the other.
 | SPIRE server compromised, or exec into it | It is the root of every identity: whoever can exec into spire-server-0 can mint any SVID (gate-api.sh does exactly that for the operator). spire-mgmt is kept to cluster-admin, and its CA key never leaves the pod | cluster-admin can mint the webhook's identity. The e2e test does, to show that identity can only ask for verdicts. |
 | A pod copies the webhook's labels to get its identity | SPIRE issues by service account, checked through the kubelet, not by label; the e2e test shows a pod with the label and another account gets "no identity issued" | Whoever can create pods as the webhook's service account gets its identity. |
 | Development or CI CA misused | `dev-pki.sh` deletes the CA key once it has signed; certificates live a day; each server trusts only its own trust domain, so CI's or development's identities mean nothing to the cluster | |
-| Malicious report: resource exhaustion | Body size cap; streaming parsers; cap on findings per scan; field length limits; server timeouts | No per-client rate limit. Phase 5. |
+| Malicious report: resource exhaustion | Body size cap; streaming parsers; cap on findings per scan; field length limits; server timeouts; at most four ingests at once, each slot taken before the body is read; a budget per identity | A holder of `uploader` can keep the four slots busy for up to the read timeout; verdicts are unaffected. |
 | Malicious report: injection | All SQL is parameterized; XML parser does not resolve external entities; strings forced to valid UTF-8 without NUL | Report text is returned as JSON. A future web UI must escape it. |
 | Malicious report: false resolution | Partial exports refused; resolution scoped to the assets the scan names and the kinds of finding it covers; Trivy uploads must declare their scanners, and a report holding an undeclared kind is refused; Trivy reports that name only a relative path (`.`) are refused unless the uploader names the asset; coverage recorded per scan | Any identity with the uploader role can resolve any asset's findings by uploading a clean scan, or by over-declaring `?scanners=`; each scan now records who did it. Phase 5: audit log. |
 | Secret leakage through the tool itself | Trivy's matched secret text is never decoded or stored; request bodies and headers are never logged | |
@@ -1445,7 +1541,8 @@ webhooks and the API behind them on the other.
 | Audit log rewritten by whoever can write its table: the schema owner, the superuser, anyone with the disk or a backup | Hash chain recomputed by an independent verifier; the API's role may only insert an event's own fields and read; triggers refuse update, delete and truncate even to the owner; an anchor kept outside the cluster makes a rewrite up to it fail | Tamper-evident, not tamper-proof: a consistent rewrite of events after the last anchor passes (the e2e test shows it). |
 | A compromised API omits events, or writes false ones | The database, not the API, chains every event, and the API's role cannot change one once written, so what was recorded before the compromise stays as it was | The API writes the actor, so a compromised API can record anything under any name from then on; and the chain never proves completeness: an event never written leaves no gap. |
 | Audit write lost beside a deploy denial (lock or database trouble) | The answer is sent anyway; the loss is logged with the request ID and counted; any loss opens a ticket, ten in ten minutes page; the Kubernetes audit log still has the admission and its decision | That record has no violations and is not chained. |
-| A caller floods the log with refused requests | Only verified identities are recorded, by route pattern, never the path; each event is a few hundred bytes | No rate limit yet: the limits pull request. |
+| A caller floods the log with refused requests | Only verified identities are recorded, by route pattern, never the path; each event is a few hundred bytes; the budget is checked before the role check, and identities not in the file share one small bucket (the e2e test floods it) | Up to that bucket's 5 a second, per replica, are still recorded. |
+| A caller with a valid identity floods the API | A token bucket per identity, sized by role; 429 with `Retry-After`; health probes exempt so readiness cannot be starved | Per replica. The gate's budget is above the API's measured capacity on purpose, so a stolen webhook identity can still overload verdicts; nothing sheds verdict load yet. |
 | A temporary table named `audit_events` feeds the chain a fake last event | The chain's functions run with `search_path = pg_catalog` and name `public.audit_events`; a test creates the shadow table | |
 | Database password in a log | `store.Open` parses the URL itself and returns a fixed message when it does not parse; the parser's error, which quotes the URL, is dropped | Before, the same error came back from the first connection and was logged. |
 
@@ -1479,8 +1576,10 @@ webhooks and the API behind them on the other.
    second for pods of 64 images with 300 findings each on the test
    machine, limited by moving 19,200 rows (about 3 MB) per request from
    the database; past that, almost every request times out instead of
-   the excess being refused. Fix: the rate and concurrency limits and the
-   verdict cache, both later in phase 5.
+   the excess being refused. Still open: the per-identity limits leave
+   the gate's budget above this on purpose (section 5, "Limits"), and the
+   verdict cache serves only when the API fails. The fix is a limit on
+   verdict work in flight, refusing the excess quickly.
 
 Items 1 to 3 and 7 are measured (docs/LOADTEST.md, with the machine and
 method); the others are still predictions.

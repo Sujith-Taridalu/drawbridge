@@ -181,6 +181,15 @@ service level objectives".
   proves that every event was written. A lost write beside a denial is
   counted and alerted on. Decisions and trade-offs:
   [docs/DESIGN.md](docs/DESIGN.md), "Audit log".
+- **Limits.** Each identity has a request budget, sized by its role
+  (the gate's far above what the load test measured, a reader's 20 a
+  second); over it, 429 with `Retry-After`, before the role check, so a
+  flood of refused requests cannot flood the audit log. At most four
+  uploads are ingested at once; the next waits up to a second, then gets
+  503. The CLI waits and retries reads and keyed uploads only. A request
+  whose client hangs up is logged at info as 499 and counted apart, not
+  as a server error, while its time still counts towards latency.
+  Decisions and trade-offs: [docs/DESIGN.md](docs/DESIGN.md), "Limits".
 
 ### Verify an image
 
@@ -292,7 +301,10 @@ drawbridge findings --min-risk 80
 Every route needs mutual TLS: a client certificate from the trust bundle
 whose one URI SAN is a SPIFFE ID in the server's trust domain. Each route
 also needs one of the roles shown, given to the caller's ID in
-`policy/identities.json`; anything else gets 403.
+`policy/identities.json`; anything else gets 403. Every route but the
+health probes spends from the caller's budget; over it, 429 with
+`Retry-After`. An upload that finds four others in progress waits up to
+a second, then gets 503 with `Retry-After`.
 
 | Route | Role | Purpose |
 |---|---|---|
@@ -415,8 +427,11 @@ sonar-project.properties  SonarQube Cloud analysis settings
   Prometheus's identity through port-forwards.
 - One API replica answered 40 to 50 verdicts a second for pods of 64
   images with 300 findings each on a laptop (docs/LOADTEST.md); past that,
-  requests time out rather than being refused. Pods of one image ran at
-  400 a second with p99 under 10 ms.
+  requests time out rather than being refused: the per-identity limits
+  keep the gate's budget above that on purpose, and nothing sheds verdict
+  load yet. Pods of one image ran at 400 a second with p99 under 10 ms.
+- Request budgets are per API replica, and are fixed in the code, not
+  configured.
 - A Windows path such as `C:\src\app` in a Trivy filesystem report is
   treated as relative and needs `--asset`.
 
@@ -437,8 +452,8 @@ sonar-project.properties  SonarQube Cloud analysis settings
    an image alone.
 5. **Hardening** (in progress): metrics and service level objectives,
    a load test with its fixes, and database sign-in by SPIRE certificate
-   with a runtime role that owns nothing, and a tamper-evident audit log
-   (done); next rate and concurrency limits, a verdict cache
+   with a runtime role that owns nothing, a tamper-evident audit log, and
+   per-identity limits with ingest slots (done); next a verdict cache
    with two API replicas, and Drawbridge knowing which digests are
    running. Later: rotating the webhook's serving certificate without a
    restart, and Prometheus in the cluster.
