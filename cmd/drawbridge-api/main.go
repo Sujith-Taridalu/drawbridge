@@ -153,9 +153,10 @@ func run(log *slog.Logger) error {
 		// (a "slowloris") can tie up the server indefinitely.
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       2 * time.Minute,
-		WriteTimeout:      2 * time.Minute,
-		IdleTimeout:       2 * time.Minute,
-		MaxHeaderBytes:    64 << 10,
+		WriteTimeout:      api.RequestTimeout, // the handlers' own deadline, too
+
+		IdleTimeout:    2 * time.Minute,
+		MaxHeaderBytes: 64 << 10,
 	}
 
 	// Serve in a goroutine so this function can wait for either a shutdown

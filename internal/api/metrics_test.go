@@ -144,8 +144,9 @@ func TestIngestSizeClass(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv.observeIngest(time.Now(), smallIngest, nil)
-	srv.observeIngest(time.Now(), smallIngest+1, nil)
+	r := httptest.NewRequest(http.MethodPost, "/v1/scans", nil)
+	srv.observeIngest(r, time.Now(), smallIngest, nil)
+	srv.observeIngest(r, time.Now(), smallIngest+1, nil)
 	var b strings.Builder
 	srv.registry.WriteTo(&b)
 	wantLines(t, b.String(),

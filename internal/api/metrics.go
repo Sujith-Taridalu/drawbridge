@@ -30,6 +30,8 @@ type apiMetrics struct {
 	// admission.would_deny, authz.denied). An action's own event never
 	// lands here: if it fails, so does the action.
 	auditFailures *metrics.Counter
+	abandoned     *metrics.Counter // route: the client left before the answer
+	ingestsShed   *metrics.Counter // uploads refused for want of a slot
 }
 
 func newAPIMetrics(reg *metrics.Registry) *apiMetrics {
@@ -43,8 +45,12 @@ func newAPIMetrics(reg *metrics.Registry) *apiMetrics {
 		verdicts: reg.Counter("drawbridge_verdicts_total",
 			"Images judged for the deploy gate, by result.", "result"),
 		ingests: reg.Histogram("drawbridge_ingest_duration_seconds",
-			"Time to ingest a parsed report, by size class (le_10k, gt_10k) and result (ok, error).",
+			"Time to ingest a parsed report, by size class (le_10k, gt_10k) and result (ok, error, abandoned).",
 			ingestBuckets, "size", "result"),
+		abandoned: reg.Counter("drawbridge_http_abandoned_total",
+			"Requests the client gave up on before the answer (logged as 499), by route pattern. Not in drawbridge_http_requests_total, which counts answers.", "route"),
+		ingestsShed: reg.Counter("drawbridge_ingests_shed_total",
+			"Uploads refused with 503 because every ingest slot stayed busy for the queue time. Each counts against the ingest objective."),
 		auditFailures: reg.Counter("drawbridge_audit_write_failures_total",
 			"Audit events that could not be written beside an answer (a deploy denial, a refused request), by kind. Each is a denial missing from the audit chain.", "kind"),
 	}
@@ -54,6 +60,7 @@ func newAPIMetrics(reg *metrics.Registry) *apiMetrics {
 	for _, kind := range []string{"admission.denied", "admission.would_deny", "authz.denied"} {
 		m.auditFailures.Add(0, kind)
 	}
+	m.ingestsShed.Add(0) // the ingest objective adds it; it must exist from the start
 	return m
 }
 
@@ -70,7 +77,14 @@ func (s *Server) withMetrics(next http.Handler) http.Handler {
 		if route == "" {
 			route = "unmatched"
 		}
-		s.metrics.requests.Inc(route, strconv.Itoa(rec.status))
+		// An abandoned request has no outcome, so it is neither a success
+		// nor a failure; its time still counts, so the latency objective
+		// sees a server slow enough to make clients give up.
+		if status := outcome(r, rec.status); status == statusAbandoned {
+			s.metrics.abandoned.Inc(route)
+		} else {
+			s.metrics.requests.Inc(route, strconv.Itoa(status))
+		}
 		s.metrics.duration.Observe(time.Since(start).Seconds(), route)
 	})
 }
@@ -78,13 +92,19 @@ func (s *Server) withMetrics(next http.Handler) http.Handler {
 // observeIngest records one ingest of a report that parsed. Reports the
 // API refuses (malformed, too large) are the caller's failure, not the
 // service's, and stay out of the objective; they are in the request count.
-func (s *Server) observeIngest(start time.Time, findings int, err error) {
+// An ingest the client gave up on is "abandoned": the objective leaves it
+// out if it ended within 5 s, and counts it as slow if it had already
+// taken longer (deploy/prometheus/rules.yml).
+func (s *Server) observeIngest(r *http.Request, start time.Time, findings int, err error) {
 	size := "le_10k"
 	if findings > smallIngest {
 		size = "gt_10k"
 	}
 	result := "ok"
-	if err != nil {
+	switch {
+	case err != nil && clientGone(r):
+		result = "abandoned"
+	case err != nil:
 		result = "error"
 	}
 	s.metrics.ingests.Observe(time.Since(start).Seconds(), size, result)

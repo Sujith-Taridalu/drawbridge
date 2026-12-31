@@ -61,7 +61,7 @@ func (s *Server) withLogging(next http.Handler) http.Handler {
 		s.log.Info("request",
 			"method", r.Method,
 			"path", r.URL.Path,
-			"status", rec.status,
+			"status", outcome(r, rec.status),
 			"duration_ms", time.Since(start).Milliseconds(),
 			"request_id", requestID(r.Context()),
 			"caller", Caller(r.Context()),
