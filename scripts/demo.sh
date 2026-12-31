@@ -73,3 +73,12 @@ drawbridge summary
 
 step "9. Every scan records the identity that uploaded it"
 drawbridge scan "$first_scan"
+
+step "10. Every change above is in a hash-chained audit log: check it"
+# The first check saves the head to the anchor file, the second confirms
+# the chain still passes through it. Outside a demo, keep the anchor
+# somewhere the API, its database and the cluster cannot write.
+anchor="$(mktemp -d)/audit-anchor.json"
+drawbridge audit verify --anchor "$anchor"
+drawbridge audit verify --anchor "$anchor"
+drawbridge audit events --kind scan.ingested | tail -n 1

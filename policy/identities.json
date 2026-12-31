@@ -7,8 +7,8 @@
     },
     {
       "id": "spiffe://drawbridge.internal/operator/kubernetes-admin",
-      "roles": ["reader", "uploader", "prioritizer", "waiver-loader"],
-      "why": "The kind cluster's admin, through scripts/gate-api.sh, which mints a one-hour certificate for it: imports and rescans images, scores findings, loads policy/waivers.json, reads."
+      "roles": ["reader", "uploader", "prioritizer", "waiver-loader", "auditor"],
+      "why": "The kind cluster's admin, through scripts/gate-api.sh, which mints a one-hour certificate for it: imports and rescans images, scores findings, loads policy/waivers.json, reads, and verifies the audit log."
     },
     {
       "id": "spiffe://ci.drawbridge.internal/gate-job",
@@ -17,8 +17,8 @@
     },
     {
       "id": "spiffe://dev.drawbridge.internal/operator",
-      "roles": ["reader", "uploader", "prioritizer", "waiver-loader"],
-      "why": "Local development, make run and scripts/demo.sh, with throwaway certificates from scripts/dev-pki.sh."
+      "roles": ["reader", "uploader", "prioritizer", "waiver-loader", "auditor"],
+      "why": "Local development, make run and scripts/demo.sh (which verifies the audit log), with throwaway certificates from scripts/dev-pki.sh."
     },
     {
       "id": "spiffe://drawbridge.internal/ns/monitoring/sa/prometheus",
