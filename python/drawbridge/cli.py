@@ -12,12 +12,16 @@
         --component openssl --owner NAME --reason "..." --expires 2027-01-31
     drawbridge waivers [--all]
     drawbridge revoke ID
+    drawbridge audit verify --anchor ~/drawbridge-anchor.json
+    drawbridge audit head
+    drawbridge audit events [--after SEQ] [--kind admission.denied]
     drawbridge sonar-export --organization ORG --project KEY --output sonar.json
     drawbridge image-digest image.tar
     drawbridge sbom-label sbom.cdx.json --image ghcr.io/acme/web --digest sha256:...
 
-Exit codes: 0 success, 1 the gate or a digest check failed, 2 something
-went wrong (bad input, an API or feed error). CI can then tell "blocked by
+Exit codes: 0 success, 1 the gate, a digest check or the audit log's
+verification failed, 2 something went wrong (bad input, an API or feed
+error). CI can then tell "blocked by
 policy" from "could not decide", and both stop the pipeline.
 
 The CLI talks to the API over mutual TLS only. It proves who it is with an
@@ -43,6 +47,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .audit import ChainBroken, load_anchor, save_anchor, verify
 from .client import APIError, Client, Identity
 from .enrich import build_enrichment, collect_cves
 from .feeds import FeedError, load_epss, load_kev
@@ -362,6 +367,49 @@ def cmd_sbom_label(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_audit_verify(args: argparse.Namespace) -> int:
+    """Recompute every hash in the audit log, and check it still passes through the anchor.
+
+    The anchor is the head this command saw last time, kept in a file
+    outside the cluster: without one, a log rewritten from the start with
+    consistent hashes would pass. On success the anchor moves to the new head.
+    """
+    client = _client(args)
+    path = Path(args.anchor).expanduser() if args.anchor else None
+    anchor = load_anchor(path) if path else None
+    head = client.audit_head()
+    try:
+        result = verify(client.iter_audit(), anchor)
+    except ChainBroken as exc:
+        print(f"audit log BROKEN at {exc}")
+        return 1
+    if not isinstance(head.get("seq"), int) or result.head.seq < head["seq"]:
+        print(f"audit log BROKEN: the listing ends at seq {result.head.seq}, but the head is {head.get('seq')}")
+        return 1
+    print(f"ok: {result.events} events, head seq {result.head.seq} {result.head.hash}")
+    if path is None:
+        print("drawbridge: no --anchor, so a log rewritten as a whole would also pass", file=sys.stderr)
+        return 0
+    if anchor is None:
+        print(f"no anchor yet: {path} now holds the head; keep it outside the cluster")
+    else:
+        print(f"the anchor at seq {anchor.seq} is still in the chain")
+    save_anchor(path, result.head)
+    return 0
+
+
+def cmd_audit_head(args: argparse.Namespace) -> int:
+    print(json.dumps(_client(args).audit_head()))
+    return 0
+
+
+def cmd_audit_events(args: argparse.Namespace) -> int:
+    for event in _client(args).iter_audit(after=args.after):
+        if args.kind is None or event.get("kind") == args.kind:
+            print(json.dumps(event))
+    return 0
+
+
 def cmd_summary(args: argparse.Namespace) -> int:
     s = _client(args).summary(stale="include" if args.include_stale else None)
     if args.json:
@@ -482,6 +530,19 @@ def build_parser() -> argparse.ArgumentParser:
     revoke = sub.add_parser("revoke", help="revoke a waiver now")
     revoke.add_argument("id", type=int)
     revoke.set_defaults(func=cmd_revoke)
+
+    audit = sub.add_parser("audit", help="read and verify the audit log (needs the auditor role)")
+    audit_sub = audit.add_subparsers(dest="audit_command", required=True)
+    audit_verify = audit_sub.add_parser("verify", help="recompute every hash; exit 1 if the log was changed")
+    audit_verify.add_argument("--anchor", help="file holding the head from the last check; created if missing, "
+                              "moved to the new head on success. Keep it outside the cluster.")
+    audit_verify.set_defaults(func=cmd_audit_verify)
+    audit_head = audit_sub.add_parser("head", help="print the latest event's seq and hash, to keep elsewhere")
+    audit_head.set_defaults(func=cmd_audit_head)
+    audit_events = audit_sub.add_parser("events", help="print events, one JSON object per line")
+    audit_events.add_argument("--after", type=int, default=0, help="start after this sequence number")
+    audit_events.add_argument("--kind", help="only events of this kind, such as admission.denied")
+    audit_events.set_defaults(func=cmd_audit_events)
 
     export = sub.add_parser("sonar-export", help="write every SonarQube issue of a project to one file")
     export.add_argument("--sonar-url", default=SONARCLOUD_URL, help=f"SonarQube base URL (default {SONARCLOUD_URL})")

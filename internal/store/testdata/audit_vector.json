@@ -1,0 +1,11 @@
+{
+  "seq": 7,
+  "at": "2026-12-31T05:00:00.123456Z",
+  "kind": "admission.denied",
+  "actor": "spiffe://drawbridge.internal/ns/drawbridge-system/sa/drawbridge-webhook",
+  "request_id": "3f9a0c1d2b4e5f60",
+  "subject": "pod e2e/t-kev",
+  "details": "{\"mode\":\"enforce\",\"user\":\"kubernetes-admin\",\"note\":\"café ✓\"}",
+  "prev_hash": "8d616aa7daf6b2f324c5eaaab30dad97fcdabefbcdf27c6e54c8169c3cd4855c",
+  "hash": "f48be967e15f7c855e56b2248c781336da40b9fb035ec07fb747f58a7aa9feba"
+}

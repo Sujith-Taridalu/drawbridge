@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from typing import Any, Iterator
 
 PAGE_SIZE = 200
+AUDIT_PAGE = 1000  # the API's largest page of audit events
 
 # The API's refusal of a certificate that has gone stale since the
 # connection's handshake (internal/mtls/http.go). It comes before any
@@ -254,3 +255,19 @@ class Client:
 
     def load_waiver_file(self, waivers: list[dict], *, commit: str = "") -> dict:
         return self._send_json("PUT", "/v1/waivers/file", {"waivers": waivers, "commit": commit})
+
+    def audit_events(self, *, after: int = 0, limit: int | None = None) -> list[dict]:
+        limit = AUDIT_PAGE if limit is None else limit
+        return self._request("GET", "/v1/audit", params={"after": int(after), "limit": int(limit)})["events"]
+
+    def iter_audit(self, *, after: int = 0) -> Iterator[dict]:
+        """Yield every audit event after seq after, oldest first, a page at a time."""
+        while True:
+            page = self.audit_events(after=after)
+            yield from page
+            if len(page) < AUDIT_PAGE:
+                return
+            after = page[-1]["seq"]
+
+    def audit_head(self) -> dict:
+        return self._request("GET", "/v1/audit/head")

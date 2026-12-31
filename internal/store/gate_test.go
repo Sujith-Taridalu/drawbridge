@@ -121,7 +121,7 @@ func adhoc() WaiverInput {
 func TestWaiverLifecycle(t *testing.T) {
 	p := testStore(t)
 	ctx := context.Background()
-	w, err := p.CreateWaiver(ctx, adhoc(), operator, t0)
+	w, err := p.CreateWaiver(ctx, adhoc(), Actor{ID: operator}, t0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,15 +136,15 @@ func TestWaiverLifecycle(t *testing.T) {
 		t.Errorf("an expired waiver is active: %+v", ws)
 	}
 
-	r, err := p.RevokeWaiver(ctx, w.ID, operator, t0.Add(2*time.Hour))
+	r, err := p.RevokeWaiver(ctx, w.ID, Actor{ID: operator}, t0.Add(2*time.Hour))
 	if err != nil || r.RevokedAt == nil || r.Active || r.RevokedBy != operator {
 		t.Fatalf("revoke = %+v, %v", r, err)
 	}
-	again, _ := p.RevokeWaiver(ctx, w.ID, "spiffe://td/someone-else", t0.Add(3*time.Hour))
+	again, _ := p.RevokeWaiver(ctx, w.ID, Actor{ID: "spiffe://td/someone-else"}, t0.Add(3*time.Hour))
 	if !again.RevokedAt.Equal(*r.RevokedAt) || again.RevokedBy != operator {
 		t.Errorf("revoking twice changed the record: %v by %s", again.RevokedAt, again.RevokedBy)
 	}
-	if _, err := p.RevokeWaiver(ctx, 999, operator, t0); !errors.Is(err, ErrNotFound) {
+	if _, err := p.RevokeWaiver(ctx, 999, Actor{ID: operator}, t0); !errors.Is(err, ErrNotFound) {
 		t.Errorf("revoke unknown = %v", err)
 	}
 	if ws, _ := p.ListWaivers(ctx, false, t0.Add(4*time.Hour)); len(ws) != 0 {
@@ -165,7 +165,7 @@ func TestWaiverTableConstraints(t *testing.T) {
 	long := adhoc()
 	long.Expires = long.Granted.AddDate(0, 0, 91)
 	for name, in := range map[string]WaiverInput{"secret": secret, "91 days": long} {
-		if _, err := p.CreateWaiver(ctx, in, operator, t0); err == nil {
+		if _, err := p.CreateWaiver(ctx, in, Actor{ID: operator}, t0); err == nil {
 			t.Errorf("%s: the database accepted it", name)
 		}
 	}
@@ -181,7 +181,9 @@ var (
 	commitB = strings.Repeat("b", 40)
 )
 
-func loadedFrom(commit string) WaiverFileSource { return WaiverFileSource{By: loader, Commit: commit} }
+func loadedFrom(commit string) WaiverFileSource {
+	return WaiverFileSource{By: Actor{ID: loader}, Commit: commit}
+}
 
 func TestWaiverFileProvenance(t *testing.T) {
 	p := testStore(t)
@@ -208,17 +210,17 @@ func TestWaiverFileProvenance(t *testing.T) {
 	}
 
 	// Dropping W-0001 from the file revokes it, recorded against the loader.
-	other := WaiverFileSource{By: "spiffe://drawbridge.internal/operator/someone", Commit: ""}
+	other := WaiverFileSource{By: Actor{ID: "spiffe://drawbridge.internal/operator/someone"}, Commit: ""}
 	if _, err := p.SyncWaiverFile(ctx, []WaiverInput{w2}, other, t0.Add(2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	ws, _ = p.ListWaivers(ctx, true, t0.Add(2*time.Hour))
-	if ws[0].Key != "W-0001" || ws[0].RevokedBy != other.By {
+	if ws[0].Key != "W-0001" || ws[0].RevokedBy != other.By.ID {
 		t.Errorf("revoked waiver = %+v", ws[0])
 	}
 
 	// The database refuses anything that is not a commit hash.
-	bad := WaiverFileSource{By: loader, Commit: "main; DROP TABLE waivers"}
+	bad := WaiverFileSource{By: Actor{ID: loader}, Commit: "main; DROP TABLE waivers"}
 	if _, err := p.SyncWaiverFile(ctx, []WaiverInput{w2, fileWaiver("W-0003", "CVE-2024-1")}, bad, t0.Add(3*time.Hour)); err == nil {
 		t.Error("a non-hash source commit was stored")
 	}
@@ -262,7 +264,7 @@ func TestSyncWaiverFile(t *testing.T) {
 		t.Fatalf("removal = %+v, %v", res, err)
 	}
 	// Ad-hoc waivers are not the file's to revoke.
-	if _, err := p.CreateWaiver(ctx, adhoc(), operator, t0); err != nil {
+	if _, err := p.CreateWaiver(ctx, adhoc(), Actor{ID: operator}, t0); err != nil {
 		t.Fatal(err)
 	}
 	if res, _ := p.SyncWaiverFile(ctx, file[:1], loadedFrom(commitA), t0.Add(4*time.Hour)); res.Revoked != 0 {

@@ -54,15 +54,36 @@ func (s *Server) policyView() map[string]any {
 
 // handleVerdicts serves POST /v1/verdicts, the deploy gate's question:
 //
-//	{"digests": ["sha256:...", ...]}  ->  one verdict per distinct digest, in order
+//	{"digests": ["sha256:...", ...], "admission": {...}}  ->  one verdict per distinct digest, in order
 //
 // One call per pod, not per container, keeps admission inside its timeout.
+// The webhook says which admission it is asking for (admissionInput), so
+// that a denial is recorded in the audit log with the pod and who deployed
+// it; a reader asking from the CLI sends no admission, and nothing is
+// recorded.
 func (s *Server) handleVerdicts(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Digests []string `json:"digests"`
+		Digests   []string        `json:"digests"`
+		Admission *admissionInput `json:"admission"`
 	}
 	if !s.decodeJSON(w, r, maxGateBody, &req) {
 		return
+	}
+	if req.Admission != nil {
+		// Only the gate speaks for an admission: a reader could otherwise
+		// write denials of its own invention into the log.
+		if !s.identities.mayCall(Caller(r.Context()), []Role{RoleGate}) {
+			s.recordBeside(r, store.Event{Kind: "authz.denied", Subject: "POST /v1/verdicts admission",
+				Details: struct {
+					Route string `json:"route"`
+				}{"POST /v1/verdicts admission"}})
+			s.writeError(w, http.StatusForbidden, "only the deploy gate may say which admission it asks for")
+			return
+		}
+		if err := req.Admission.validate(); err != nil {
+			s.writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	if len(req.Digests) == 0 || len(req.Digests) > maxVerdictDigests {
 		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("digests must list 1 to %d digests", maxVerdictDigests))
@@ -105,6 +126,9 @@ func (s *Server) handleVerdicts(w http.ResponseWriter, r *http.Request) {
 		} else {
 			s.metrics.verdicts.Inc("deny")
 		}
+	}
+	if req.Admission != nil {
+		s.recordDenials(r, *req.Admission, verdicts)
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{"policy": s.policyView(), "verdicts": verdicts})
 }
@@ -152,7 +176,7 @@ func (s *Server) handleCreateWaiver(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "expires is in the past")
 		return
 	}
-	wv, err := s.store.CreateWaiver(r.Context(), in, Caller(r.Context()), now)
+	wv, err := s.store.CreateWaiver(r.Context(), in, s.actor(r), now)
 	if err != nil {
 		s.internalError(w, r, err)
 		return
@@ -192,7 +216,7 @@ func (s *Server) handleRevokeWaiver(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "waiver id must be a positive integer")
 		return
 	}
-	wv, err := s.store.RevokeWaiver(r.Context(), id, Caller(r.Context()), s.now().UTC())
+	wv, err := s.store.RevokeWaiver(r.Context(), id, s.actor(r), s.now().UTC())
 	if errors.Is(err, store.ErrNotFound) {
 		s.writeError(w, http.StatusNotFound, "no such waiver")
 		return
@@ -248,7 +272,7 @@ func (s *Server) handleWaiverFile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	res, err := s.store.SyncWaiverFile(r.Context(), req.Waivers, store.WaiverFileSource{By: Caller(r.Context()), Commit: req.Commit}, now)
+	res, err := s.store.SyncWaiverFile(r.Context(), req.Waivers, store.WaiverFileSource{By: s.actor(r), Commit: req.Commit}, now)
 	if errors.Is(err, store.ErrConflict) {
 		s.writeError(w, http.StatusConflict, err.Error())
 		return

@@ -110,9 +110,9 @@ like the waiver file. Anything not listed is refused.
 | Caller | Identity | Roles |
 |---|---|---|
 | The webhook, in the cluster | from SPIRE, by service account | `gate`: ask for verdicts, nothing else |
-| An operator, through `scripts/gate-api.sh` | minted by SPIRE for 15 minutes, named after the kubectl user | `reader`, `uploader`, `prioritizer`, `waiver-loader` |
-| CI's gate job | a throwaway CA and SVIDs made for that run | the same four |
-| `make run`, tests, the demo | `scripts/dev-pki.sh` | the same four |
+| An operator, through `scripts/gate-api.sh` | minted by SPIRE for 15 minutes, named after the kubectl user | `reader`, `uploader`, `prioritizer`, `waiver-loader`, and since phase 5 `auditor` |
+| CI's gate job | a throwaway CA and SVIDs made for that run | the first four |
+| `make run`, tests, the demo | `scripts/dev-pki.sh` | the same five as the operator |
 | Ad-hoc waivers (`waiver-admin`) | nobody | |
 | Prometheus (phase 5) | `spiffe://drawbridge.internal/ns/monitoring/sa/prometheus`; a dev one for `make prometheus` | `metrics`: read `/metrics`, nothing else |
 
@@ -171,6 +171,16 @@ service level objectives".
   lifetime, and refuses a database beyond loopback without verified TLS
   and a certificate. `make db` runs Postgres the same way. Decisions and
   trade-offs: [docs/DESIGN.md](docs/DESIGN.md), "Database credentials".
+- **Audit log.** Scans, scores, waiver changes, deploy denials and
+  refused calls are recorded in a hash-chained log, chained by the
+  database, which the API's role may only append to.
+  `drawbridge audit verify --anchor FILE` recomputes every hash outside
+  the API and checks that the chain still passes through the head it saw
+  last time. It is tamper-evident, not tamper-proof: whoever can write the
+  table directly can rewrite events after the last anchor, and no check
+  proves that every event was written. A lost write beside a denial is
+  counted and alerted on. Decisions and trade-offs:
+  [docs/DESIGN.md](docs/DESIGN.md), "Audit log".
 
 ### Verify an image
 
@@ -293,9 +303,11 @@ also needs one of the roles shown, given to the caller's ID in
 | `POST /v1/enrichments` | prioritizer | Attach EPSS, KEV, risk score and deadline to findings. Used by the prioritizer. |
 | `GET /v1/summary` | reader | Headline counts, including `stale_image_assets`. |
 | `GET /v1/verdict` | reader | CI gate: every open finding judged against the policy, with violations and waived findings. |
-| `POST /v1/verdicts` | gate, reader | Deploy gate: `{"digests": [...]}` (at most 64) judged one by one. |
+| `POST /v1/verdicts` | gate, reader | Deploy gate: `{"digests": [...]}` (at most 64) judged one by one. The gate also sends `admission` (the pod, namespace, user, UID and mode), and its denials are recorded in the audit log; only the gate may send it. |
 | `GET`/`POST /v1/waivers`, `POST /v1/waivers/{id}/revoke` | reader / waiver-admin | List waivers (`?all=true` includes expired and revoked); create an ad-hoc one or revoke one (waiver-admin, held by nobody). |
 | `PUT /v1/waivers/file` | waiver-loader | Make the API's file waivers match a reviewed waiver file; `commit` names the git commit it came from. |
+| `GET /v1/audit?after=&limit=` | auditor | Audit events after a sequence number, oldest first, at most 1,000 a page. |
+| `GET /v1/audit/head` | auditor | The latest event's `seq` and `hash`, to keep outside the cluster. |
 | `GET /metrics` | metrics | Prometheus text format: requests by route, verdicts, ingests, the database pool, certificate expiry. |
 | `GET /healthz`, `GET /readyz` | any identity | Liveness and readiness probes, for any authenticated identity. |
 
@@ -425,8 +437,8 @@ sonar-project.properties  SonarQube Cloud analysis settings
    an image alone.
 5. **Hardening** (in progress): metrics and service level objectives,
    a load test with its fixes, and database sign-in by SPIRE certificate
-   with a runtime role that owns nothing (done); next a tamper-evident
-   audit log, rate and concurrency limits, a verdict cache
+   with a runtime role that owns nothing, and a tamper-evident audit log
+   (done); next rate and concurrency limits, a verdict cache
    with two API replicas, and Drawbridge knowing which digests are
    running. Later: rotating the webhook's serving certificate without a
    restart, and Prometheus in the cluster.

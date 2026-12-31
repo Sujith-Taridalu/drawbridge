@@ -45,8 +45,11 @@ func NewAPIClient(base, apiID string, id *mtls.Source, timeout time.Duration) (*
 }
 
 // Verdicts implements Verdicts with POST /v1/verdicts.
-func (c *APIClient) Verdicts(ctx context.Context, digests []string) (map[string]Verdict, error) {
-	body, err := json.Marshal(map[string][]string{"digests": digests})
+func (c *APIClient) Verdicts(ctx context.Context, digests []string, about Admission) (map[string]Verdict, error) {
+	body, err := json.Marshal(struct {
+		Digests   []string  `json:"digests"`
+		Admission Admission `json:"admission"`
+	}{digests, about})
 	if err != nil {
 		return nil, err
 	}

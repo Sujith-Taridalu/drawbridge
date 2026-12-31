@@ -292,20 +292,26 @@ func TestNewRejectsABadPolicy(t *testing.T) {
 	}
 }
 
+// Every write is recorded against the caller and the request, which is
+// what the audit log's actor and request ID come from.
 func TestWritesRecordTheCaller(t *testing.T) {
 	st := &fakeStore{}
 	h := gateServer(t, st)
-	if rec := do(h, "POST", "/v1/waivers", strings.NewReader(waiverJSON(nil))); rec.Code != http.StatusCreated && rec.Code != http.StatusOK {
+	want := func(what string, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		if st.by.ID != testCaller || st.by.RequestID == "" || st.by.RequestID != rec.Header().Get("X-Request-ID") {
+			t.Errorf("%s recorded by %+v, want %s with request ID %q", what, st.by, testCaller, rec.Header().Get("X-Request-ID"))
+		}
+		st.by = store.Actor{}
+	}
+	rec := do(h, "POST", "/v1/waivers", strings.NewReader(waiverJSON(nil)))
+	if rec.Code != http.StatusCreated {
 		t.Fatalf("create: %d %s", rec.Code, rec.Body)
 	}
-	if st.by != testCaller {
-		t.Errorf("create recorded by %q, want %q", st.by, testCaller)
-	}
-	st.by = ""
-	do(h, "POST", "/v1/waivers/1/revoke", nil)
-	if st.by != testCaller {
-		t.Errorf("revoke recorded by %q, want %q", st.by, testCaller)
-	}
+	want("create", rec)
+	want("revoke", do(h, "POST", "/v1/waivers/1/revoke", nil))
+	want("enrichment", do(h, "POST", "/v1/enrichments", strings.NewReader(
+		`{"enrichments": [{"id": 1, "risk_score": 10, "sla_due": "2027-01-01T00:00:00Z"}]}`)))
 }
 
 func TestWaiverFileCommit(t *testing.T) {
@@ -318,7 +324,7 @@ func TestWaiverFileCommit(t *testing.T) {
 	for _, commit := range []string{"", strings.Repeat("a", 40), strings.Repeat("0", 64)} {
 		st := &fakeStore{}
 		rec := do(gateServer(t, st), "PUT", "/v1/waivers/file", strings.NewReader(file(commit)))
-		if rec.Code != http.StatusOK || st.syncSource != (store.WaiverFileSource{By: testCaller, Commit: commit}) {
+		if rec.Code != http.StatusOK || st.syncSource.By.ID != testCaller || st.syncSource.Commit != commit {
 			t.Errorf("commit %q: status %d, source %+v", commit, rec.Code, st.syncSource)
 		}
 	}

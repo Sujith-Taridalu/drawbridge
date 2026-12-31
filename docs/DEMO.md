@@ -260,6 +260,32 @@ The time *varies*. Every scan records the identity that uploaded it, and
 every waiver who created and who revoked it. The webhook's identity could
 not have uploaded this: it may only ask for verdicts.
 
+All of it, and every denial above, is also in the audit log, chained by
+hash. Check it, and save its head outside the cluster:
+
+```console
+$ scripts/gate-api.sh audit events --kind admission.denied | tail -n 1 | python3 -m json.tool | head -n 6
+{
+    "seq": 19,
+    "at": "2026-12-31T05:39:18.510000Z",
+    "kind": "admission.denied",
+    "actor": "spiffe://drawbridge.internal/ns/drawbridge-system/sa/drawbridge-webhook",
+    "request_id": "0fd4309ac78a04ff",
+$ scripts/gate-api.sh audit verify --anchor ~/drawbridge-anchor.json
+ok: 26 events, head seq 26 db84521740561d690d757725685fbf71e47b1360d030c95b047eda5a51ba7986
+no anchor yet: /Users/you/drawbridge-anchor.json now holds the head; keep it outside the cluster
+$ scripts/gate-api.sh audit verify --anchor ~/drawbridge-anchor.json
+ok: 26 events, head seq 26 db84521740561d690d757725685fbf71e47b1360d030c95b047eda5a51ba7986
+the anchor at seq 26 is still in the chain
+```
+
+The numbers, times, IDs and hashes *vary* (this output is from the e2e
+test's cluster). The `details` of a denial name the pod, the namespace,
+who deployed it and why it was denied. The second `verify` finds the
+anchor the first one saved still in the chain; if
+anyone with access to the database had rewritten the events up to it,
+the check would fail and name the event (docs/DESIGN.md, "Audit log").
+
 ## 10. Tear down
 
 ```console

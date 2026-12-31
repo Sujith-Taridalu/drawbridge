@@ -452,7 +452,7 @@ func TestEnrichmentListingAndSummary(t *testing.T) {
 			RiskScore: 95, SLADue: t0.Add(7 * 24 * time.Hour)},
 		{ID: byCVE["CVE-2023-38545"], RiskScore: 40, SLADue: t0.Add(time.Hour)}, // already overdue at "now"
 		{ID: 999_999, RiskScore: 1, SLADue: now},                                // no such finding: skipped
-	}, now)
+	}, now, Actor{ID: "spiffe://dev.drawbridge.internal/operator"})
 	if err != nil || n != 2 {
 		t.Fatalf("ApplyEnrichment = %d, %v; want 2 rows", n, err)
 	}

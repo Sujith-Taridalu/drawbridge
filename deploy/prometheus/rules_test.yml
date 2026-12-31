@@ -114,3 +114,45 @@ tests:
             exp_annotations:
               summary: The API has used over 90% of its database connections for 10 minutes
               description: Requests queue for a connection next (drawbridge_db_waits_total). Large ingests hold connections longest.
+
+  # One lost audit event: a ticket, not a page.
+  - interval: 1m
+    input_series:
+      - series: 'drawbridge_audit_write_failures_total{kind="admission.denied"}'
+        values: '0x20 1x100'
+      - series: 'drawbridge_audit_write_failures_total{kind="authz.denied"}'
+        values: '0x120'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: DrawbridgeAuditEventLost
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "Audit events lost in the last hour: 1"
+              description: Each is a denial missing from the hash chain; the denial itself still happened. Find them by request ID in the API's log ("audit write failed"), and the admissions in the Kubernetes audit log by pod and time.
+      - {eval_time: 30m, alertname: DrawbridgeAuditWritesFailing, exp_alerts: []}
+      # Once the loss is more than an hour old, the alert clears.
+      - {eval_time: 85m, alertname: DrawbridgeAuditEventLost, exp_alerts: []}
+
+  # Two a minute: the chain has stopped recording.
+  - interval: 1m
+    input_series:
+      - series: 'drawbridge_audit_write_failures_total{kind="admission.denied"}'
+        values: '0x10 0+2x20'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: DrawbridgeAuditWritesFailing
+        exp_alerts:
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: The audit log has stopped recording denials (20 lost in 10 minutes)
+              description: Writes beside an answer give up after 100 ms waiting for the chain lock, so look for a transaction holding it, or a database in trouble. Until it is fixed the Kubernetes audit log is the only record of deploy denials.
+
+  # No losses, no alert.
+  - interval: 1m
+    input_series:
+      - series: 'drawbridge_audit_write_failures_total{kind="admission.denied"}'
+        values: '0x90'
+    alert_rule_test:
+      - {eval_time: 80m, alertname: DrawbridgeAuditEventLost, exp_alerts: []}
+      - {eval_time: 80m, alertname: DrawbridgeAuditWritesFailing, exp_alerts: []}

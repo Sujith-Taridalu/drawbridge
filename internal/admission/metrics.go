@@ -51,9 +51,9 @@ type instrumented struct {
 	m    *Metrics
 }
 
-func (i instrumented) Verdicts(ctx context.Context, digests []string) (map[string]Verdict, error) {
+func (i instrumented) Verdicts(ctx context.Context, digests []string, about Admission) (map[string]Verdict, error) {
 	start := time.Now()
-	v, err := i.next.Verdicts(ctx, digests)
+	v, err := i.next.Verdicts(ctx, digests, about)
 	i.m.duration.Observe(time.Since(start).Seconds())
 	if err != nil {
 		i.m.calls.Inc("error")

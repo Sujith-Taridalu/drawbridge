@@ -107,6 +107,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	in.PayloadSHA256 = hex.EncodeToString(hasher.Sum(nil))
 	in.ReceivedAt = s.now().UTC()
 	in.UploadedBy = Caller(r.Context())
+	in.RequestID = requestID(r.Context())
 
 	sum, err := s.store.IngestScan(r.Context(), in)
 	s.observeIngest(start, len(in.Findings), err)
@@ -373,7 +374,7 @@ func (s *Server) handleEnrich(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	n, err := s.store.ApplyEnrichment(r.Context(), req.Enrichments, s.now().UTC())
+	n, err := s.store.ApplyEnrichment(r.Context(), req.Enrichments, s.now().UTC(), s.actor(r))
 	if err != nil {
 		s.internalError(w, r, err)
 		return

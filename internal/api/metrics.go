@@ -26,10 +26,14 @@ type apiMetrics struct {
 	refused  *metrics.Counter   // reason; refused before routing, so no route
 	verdicts *metrics.Counter   // result, one per image judged
 	ingests  *metrics.Histogram // size, result
+	// kind: audit events lost beside an answer (admission.denied,
+	// admission.would_deny, authz.denied). An action's own event never
+	// lands here: if it fails, so does the action.
+	auditFailures *metrics.Counter
 }
 
 func newAPIMetrics(reg *metrics.Registry) *apiMetrics {
-	return &apiMetrics{
+	m := &apiMetrics{
 		requests: reg.Counter("drawbridge_http_requests_total",
 			"Requests answered, by route pattern and status code.", "route", "code"),
 		duration: reg.Histogram("drawbridge_http_request_duration_seconds",
@@ -41,7 +45,16 @@ func newAPIMetrics(reg *metrics.Registry) *apiMetrics {
 		ingests: reg.Histogram("drawbridge_ingest_duration_seconds",
 			"Time to ingest a parsed report, by size class (le_10k, gt_10k) and result (ok, error).",
 			ingestBuckets, "size", "result"),
+		auditFailures: reg.Counter("drawbridge_audit_write_failures_total",
+			"Audit events that could not be written beside an answer (a deploy denial, a refused request), by kind. Each is a denial missing from the audit chain.", "kind"),
 	}
+	// Every kind starts at zero. A series that first appears at 1 has no
+	// earlier sample to rise from, so increase() would not see the first
+	// loss, and the alert on this counter would miss it.
+	for _, kind := range []string{"admission.denied", "admission.would_deny", "authz.denied"} {
+		m.auditFailures.Add(0, kind)
+	}
+	return m
 }
 
 // withMetrics counts every routed request and times it. It sits inside the
