@@ -6,7 +6,8 @@ with the harness as committed: **before** is `main` at 6da3ea6 (phase 5
 metrics merged), **after** is the branch that adds this document, with the
 three fixes below. The raw results are in [loadtest/](loadtest/)
 (`2026-12-30-before.json`, `2026-12-30-after.json`), so these numbers
-can be cited without rerunning. `make loadtest` reruns it (about 10
+can be cited without rerunning. A later pair of runs measures TLS to the
+database ("Database TLS and certificate sign-in" below). `make loadtest` reruns it (about 10
 minutes); the data it uploads is the same every time.
 
 ## The machine
@@ -27,8 +28,9 @@ do better on the database side.
 ## Method
 
 `scripts/loadtest/run.sh` drops and recreates the `drawbridge_load`
-database, builds the API and starts it over mutual TLS with the
-development identities, then runs `scripts/loadtest/loadtest.py`, which
+database, builds the API, runs its migrations and starts it over mutual
+TLS with the development identities (since phase 5 it signs in to the
+database with them too, over TLS 1.3), then runs `scripts/loadtest/loadtest.py`, which
 talks to the API only, like any other client, and writes to
 `.loadtest/`:
 
@@ -190,6 +192,47 @@ decides how the API answers work it refuses or that is abandoned.
 rows (keyset pagination is the fix, DESIGN.md "Pagination"). The default
 listing is still twice the unfiltered one (158 against 80 ms), because
 its count checks every open finding against the current image scans.
+
+## Database TLS and certificate sign-in (phase 5)
+
+Phase 5 put the API's database traffic on TLS 1.3 with certificate
+sign-in (DESIGN.md, "Database credentials"). To see what that costs, the
+same harness ran twice on the same machine on the same evening, one run
+straight after the other: `main` before the change (plain TCP, a
+password) and the branch (TLS 1.3, the API's certificate, the
+`drawbridge_api` role). Raw results: `loadtest/2026-12-30-db-plain.json`
+and `loadtest/2026-12-30-db-tls.json`.
+
+| Measure | Plain | TLS |
+|---|---|---|
+| 10k new findings, median s | 0.64 | 0.49 |
+| 50k new findings, median s | 2.71 | 2.15 |
+| Default listing at 199,200, p50 / p99 ms | 160.9 / 241.4 | 159.5 / 891.8 |
+| Every image at 199,200, p50 / p99 ms | 79.9 / 103.5 | 82.4 / 110.3 |
+| Page at offset 40,000 at 199,200, p50 / p99 ms | 259.2 / 324.2 | 262.5 / 355.6 |
+| One digest at 400/s at 199,200, p50 / p99 ms | 3.3 / 7.0 | 3.3 / 7.1 |
+| 64 digests at 50/s at 49,200, p50 / p99 ms, success | 2623.8 / 9603.8, 99.20% | 1874.2 / 6935.5, 100.00% |
+| 64 digests at 50/s at 199,200, p50 / p99 ms, success | 2737.4 / 9150.7, 99.40% | 3245.7 / 10000.3, 98.40% |
+| 64 digests at 100/s at 49,200, success | 36.60% | 35.20% |
+
+**No cost this harness can see.** Every difference is within what two
+runs of the same code differ by: the 64-digest step at 50 a second came
+out faster with TLS at one size and slower at the other, and ingest was
+faster. The one large number, the default listing's p99 of 892 ms with
+TLS, is a single request (its maximum was 893 ms and its p50 matched);
+the 75 requests of that step give p99 from the slowest one or two. TLS
+1.3's handshake happens once per pooled connection, and the pool retires
+a connection only every 30 minutes here (the development certificates
+live a day), so the handshake is not in the measured requests. In the
+cluster, with two-minute certificates in the e2e test, the pool opens a
+new connection every 40 s; that is a handshake per connection per 40 s,
+not per request.
+
+**What the figures do not say.** Both databases are reached through
+Docker Desktop's port forward, which already dominates the 64-digest
+step. On a real database host with its own network, encryption is a
+larger share of the cost of moving 3 MB, though AES-GCM on current CPUs
+runs at gigabytes a second.
 
 ## Reading the API's own metrics
 
