@@ -89,11 +89,15 @@ refused() {
   if out=$("$@" 2>&1); then return 1; fi
   grep -qF -- "$want" <<<"$out"
 }
-# The serial of the certificate the API presents now.
-# s_client sends no certificate, so the server ends the handshake, but
-# only after sending its own.
+# The serial of the certificate the API presents now. s_client presents
+# the probe's SVID (minted under "identities"; an ID with no roles) so
+# that the handshake completes. Without a client certificate the API ends
+# the handshake and the connection is often reset; kubectl port-forward
+# exits on a reset ("lost connection to pod"), and every later check
+# through the forward fails. On kind that took 8 to 10 probes.
 api_serial() {
-  { openssl s_client -connect 127.0.0.1:18445 -servername drawbridge-api.drawbridge-system.svc </dev/null 2>/dev/null || true; } |
+  { openssl s_client -connect 127.0.0.1:18445 -servername drawbridge-api.drawbridge-system.svc \
+      -cert "$work/as-probe/svid.pem" -key "$work/as-probe/svid_key.pem" </dev/null 2>/dev/null || true; } |
     openssl x509 -noout -serial
 }
 # How many times each webhook replica has logged "identity reloaded".
@@ -282,6 +286,9 @@ grep -qF '"gate.drawbridge.dev/decision":"would-deny"' <<<"$pod_events" \
 ok "the audit log marks the pod admitted in audit mode as would-deny"
 
 section "identities"
+# For api_serial; it must outlast the rotation section, about seven
+# minutes from here.
+scripts/mint-svid.sh "spiffe://$TD/operator/e2e-probe" "$work/as-probe" 15m
 start_forward
 out=$(api scan 1)
 grep -qF "uploaded by: spiffe://$TD/operator/kubernetes-admin" <<<"$out" || fail "scan 1 does not name its uploader" "$out"

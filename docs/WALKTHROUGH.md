@@ -430,6 +430,9 @@ the "identities", "rotation" and "network" sections of
 - The e2e test sends admissions for four minutes while two-minute
   certificates rotate. What failure is it looking for, and why would it
   show up as "could not decide"?
+- The rotation check only needs the certificate the API presents, yet its
+  `openssl s_client` probe presents a certificate of its own. Why does the
+  test break without one, and why is the probe's ID given no roles?
 - Why is the readiness probe an exec probe now?
 
 ### 21. `internal/metrics/`, and where it is wired in
