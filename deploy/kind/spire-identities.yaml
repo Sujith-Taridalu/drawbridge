@@ -3,7 +3,9 @@
 # runs as the named service account: workloadSelectorTemplates is checked
 # by the SPIRE agent against what the kubelet reports, so copying the label
 # onto another pod gets it nothing. The ID itself is built from the service
-# account. scripts/gate-up.sh replaces SVID_TTL (default 1h; the e2e test
+# account. Postgres reads only the CN, which SPIRE sets to the first DNS
+# name, so for the API, Postgres and the migrations Job that name is also
+# what pg_hba.conf signs them in by (deploy/kind/drawbridge.yaml). scripts/gate-up.sh replaces SVID_TTL (default 1h; the e2e test
 # uses 2m to watch rotations).
 apiVersion: spire.spiffe.io/v1alpha1
 kind: ClusterSPIFFEID
@@ -17,7 +19,8 @@ spec:
   podSelector:
     matchLabels: {app: drawbridge-api}
   workloadSelectorTemplates: ["k8s:sa:drawbridge-api"]
-  # The name the webhook connects to, which it checks alongside the ID.
+  # The name the webhook connects to, which it checks alongside the ID;
+  # also the CN Postgres maps to the drawbridge_api role.
   dnsNameTemplates: ["drawbridge-api.drawbridge-system.svc"]
   ttl: SVID_TTL
 ---
@@ -37,4 +40,37 @@ spec:
   # admission Service's name: that one is served with a separate
   # certificate the kube-apiserver trusts, and SPIRE's CA is not in it.
   dnsNameTemplates: ["drawbridge-webhook-metrics.drawbridge-system.svc"]
+  ttl: SVID_TTL
+---
+# Postgres serves this SVID; the API checks the name with verify-full.
+apiVersion: spire.spiffe.io/v1alpha1
+kind: ClusterSPIFFEID
+metadata:
+  name: drawbridge-db
+spec:
+  className: spire-mgmt-spire
+  spiffeIDTemplate: "spiffe://{{ .TrustDomain }}/ns/{{ .PodMeta.Namespace }}/sa/{{ .PodSpec.ServiceAccountName }}"
+  namespaceSelector:
+    matchLabels: {kubernetes.io/metadata.name: drawbridge-system}
+  podSelector:
+    matchLabels: {app: drawbridge-db}
+  workloadSelectorTemplates: ["k8s:sa:drawbridge-db"]
+  dnsNameTemplates: ["drawbridge-db.drawbridge-system.svc"]
+  ttl: SVID_TTL
+---
+# The migrations Job. No Service has this name: it is only the CN that
+# Postgres maps to the drawbridge role, the schema's owner.
+apiVersion: spire.spiffe.io/v1alpha1
+kind: ClusterSPIFFEID
+metadata:
+  name: drawbridge-migrate
+spec:
+  className: spire-mgmt-spire
+  spiffeIDTemplate: "spiffe://{{ .TrustDomain }}/ns/{{ .PodMeta.Namespace }}/sa/{{ .PodSpec.ServiceAccountName }}"
+  namespaceSelector:
+    matchLabels: {kubernetes.io/metadata.name: drawbridge-system}
+  podSelector:
+    matchLabels: {app: drawbridge-migrate}
+  workloadSelectorTemplates: ["k8s:sa:drawbridge-migrate"]
+  dnsNameTemplates: ["drawbridge-migrate.drawbridge-system.svc"]
   ttl: SVID_TTL

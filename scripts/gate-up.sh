@@ -5,9 +5,9 @@
 # signature policy, the namespace-label policy, and the reviewed waivers
 # from policy/waivers.json.
 #
-# Safe to run again: it keeps the database and its password, rebuilds the
-# image from this checkout, renews the webhook's serving certificate when
-# it has less than a week left, and restarts the API when
+# Safe to run again: it keeps the database, rebuilds the image from this
+# checkout, migrates the schema, renews the webhook's serving certificate
+# when it has less than a week left, and restarts the API when
 # policy/identities.json changed.
 #
 # Needs: docker, kind, kubectl, helm, openssl, and the CLI (pip install -e ./python).
@@ -60,18 +60,20 @@ docker build -q -t "$image" . >/dev/null
 kind load docker-image "$image" --name "$cluster"
 
 step "drawbridge-system"
+# A database made before certificate sign-in has a password superuser and
+# neither of the two roles, and initdb's scripts never run on it again.
+if k -n drawbridge-system get secret drawbridge-db >/dev/null 2>&1; then
+  echo "gate-up: this cluster's database predates certificate sign-in (it has the drawbridge-db password Secret);" >&2
+  echo "gate-up: delete the cluster (make gate-down) and run this again" >&2
+  exit 1
+fi
+k create namespace drawbridge-system --dry-run=client -o yaml | k apply -f - >/dev/null
+# The two roles, made by initdb when the data directory is new.
+k -n drawbridge-system create configmap drawbridge-db-init --from-file=roles.sql=internal/store/roles.sql \
+  --dry-run=client -o yaml | k apply -f - >/dev/null
 sed "s|DRAWBRIDGE_IMAGE|$image|g" deploy/kind/drawbridge.yaml | k apply -f - >/dev/null
 
-# Secrets are made once, from openssl rand, and never printed. Files rather
-# than --from-literal keep them out of the process list.
 umask 077
-if ! k -n drawbridge-system get secret drawbridge-db >/dev/null 2>&1; then
-  password=$(openssl rand -hex 24)
-  printf '%s' "$password" > "$work/password"
-  printf 'postgres://drawbridge:%s@drawbridge-db.drawbridge-system.svc:5432/drawbridge?sslmode=disable' "$password" > "$work/url"
-  k -n drawbridge-system create secret generic drawbridge-db \
-    --from-file=password="$work/password" --from-file=url="$work/url" >/dev/null
-fi
 # The API token of earlier versions: nothing reads it any more.
 k -n drawbridge-system delete secret drawbridge-api --ignore-not-found >/dev/null
 
@@ -99,6 +101,19 @@ fi
 ca_bundle=$(k -n drawbridge-system get secret drawbridge-webhook-tls -o jsonpath='{.data.ca\.crt}')
 
 k -n drawbridge-system rollout status statefulset/drawbridge-db --timeout=180s
+
+step "migrations"
+# A Job runs once, so the last run is deleted and this one waited for. The
+# API waits for the schema meanwhile, and is ready only after it.
+k -n drawbridge-system delete job drawbridge-migrate --ignore-not-found --wait >/dev/null
+sed "s|DRAWBRIDGE_IMAGE|$image|g" deploy/kind/migrate.yaml | k apply -f - >/dev/null
+if ! k -n drawbridge-system wait --for=condition=complete job/drawbridge-migrate --timeout=180s >/dev/null; then
+  k -n drawbridge-system logs job/drawbridge-migrate -c migrate >&2 || true
+  echo "gate-up: the migrations did not complete" >&2
+  exit 1
+fi
+k -n drawbridge-system logs job/drawbridge-migrate -c migrate | tail -1
+
 k -n drawbridge-system rollout status deployment/drawbridge-api --timeout=180s
 k -n drawbridge-system rollout status deployment/drawbridge-webhook --timeout=180s
 
