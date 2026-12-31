@@ -129,14 +129,23 @@ func (s *Server) Handler() http.Handler {
 	return s.withRequestID(s.withAuthentication(s.withDeadline(s.withMetrics(s.withLogging(s.withRecovery(mux))))))
 }
 
-// writeJSON sends v as a JSON response.
+// writeJSON sends v as a JSON response. It encodes before it writes, so
+// the two ways this can fail are told apart: a value that cannot be
+// encoded is our bug, answered with a 500 and logged as an error; a write
+// that fails is a client that went away while the answer was on its way,
+// logged at info like any other abandoned request.
 func (s *Server) writeJSON(w http.ResponseWriter, status int, v any) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		s.log.Error("encode response", "error", err)
+		status, body = http.StatusInternalServerError, []byte(`{"error":"internal error"}`)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(v); err != nil {
-		s.log.Error("write response", "error", err)
+	if _, err := w.Write(append(body, '\n')); err != nil {
+		s.log.Info("the client went away while the answer was written", "error", err)
 	}
 }
 

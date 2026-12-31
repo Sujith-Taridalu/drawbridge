@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -213,6 +214,33 @@ func TestAnAbandonedRequestIsNotAServerError(t *testing.T) {
 	if strings.Contains(log.String(), "level=ERROR") || strings.Count(log.String(), "status=499") != 2 ||
 		strings.Count(log.String(), "abandoned by the client") != 2 {
 		t.Errorf("abandoned requests are logged at info, as 499:\n%s", log.String())
+	}
+}
+
+// brokenPipe is a connection the client has closed.
+type brokenPipe struct{ httptest.ResponseRecorder }
+
+func (b *brokenPipe) Write([]byte) (int, error) { return 0, errors.New("write: broken pipe") }
+
+func TestAnswerWriteFailures(t *testing.T) {
+	var log strings.Builder
+	now := time.Now()
+	srv, _ := limitServer(t, &fakeStore{}, &now, &log, 0)
+
+	// The client left while the answer was being written: not our fault.
+	srv.writeJSON(&brokenPipe{*httptest.NewRecorder()}, http.StatusOK, map[string]int{"open": 1})
+	if strings.Contains(log.String(), "level=ERROR") || !strings.Contains(log.String(), "went away") {
+		t.Errorf("a failed write is the client leaving:\n%s", log.String())
+	}
+
+	// A value that cannot be encoded is ours: a 500, logged as an error,
+	// and not a 200 with half a body.
+	log.Reset()
+	rec := httptest.NewRecorder()
+	srv.writeJSON(rec, http.StatusOK, map[string]any{"bad": make(chan int)})
+	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "internal error") ||
+		!strings.Contains(log.String(), "level=ERROR") {
+		t.Errorf("an unencodable answer: %d %q\n%s", rec.Code, rec.Body.String(), log.String())
 	}
 }
 
