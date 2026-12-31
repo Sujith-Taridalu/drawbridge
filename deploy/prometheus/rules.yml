@@ -97,6 +97,25 @@ groups:
           summary: Prometheus cannot scrape {{ $labels.job }} on {{ $labels.instance }}
           description: Either the process is down or the scrape is refused (an expired scraper certificate, an identity missing from the allowlist). While it lasts, the objectives above are blind.
 
+      # The audit log's target is no loss at all, not a budget: each
+      # failure is a deploy denial (or a refused request) that happened but
+      # is missing from the chain. One is worth a look the next working day;
+      # ten in ten minutes means the chain has stopped recording, and while
+      # it lasts the only record of denials is the API server's audit log.
+      # The counters start at zero, so increase() sees the first loss.
+      - alert: DrawbridgeAuditEventLost
+        expr: sum(increase(drawbridge_audit_write_failures_total[1h])) > 0
+        labels: {severity: ticket}
+        annotations:
+          summary: "Audit events lost in the last hour: {{ $value | humanize }}"
+          description: Each is a denial missing from the hash chain; the denial itself still happened. Find them by request ID in the API's log ("audit write failed"), and the admissions in the Kubernetes audit log by pod and time.
+      - alert: DrawbridgeAuditWritesFailing
+        expr: sum(increase(drawbridge_audit_write_failures_total[10m])) >= 10
+        labels: {severity: page}
+        annotations:
+          summary: The audit log has stopped recording denials ({{ $value | humanize }} lost in 10 minutes)
+          description: Writes beside an answer give up after 100 ms waiting for the chain lock, so look for a transaction holding it, or a database in trouble. Until it is fixed the Kubernetes audit log is the only record of deploy denials.
+
       - alert: DrawbridgeDatabasePoolSaturated
         expr: drawbridge_db_connections_in_use / drawbridge_db_connections_max > 0.9
         for: 10m

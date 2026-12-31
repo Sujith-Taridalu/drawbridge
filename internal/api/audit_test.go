@@ -171,6 +171,15 @@ func TestAFailedAuditWriteStillAnswersAndIsCounted(t *testing.T) {
 		`drawbridge_audit_write_failures_total{kind="authz.denied"} 1`)
 }
 
+// The counter starts at zero for every kind, so the alert's increase()
+// sees the first loss rather than starting from it.
+func TestAuditFailureCountersStartAtZero(t *testing.T) {
+	wantLines(t, scrape(t, auditServer(t, &fakeStore{})),
+		`drawbridge_audit_write_failures_total{kind="admission.denied"} 0`,
+		`drawbridge_audit_write_failures_total{kind="admission.would_deny"} 0`,
+		`drawbridge_audit_write_failures_total{kind="authz.denied"} 0`)
+}
+
 // A refused request is recorded with the route, never the path.
 func TestRefusalsAreRecorded(t *testing.T) {
 	st := &fakeStore{}
