@@ -50,7 +50,16 @@ trap cleanup EXIT
 passed=0
 section() { printf '\n== %s\n' "$1"; }
 ok() { passed=$((passed + 1)); printf '  ok    %s\n' "$1"; }
-fail() { printf '  FAIL  %s\n%s\n' "$1" "$2" >&2; exit 1; }
+fail() {
+  printf '  FAIL  %s\n%s\n' "$1" "$2" >&2
+  # The last errors the API and the webhooks logged, to tell a flake from
+  # a bug once the cluster is gone. Neither logs report content or keys.
+  {
+    k -n drawbridge-system logs -l app=drawbridge-api -c api --tail=-1 --prefix | grep -F '"level":"ERROR"' | tail -5
+    k -n drawbridge-system logs -l app=drawbridge-webhook -c webhook --tail=-1 --prefix | grep -F 'could not decide' | tail -5
+  } >&2 2>/dev/null || true
+  exit 1
+}
 
 pod_yaml() { # NAME IMAGE [INIT_IMAGE]
   printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s, namespace: e2e}\nspec:\n' "$1"
@@ -305,7 +314,10 @@ check "a waiver for it changes nothing" denies "known exploited (KEV), which no 
 scripts/gate-mode.sh audit "e2e break-glass $run: KEV fix not released" >/dev/null
 create_in_audit() {
   k -n e2e delete pod breakglass --ignore-not-found >/dev/null
-  out=$(pod_yaml breakglass "$REPO@$OLDER" | k apply -f - 2>&1) && grep -qF "drawbridge (audit mode, would deny)" <<<"$out"
+  # The reason must be the real one: "could not decide" would also warn,
+  # and leave no would_deny event in the API's audit log.
+  out=$(pod_yaml breakglass "$REPO@$OLDER" | k apply -f - 2>&1) && grep -qF "drawbridge (audit mode, would deny)" <<<"$out" &&
+    grep -qF "known exploited (KEV)" <<<"$out"
 }
 # No retries here: when gate-mode.sh returns, the very next pod must get
 # the new mode.
@@ -665,6 +677,9 @@ spec:
 EOF
 no_identity() { out=$(k -n drawbridge-system logs impostor -c spiffe-helper 2>&1); grep -qi "no identity issued" <<<"$out"; }
 check "a pod with the webhook's label but another service account gets no identity from SPIRE" no_identity
+# Both probes carry the webhook's label, so they are in its Service: the
+# kube-apiserver would send them admissions, which they refuse.
+k -n drawbridge-system delete pod netprobe impostor --wait=true >/dev/null
 
 section "limits"
 # Identities not in policy/identities.json share one small budget, checked
