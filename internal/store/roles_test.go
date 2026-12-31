@@ -86,4 +86,10 @@ func TestPendingListsWhatMigrateHasNotApplied(t *testing.T) {
 	if got, err := Pending(ctx, fresh.DB()); err != nil || !slices.Equal(got, []string{last}) {
 		t.Fatalf("one forgotten: Pending = %v, %v; want [%s]", got, err, last)
 	}
+	// Unable to ask is an error, never "nothing pending": the API would
+	// then serve against a schema it has not checked.
+	fresh.Close()
+	if got, err := Pending(ctx, fresh.DB()); err == nil {
+		t.Fatalf("closed pool: Pending = %v, want an error", got)
+	}
 }

@@ -1,22 +1,29 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/lib/pq"
+
 	"github.com/Sujith-Taridalu/drawbridge/internal/metrics"
 	"github.com/Sujith-Taridalu/drawbridge/internal/mtls"
 	"github.com/Sujith-Taridalu/drawbridge/internal/mtls/mtlstest"
+	"github.com/Sujith-Taridalu/drawbridge/internal/store"
 )
 
 const (
@@ -220,6 +227,70 @@ func TestWaitForSchema(t *testing.T) {
 	never := func(context.Context) ([]string, error) { return []string{"999_future.sql"}, nil }
 	if err := waitForSchema(ctx, never, log, time.Hour); !errors.Is(err, context.Canceled) {
 		t.Errorf("stopped: err = %v, want context.Canceled", err)
+	}
+}
+
+// drawbridge-api migrate applies what is pending, says what it applied,
+// and on a second run applies nothing.
+func TestMigrateAppliesWhatIsPending(t *testing.T) {
+	dsn := os.Getenv("DRAWBRIDGE_TEST_DSN")
+	if dsn == "" {
+		t.Skip("DRAWBRIDGE_TEST_DSN not set")
+	}
+	ctx := context.Background()
+	admin, err := store.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	name := fmt.Sprintf("drawbridge_cmd_migrate_%d", time.Now().UnixNano())
+	if _, err := admin.DB().ExecContext(ctx, `CREATE DATABASE `+pq.QuoteIdentifier(name)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		admin.DB().ExecContext(context.Background(), `DROP DATABASE `+pq.QuoteIdentifier(name)+` WITH (FORCE)`)
+	})
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Path = "/" + name
+	fresh, err := store.Open(ctx, u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	// The roles migration 005 grants to; made by a superuser, as everywhere.
+	roles, err := os.ReadFile("../../internal/store/roles.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fresh.DB().ExecContext(ctx, string(roles)); err != nil {
+		t.Fatal(err)
+	}
+	all, err := store.Pending(ctx, fresh.DB())
+	if err != nil || len(all) == 0 {
+		t.Fatalf("Pending = %v, %v", all, err)
+	}
+
+	t.Setenv("DRAWBRIDGE_DATABASE_URL", u.String())
+	var logs bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+	if err := migrate(log); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logs.String(), "schema is current") || !strings.Contains(logs.String(), all[len(all)-1]) {
+		t.Errorf("first run logged %q, want every migration named", logs.String())
+	}
+	if left, err := store.Pending(ctx, fresh.DB()); err != nil || len(left) != 0 {
+		t.Fatalf("after migrate: Pending = %v, %v", left, err)
+	}
+	logs.Reset()
+	if err := migrate(log); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(logs.String(), all[0]) {
+		t.Errorf("second run logged %q, want nothing applied", logs.String())
 	}
 }
 

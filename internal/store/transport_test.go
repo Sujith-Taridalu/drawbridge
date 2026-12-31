@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"crypto/tls"
+	"encoding/pem"
 	"io"
 	"net"
 	"os"
@@ -99,6 +100,21 @@ func TestConnMaxAgeFollowsTheCertificate(t *testing.T) {
 	cfg, _ = pq.NewConfig("postgres://u@127.0.0.1/db?sslcert=" + garbage + "&sslkey=" + garbage)
 	if _, err := connMaxAge(cfg); err == nil {
 		t.Error("a file that is not a certificate was accepted")
+	}
+	// PEM that holds no valid certificate, and a certificate valid for no
+	// time at all: an age of zero would mean no limit to database/sql.
+	notDER := filepath.Join(t.TempDir(), "not-der.pem")
+	os.WriteFile(notDER, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("not DER")}), 0o600)
+	cfg, _ = pq.NewConfig("postgres://u@127.0.0.1/db?sslcert=" + notDER + "&sslkey=" + notDER)
+	if _, err := connMaxAge(cfg); err == nil {
+		t.Error("a PEM block that is not a certificate was accepted")
+	}
+	now := time.Now()
+	cert, key, _ := mtlstest.Write(t, t.TempDir(), ca.Issue(t, "spiffe://test.internal/db-client",
+		mtlstest.Options{NotBefore: now, NotAfter: now}), ca)
+	cfg, _ = pq.NewConfig("postgres://u@127.0.0.1/db?sslcert=" + cert + "&sslkey=" + key)
+	if got, err := connMaxAge(cfg); err == nil || !strings.Contains(err.Error(), "no lifetime") {
+		t.Errorf("no lifetime: max age = %v, err = %v", got, err)
 	}
 }
 
