@@ -494,6 +494,40 @@ and the batch loop in `IngestScan` (`internal/store/postgres.go`);
 - Which figures in docs/LOADTEST.md would you expect to move on a real
   database host, and which would not?
 
+### 23. Database credentials: `internal/store/transport.go`, `roles.sql`, and the database pod
+
+`checkTransport` and `connMaxAge` in `internal/store/transport.go`, and
+where `Open` calls them; `internal/store/roles.sql` and
+`migrations/005_runtime_role.sql`; `Pending` in `migrate.go`;
+`migrate` and `waitForSchema` in `cmd/drawbridge-api/main.go`. Then the
+cluster: the `drawbridge-db` StatefulSet, `drawbridge-db-auth` and
+`db-helper.conf` in `deploy/kind/drawbridge.yaml`, `deploy/kind/migrate.yaml`,
+the two new entries in `spire-identities.yaml`, and the "migrations" step
+of `scripts/gate-up.sh`. Locally: `scripts/dev-db.sh` and
+`scripts/dev-db/`. Tests: `transport_test.go` and `roles_test.go` in
+`internal/store` (and `testStore`, which now runs as `drawbridge_api`),
+`TestWaitForSchema`, and the "database" and "rotation" sections of
+`scripts/e2e-kind.sh`.
+
+- Walk through `pg_hba.conf` line by line. Which line does the API's
+  connection match, which does a plain TCP connection match, and what
+  happens to a connection no line matches?
+- Postgres reads the certificate's CN, not its SPIFFE ID. Where does the
+  CN come from, who can get a certificate with the API's CN, and why is
+  the e2e check for it written to pass?
+- Why does the API's role get rows but not ownership, and why may it read
+  `schema_migrations` but not write it?
+- Why does the server wait for migrations instead of running them, or
+  exiting when they are missing?
+- Why is the pool's connection age a third of the certificate's lifetime,
+  not a half, and not a fixed number?
+- spiffe-helper signals Postgres with SIGHUP. Why does it read the PID
+  from `external_pid_file`, and what did the spike see without it?
+- `checkTransport` lets a password through on loopback. Why is that
+  acceptable, and why does it look at `hostaddr` before `host`?
+- The image's entrypoint wants a superuser password. Where does this one
+  come from, who knows it, and why not `POSTGRES_HOST_AUTH_METHOD=trust`?
+
 ## System design practice
 
 Use the project as rehearsal. Take ten minutes each, out loud:

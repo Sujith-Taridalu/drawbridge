@@ -3,7 +3,9 @@
 // Configuration comes from environment variables, so the same binary runs
 // unchanged on a laptop, in CI and in a cluster:
 //
-//	DRAWBRIDGE_DATABASE_URL   Postgres connection string (required)
+//	DRAWBRIDGE_DATABASE_URL   Postgres connection string (required); beyond
+//	                          loopback it must use sslmode=verify-full and a
+//	                          client certificate (sslcert, sslkey), no password
 //	DRAWBRIDGE_SVID_CERT      this server's X.509-SVID, then intermediates (required)
 //	DRAWBRIDGE_SVID_KEY       its private key (required)
 //	DRAWBRIDGE_SVID_BUNDLE    the trust domain's CA certificates (required)
@@ -18,6 +20,10 @@
 // written by spiffe-helper in a cluster and by scripts/dev-pki.sh elsewhere,
 // and are reloaded when they change. There is no token and no plain-HTTP
 // mode to fall back to.
+//
+// "drawbridge-api migrate" applies the schema and exits. It signs in as the
+// schema's owner; the server's own role reads and writes rows and may not
+// migrate, so the server waits until the schema it was built for is there.
 //
 // "drawbridge-api healthcheck" asks a running server on this host whether it
 // is alive and exits 0 or 1, authenticating with the server's own identity.
@@ -57,6 +63,13 @@ func main() {
 
 	// JSON logs go to stdout; the platform collects them from there.
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	if len(os.Args) > 1 && os.Args[1] == "migrate" {
+		if err := migrate(log); err != nil {
+			log.Error("migrate failed", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(log); err != nil {
 		log.Error("fatal", "error", err)
 		os.Exit(1)
@@ -106,8 +119,9 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	defer st.Close()
-	if err := store.Migrate(ctx, st.DB()); err != nil {
-		return fmt.Errorf("migrate: %w", err)
+	pending := func(ctx context.Context) ([]string, error) { return store.Pending(ctx, st.DB()) }
+	if err := waitForSchema(ctx, pending, log, 5*time.Second); err != nil {
+		return err
 	}
 
 	id.Watch(ctx, reloadEvery, log)
@@ -165,6 +179,55 @@ func run(log *slog.Logger) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	return httpSrv.Shutdown(shutdownCtx)
+}
+
+// migrate applies every migration this binary carries, then returns. In a
+// cluster it runs as a Job with its own identity, which Postgres maps to
+// the schema's owner; nothing else signs in as that role.
+func migrate(log *slog.Logger) error {
+	dsn := os.Getenv("DRAWBRIDGE_DATABASE_URL")
+	if dsn == "" {
+		return errors.New("DRAWBRIDGE_DATABASE_URL is not set")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	st, err := store.Open(ctx, dsn)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	todo, err := store.Pending(ctx, st.DB())
+	if err != nil {
+		return err
+	}
+	if err := store.Migrate(ctx, st.DB()); err != nil {
+		return err
+	}
+	log.Info("schema is current", "applied", todo)
+	return nil
+}
+
+// waitForSchema returns once the database has every migration this binary
+// carries. The server's role may not migrate, and on an older schema it
+// would fail request by request instead; until then it does not listen, so
+// its readiness probe fails, and it says in the log what it waits for.
+func waitForSchema(ctx context.Context, pending func(context.Context) ([]string, error), log *slog.Logger, every time.Duration) error {
+	for {
+		names, err := pending(ctx)
+		switch {
+		case err == nil && len(names) == 0:
+			return nil
+		case err != nil:
+			log.Warn("cannot read the schema version", "error", err)
+		default:
+			log.Info("waiting for migrations: run drawbridge-api migrate", "pending", names)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(every):
+		}
+	}
 }
 
 // registerProcessMetrics adds what is kept outside the API package: the

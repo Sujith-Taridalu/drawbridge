@@ -2,14 +2,17 @@
 # in drawbridge-system. The namespace is exempt from both admission
 # webhooks, or the gate could not start (or restart) itself.
 #
-# scripts/gate-up.sh creates the Secrets (drawbridge-db,
-# drawbridge-webhook-tls) and the drawbridge-identities ConfigMap (from
-# policy/identities.json), and replaces DRAWBRIDGE_IMAGE before applying.
+# scripts/gate-up.sh creates the drawbridge-webhook-tls Secret and two
+# ConfigMaps: drawbridge-identities (from policy/identities.json) and
+# drawbridge-db-init (internal/store/roles.sql). It replaces
+# DRAWBRIDGE_IMAGE before applying, then runs migrate.yaml's Job.
 #
-# The API and the webhook get their identities from SPIRE: a spiffe-helper
-# sidecar fetches the pod's X.509-SVID from the SPIRE agent's socket and
-# writes it, renewed at half its lifetime, to an in-memory volume that the
-# main container reads. The API accepts only mutual TLS.
+# The API, the webhook and Postgres get their identities from SPIRE: a
+# spiffe-helper sidecar fetches the pod's X.509-SVID from the SPIRE agent's
+# socket and writes it, renewed at half its lifetime, to an in-memory
+# volume that the main container reads. The API accepts only mutual TLS.
+# Postgres serves its own SVID and accepts only TLS 1.3 with a client
+# certificate; there is no database password anywhere.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -47,7 +50,9 @@ spec:
         - {protocol: UDP, port: 53}
         - {protocol: TCP, port: 53}
 ---
-# Postgres takes connections only from the API.
+# Postgres takes connections only from the API and the migrations Job.
+# Like the API's, this keys on labels; pg_hba.conf's certificate check is
+# what decides who signs in, and as which role.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -61,6 +66,25 @@ spec:
     - from:
         - podSelector:
             matchLabels: {app: drawbridge-api}
+        - podSelector:
+            matchLabels: {app: drawbridge-migrate}
+      ports:
+        - {protocol: TCP, port: 5432}
+---
+# The migrations Job talks only to Postgres.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: migrate
+  namespace: drawbridge-system
+spec:
+  podSelector:
+    matchLabels: {app: drawbridge-migrate}
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: drawbridge-db}
       ports:
         - {protocol: TCP, port: 5432}
 ---
@@ -147,6 +171,54 @@ data:
       liveness_path = "/live"
       readiness_path = "/ready"
     }
+  # Postgres's: the same, and on each renewal SIGHUP to the postmaster,
+  # which reloads its certificate and CA bundle without dropping a
+  # connection. The PID comes from Postgres's external_pid_file, written
+  # only once the postmaster runs with its signal handlers: a PID file
+  # written earlier let the first signal hit the image's entrypoint during
+  # initdb, which left a broken data directory (the spike). The pod shares
+  # one process namespace so the helper can see the postmaster.
+  db-helper.conf: |
+    agent_address = "/spiffe-workload-api/spire-agent.sock"
+    cert_dir = "/certs"
+    daemon_mode = true
+    svid_file_name = "svid.pem"
+    svid_key_file_name = "svid_key.pem"
+    svid_bundle_file_name = "svid_bundle.pem"
+    pid_file_name = "/var/run/postgresql/postgres.pid"
+    renew_signal = "SIGHUP"
+    health_checks {
+      listener_enabled = true
+      bind_port = 8081
+      liveness_path = "/live"
+      readiness_path = "/ready"
+    }
+---
+# Who may sign in to Postgres. The first line that matches decides, and a
+# connection no line matches is refused: the superuser only over the Unix
+# socket inside the pod, as the postgres OS user; no plain TCP at all; and
+# over TLS only the two roles, each only with a client certificate whose CN
+# pg_ident.conf maps to it.
+#
+# Postgres reads only the certificate's CN (or its whole subject), not the
+# URI SAN that holds the SPIFFE ID. SPIRE sets the CN to the first DNS name
+# in the workload's registration (spire-identities.yaml), so the binding is
+# "a certificate from SPIRE's CA with this DNS name": any workload that
+# someone able to create SPIRE registrations gives the same DNS name gets
+# the same role (docs/DESIGN.md, threat model).
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: drawbridge-db-auth, namespace: drawbridge-system}
+data:
+  pg_hba.conf: |
+    # TYPE    DATABASE    USER                       ADDRESS  METHOD
+    local     all         postgres                            peer
+    hostnossl all         all                        all      reject
+    hostssl   drawbridge  drawbridge,drawbridge_api  all      cert map=spiffe
+  pg_ident.conf: |
+    # MAP   CERTIFICATE CN                            ROLE
+    spiffe  drawbridge-api.drawbridge-system.svc      drawbridge_api
+    spiffe  drawbridge-migrate.drawbridge-system.svc  drawbridge
 ---
 # One service account per component, none with any RBAC role and none
 # with a mounted token: nothing here calls the Kubernetes API. The API's
@@ -164,6 +236,11 @@ automountServiceAccountToken: false
 apiVersion: v1
 kind: ServiceAccount
 metadata: {name: drawbridge-webhook, namespace: drawbridge-system}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: drawbridge-migrate, namespace: drawbridge-system}
 automountServiceAccountToken: false
 ---
 apiVersion: v1
@@ -187,28 +264,89 @@ spec:
       labels: {app: drawbridge-db}
     spec:
       serviceAccountName: drawbridge-db
+      # So spiffe-helper can signal the postmaster on renewal. Both
+      # containers run as uid 999 and can now see each other's processes
+      # (docs/DESIGN.md, threat model).
+      shareProcessNamespace: true
       securityContext:
         runAsNonRoot: true
         runAsUser: 999 # the image's postgres user
         runAsGroup: 999
-        fsGroup: 999
+        fsGroup: 999 # the SVID files are the postgres user's, as Postgres requires
         seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        # The image's entrypoint will not initialise a database without a
+        # superuser password. This one is random, in memory, and never
+        # stored or used: pg_hba.conf lets the superuser in only over the
+        # socket, by peer.
+        - name: superuser-password
+          image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
+          command: [sh, -c, "umask 077 && head -c 32 /dev/urandom | base64 > /init/password"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: init, mountPath: /init}
+        - name: spiffe-helper
+          image: ghcr.io/spiffe/spiffe-helper:0.12.4@sha256:8c63bb63f61c00ab79080fd7dea80cecb47558989c2b8d84f6a6d0dc7a1fba32
+          restartPolicy: Always
+          args: [-config, /etc/helper/db-helper.conf]
+          startupProbe:
+            httpGet: {path: /ready, port: 8081}
+            periodSeconds: 1
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: {path: /live, port: 8081}
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          volumeMounts:
+            - {name: workload-api, mountPath: /spiffe-workload-api, readOnly: true}
+            - {name: certs, mountPath: /certs}
+            - {name: helper-conf, mountPath: /etc/helper, readOnly: true}
+            - {name: run, mountPath: /var/run/postgresql, readOnly: true}
       containers:
         - name: postgres
           # The same image CI uses, pinned by digest.
           image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
+          args:
+            - postgres
+            - -c
+            - ssl=on
+            - -c
+            - ssl_min_protocol_version=TLSv1.3
+            - -c
+            - ssl_cert_file=/certs/svid.pem
+            - -c
+            - ssl_key_file=/certs/svid_key.pem
+            # Client certificates are checked against SPIRE's bundle.
+            - -c
+            - ssl_ca_file=/certs/svid_bundle.pem
+            - -c
+            - hba_file=/etc/postgres/pg_hba.conf
+            - -c
+            - ident_file=/etc/postgres/pg_ident.conf
+            - -c
+            - external_pid_file=/var/run/postgresql/postgres.pid
           env:
-            - {name: POSTGRES_USER, value: drawbridge}
+            - {name: POSTGRES_USER, value: postgres}
             - {name: POSTGRES_DB, value: drawbridge}
-            - name: POSTGRES_PASSWORD
-              valueFrom:
-                secretKeyRef: {name: drawbridge-db, key: password}
+            - {name: POSTGRES_PASSWORD_FILE, value: /init/password}
             - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
           ports:
             - containerPort: 5432
+          # Over TCP: the image's temporary server during initdb listens on
+          # the socket only. Answered even though pg_hba.conf refuses the
+          # probe itself.
           readinessProbe:
             exec:
-              command: [pg_isready, -U, drawbridge, -h, 127.0.0.1]
+              command: [pg_isready, -q, -h, 127.0.0.1]
             periodSeconds: 5
           securityContext:
             allowPrivilegeEscalation: false
@@ -221,9 +359,27 @@ spec:
             - {name: data, mountPath: /var/lib/postgresql/data}
             - {name: run, mountPath: /var/run/postgresql}
             - {name: tmp, mountPath: /tmp}
+            - {name: certs, mountPath: /certs, readOnly: true}
+            - {name: auth, mountPath: /etc/postgres, readOnly: true}
+            - {name: init, mountPath: /init, readOnly: true}
+            # Run once, by the entrypoint, when the data directory is new.
+            - {name: initdb, mountPath: /docker-entrypoint-initdb.d, readOnly: true}
       volumes:
         - {name: run, emptyDir: {}}
         - {name: tmp, emptyDir: {}}
+        - name: init
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        - name: workload-api
+          csi: {driver: csi.spiffe.io, readOnly: true}
+        # The SVID and its key, in memory only.
+        - name: certs
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        - name: helper-conf
+          configMap: {name: spiffe-helper}
+        - name: auth
+          configMap: {name: drawbridge-db-auth}
+        - name: initdb
+          configMap: {name: drawbridge-db-init}
   volumeClaimTemplates:
     - metadata: {name: data}
       spec:
@@ -290,9 +446,11 @@ spec:
             # Inside a pod the API must listen beyond loopback; mutual TLS
             # and policy/identities.json decide who may call what.
             - {name: DRAWBRIDGE_ADDR, value: "0.0.0.0:8443"}
+            # Signed in to with the pod's SVID: verify-full checks Postgres's
+            # certificate against SPIRE's bundle and the Service's name, and
+            # the API refuses this URL without it (internal/store).
             - name: DRAWBRIDGE_DATABASE_URL
-              valueFrom:
-                secretKeyRef: {name: drawbridge-db, key: url}
+              value: "postgres://drawbridge_api@drawbridge-db.drawbridge-system.svc:5432/drawbridge?sslmode=verify-full&sslrootcert=/certs/svid_bundle.pem&sslcert=/certs/svid.pem&sslkey=/certs/svid_key.pem"
             - {name: DRAWBRIDGE_SVID_CERT, value: /certs/svid.pem}
             - {name: DRAWBRIDGE_SVID_KEY, value: /certs/svid_key.pem}
             - {name: DRAWBRIDGE_SVID_BUNDLE, value: /certs/svid_bundle.pem}

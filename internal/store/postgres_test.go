@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"net/url"
 	"os"
 	"sync"
 	"testing"
@@ -15,30 +16,74 @@ import (
 
 // These are integration tests: they run against a real Postgres so that the
 // SQL itself is tested, not a stand-in for it. Point DRAWBRIDGE_TEST_DSN at
-// an empty throwaway database to run them; without it they are skipped.
+// an empty throwaway database, as a user that may make roles and databases
+// (a superuser, as in CI and make db), to run them; without it they are
+// skipped.
 //
 //	DRAWBRIDGE_TEST_DSN='postgres://drawbridge@127.0.0.1:5432/drawbridge_test?sslmode=disable' go test ./internal/store/
 
-func testStore(t *testing.T) *Postgres {
+func testDSN(t *testing.T) string {
 	t.Helper()
 	dsn := os.Getenv("DRAWBRIDGE_TEST_DSN")
 	if dsn == "" {
 		t.Skip("DRAWBRIDGE_TEST_DSN not set; skipping Postgres integration test")
 	}
+	return dsn
+}
+
+// ownerStore connects as the test database's own user, makes sure the two
+// roles exist (roles.sql, as a deployment would) and migrates.
+func ownerStore(t *testing.T) *Postgres {
+	t.Helper()
 	ctx := context.Background()
-	p, err := Open(ctx, dsn)
+	p, err := Open(ctx, testDSN(t))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { p.Close() })
+	roles, err := os.ReadFile("roles.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.DB().ExecContext(ctx, string(roles)); err != nil {
+		t.Fatalf("roles.sql: %v", err)
+	}
 	if err := Migrate(ctx, p.DB()); err != nil {
 		t.Fatal(err)
 	}
-	// Every test starts from empty tables.
-	if _, err := p.DB().ExecContext(ctx, `TRUNCATE scans, findings, waivers RESTART IDENTITY CASCADE`); err != nil {
+	return p
+}
+
+// testStore is a store on empty tables whose sessions run as
+// drawbridge_api, the API's role at run time, so every test also checks
+// that the role's grants are enough for the queries it makes.
+func testStore(t *testing.T) *Postgres {
+	t.Helper()
+	ctx := context.Background()
+	owner := ownerStore(t)
+	if _, err := owner.DB().ExecContext(ctx, `TRUNCATE scans, findings, waivers RESTART IDENTITY CASCADE`); err != nil {
 		t.Fatal(err)
 	}
+	p, err := Open(ctx, withParam(t, testDSN(t), "role", "drawbridge_api"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.Close() })
 	return p
+}
+
+// withParam returns the URL dsn with one query parameter set. lib/pq sends
+// a parameter it does not know, such as role, to the server at startup.
+func withParam(t *testing.T, dsn, key, value string) string {
+	t.Helper()
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal("DRAWBRIDGE_TEST_DSN must be a URL")
+	}
+	q := u.Query()
+	q.Set(key, value)
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 var (
@@ -481,7 +526,7 @@ func TestGetFinding(t *testing.T) {
 }
 
 func TestMigrateIsRepeatable(t *testing.T) {
-	p := testStore(t)
+	p := ownerStore(t)
 	for i := 0; i < 2; i++ {
 		if err := Migrate(context.Background(), p.DB()); err != nil {
 			t.Fatalf("run %d: %v", i+1, err)

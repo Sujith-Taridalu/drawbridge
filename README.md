@@ -161,6 +161,16 @@ service level objectives".
   the rest (a large pod's answer stays well under what the webhook
   reads), and no JIT compilation in the API's database sessions (the
   default listing's p99 from 448 to 227 ms at 200,000 findings).
+- **Database credentials.** There is no database password in the
+  cluster. Postgres serves its own SPIRE certificate and accepts only TLS
+  1.3 with a client certificate: the API's SVID signs it in as
+  `drawbridge_api`, which reads and writes rows but owns nothing, and a
+  migrations Job with its own identity signs in as the schema's owner.
+  The superuser is reachable only over the socket inside the pod. The API
+  retires each database connection at a third of its certificate's
+  lifetime, and refuses a database beyond loopback without verified TLS
+  and a certificate. `make db` runs Postgres the same way. Decisions and
+  trade-offs: [docs/DESIGN.md](docs/DESIGN.md), "Database credentials".
 
 ### Verify an image
 
@@ -205,11 +215,15 @@ but the log says which happened.
 You need Go 1.23+, Python 3.11+ and a Postgres 14+ database.
 
 ```sh
-# 1. A database. Any Postgres works; this starts a throwaway one in Docker.
+# 1. A database: a throwaway Postgres in Docker, set up like the
+#    cluster's (TLS only; the API and the migrations sign in with
+#    .dev-pki certificates). If you have a drawbridge-db container from
+#    before phase 5's database change, run make db-stop first.
 make db
 
 # 2. The API, over mutual TLS only. make run first makes throwaway
-#    development certificates in .dev-pki/ (scripts/dev-pki.sh, valid a day).
+#    development certificates in .dev-pki/ (scripts/dev-pki.sh, valid a day),
+#    hands the database the new CA and runs the migrations.
 make run
 
 # 3. In a second terminal, from the repository root: install the CLI and
@@ -374,7 +388,12 @@ sonar-project.properties  SonarQube Cloud analysis settings
 - An identity with the uploader role (the operator, CI) can upload a clean
   scan for any digest. The scan records who did it.
 - The webhook's serving certificate (checked by the kube-apiserver) is
-  still made by `gate-up.sh`, and Postgres still uses a password.
+  still made by `gate-up.sh`.
+- Postgres matches a client certificate by its CN, which SPIRE takes from
+  the registration's DNS name, not by its SPIFFE ID: a workload registered
+  with the API's DNS name would sign in as the API. Registrations need
+  cluster-admin. A kind cluster whose database predates certificate
+  sign-in has to be recreated (`make gate-down`, then `make gate-up`).
 - Under the current scoring, code and misconfiguration findings score at
   most 61.75, so they never trip the CI gate's score limit; SonarQube's
   quality gate covers code.
@@ -404,9 +423,10 @@ sonar-project.properties  SonarQube Cloud analysis settings
    Next: GitHub OIDC for CI calling a long-lived
    Drawbridge, and scans attested by CI so an uploader cannot vouch for
    an image alone.
-5. **Hardening** (in progress): metrics and service level objectives, and
-   a load test with its fixes (done); next short-lived database credentials, a
-   tamper-evident audit log, rate and concurrency limits, a verdict cache
+5. **Hardening** (in progress): metrics and service level objectives,
+   a load test with its fixes, and database sign-in by SPIRE certificate
+   with a runtime role that owns nothing (done); next a tamper-evident
+   audit log, rate and concurrency limits, a verdict cache
    with two API replicas, and Drawbridge knowing which digests are
    running. Later: rotating the webhook's serving certificate without a
    restart, and Prometheus in the cluster.

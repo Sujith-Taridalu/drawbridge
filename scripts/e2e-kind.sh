@@ -99,6 +99,11 @@ api_serial() {
       -cert "$work/as-probe/svid.pem" -key "$work/as-probe/svid_key.pem" </dev/null 2>/dev/null || true; } |
     openssl x509 -noout -serial
 }
+# The serial of the certificate Postgres serves now, read inside its pod.
+db_serial() {
+  k -n drawbridge-system exec drawbridge-db-0 -c postgres -- sh -c \
+    'openssl s_client -starttls postgres -connect 127.0.0.1:5432 </dev/null 2>/dev/null | openssl x509 -noout -serial'
+}
 # How many times each webhook replica has logged "identity reloaded".
 reloads() {
   local logs pod
@@ -328,6 +333,54 @@ scripts/mint-svid.sh "spiffe://$TD/operator/kubernetes-admin" "$work/as-short" 1
 as "$work/as-short" summary >/dev/null || fail "a fresh one-minute certificate was refused" ""
 ok "a fresh one-minute certificate works"
 
+section "database"
+# Postgres's socket, as its superuser: only someone who may exec into the
+# pod gets this far, which is how the test looks inside.
+db() { k -n drawbridge-system exec drawbridge-db-0 -c postgres -- "$@"; }
+dbsql() { db psql -qAtX -U postgres -d drawbridge -c "$1"; }
+# tcp_as USER [DIR]: sign in over TCP from inside the pod, with the SVID in
+# DIR if given, checking Postgres's certificate and name (verify-full).
+tcp_as() {
+  local conn="host=drawbridge-db.drawbridge-system.svc hostaddr=127.0.0.1 dbname=drawbridge user=$1 connect_timeout=5"
+  if [[ -n "${2:-}" ]]; then
+    k -n drawbridge-system exec -i drawbridge-db-0 -c postgres -- sh -c 'umask 077 && mkdir -p /tmp/probe && cat > /tmp/probe/svid.pem' <"$2/svid.pem"
+    k -n drawbridge-system exec -i drawbridge-db-0 -c postgres -- sh -c 'umask 077 && cat > /tmp/probe/svid_key.pem' <"$2/svid_key.pem"
+    conn="$conn sslmode=verify-full sslrootcert=/certs/svid_bundle.pem sslcert=/tmp/probe/svid.pem sslkey=/tmp/probe/svid_key.pem"
+  else
+    conn="$conn sslmode=require"
+  fi
+  db psql -w -qAtX "$conn" -c 'SELECT current_user'
+}
+# A request first: the pool closes connections after 40 s here.
+api summary >/dev/null
+api_sessions=$(dbsql "SELECT DISTINCT a.usename || ' ' || s.version || ' ' || s.client_dn FROM pg_stat_activity a
+  JOIN pg_stat_ssl s USING (pid) WHERE a.backend_type = 'client backend' AND a.usename <> 'postgres'")
+if [[ -z "$api_sessions" ]] || grep -Eqv "^drawbridge_api TLSv1\.3 .*CN=drawbridge-api\.drawbridge-system\.svc(/|$)" <<<"$api_sessions"; then
+  fail "the API's sessions are not all drawbridge_api over TLS 1.3 with its certificate" "$api_sessions"
+fi
+ok "the API signs in as drawbridge_api, over TLS 1.3, with its SVID"
+owners=$(dbsql "SELECT DISTINCT tableowner FROM pg_tables WHERE schemaname = 'public'")
+[[ "$owners" == drawbridge ]] || fail "the schema is not all drawbridge's" "$owners"
+ok "the schema belongs to drawbridge, which only the migrations Job signs in as"
+once "the API's role cannot change the schema" refused "permission denied" \
+  dbsql "SET ROLE drawbridge_api; CREATE TABLE probe (x int)"
+once "a plain TCP connection is refused" refused "no encryption" \
+  db psql -w "host=127.0.0.1 dbname=drawbridge user=drawbridge_api sslmode=disable" -c 'SELECT 1'
+once "TLS without a client certificate is refused" refused "requires a valid client certificate" tcp_as drawbridge_api
+once "the superuser cannot sign in over the network" refused "no pg_hba.conf entry" tcp_as postgres
+scripts/mint-svid.sh "spiffe://$TD/operator/db-probe" "$work/as-dbprobe" 10m
+once "an SVID from SPIRE without the API's name is refused" refused "certificate authentication failed" \
+  tcp_as drawbridge_api "$work/as-dbprobe"
+# A known limit, kept here so the docs stay true: Postgres reads the CN,
+# not the SPIFFE ID, so another ID registered with the API's DNS name gets
+# the API's role. Only someone who may create SPIRE registrations can do
+# this (docs/DESIGN.md, threat model).
+scripts/mint-svid.sh "spiffe://$TD/operator/db-probe" "$work/as-dbprobe" 10m drawbridge-api.drawbridge-system.svc
+out=$(tcp_as drawbridge_api "$work/as-dbprobe" 2>&1) || true
+[[ "$out" == drawbridge_api ]] || fail "the CN-only binding no longer holds; update docs/DESIGN.md" "$out"
+ok "(known limit) another ID with the API's DNS name gets the API's role"
+db rm -rf /tmp/probe
+
 section "failure"
 k -n drawbridge-system scale deployment/drawbridge-api --replicas=0 >/dev/null
 k -n drawbridge-system wait --for=delete pod -l app=drawbridge-api --timeout=120s >/dev/null
@@ -343,6 +396,7 @@ section "rotation"
 # a verdict. A wrongful "could not decide" here would be a pooled
 # connection still using a certificate that has since expired.
 serial_before=$(api_serial) || fail "cannot read the API's certificate" "$(cat "$work/forward.log")"
+db_serial_before=$(db_serial) || fail "cannot read Postgres's certificate" ""
 reloads_before=$(reloads)
 end=$((SECONDS + 240))
 admitted=0 undecided=0 other=0
@@ -369,10 +423,38 @@ ok "each webhook replica reloaded its identity at least three times meanwhile"
 serial_after=$(api_serial) || fail "cannot read the API's certificate" "$(cat "$work/forward.log")"
 [[ -n "$serial_before" && "$serial_before" != "$serial_after" ]] \
   || fail "the API presents the same certificate as four minutes ago" "$serial_before"
-restarts=$(k -n drawbridge-system get pods -l 'app in (drawbridge-api,drawbridge-webhook)' \
+db_serial_after=$(db_serial) || fail "cannot read Postgres's certificate" ""
+[[ -n "$db_serial_before" && "$db_serial_before" != "$db_serial_after" ]] \
+  || fail "Postgres presents the same certificate as four minutes ago" "$db_serial_before"
+restarts=$(k -n drawbridge-system get pods -l 'app in (drawbridge-api,drawbridge-webhook,drawbridge-db)' \
   -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.restartCount}{" "}{end}{end}')
 [[ "$restarts" =~ ^(0 )+$ ]] || fail "a container restarted to pick up a certificate" "$restarts"
-ok "the API's certificate rotated with no restart"
+ok "the API's and Postgres's certificates rotated with no restart"
+# Postgres checks a client certificate only when a connection opens, so
+# the API retires its connections at a third of the SVID's lifetime. Every
+# one open now must carry a certificate the API was issued while this ran
+# ("identity reloaded" in its log) and that has not expired.
+api summary >/dev/null # so at least one connection is open
+conn_serials=$(dbsql "SELECT s.client_serial FROM pg_stat_activity a JOIN pg_stat_ssl s USING (pid)
+  WHERE a.usename = 'drawbridge_api'")
+stale=$(k -n drawbridge-system logs deploy/drawbridge-api -c api | python3 -I -c '
+import datetime, json, sys
+issued = {}
+for line in sys.stdin:
+    try:
+        e = json.loads(line)
+    except ValueError:
+        continue
+    if e.get("msg") == "identity reloaded":
+        issued[int(e["serial"], 16)] = datetime.datetime.fromisoformat(e["not_after"].replace("Z", "+00:00"))
+now = datetime.datetime.now(datetime.timezone.utc)
+for s in sys.argv[1].split():
+    if int(s) not in issued or issued[int(s)] <= now:
+        print(s)
+' "$conn_serials")
+[[ -n "$conn_serials" && -z "$stale" ]] \
+  || fail "API connections whose certificate is expired or not from this run" "connections: $conn_serials; stale: $stale"
+ok "every API connection to Postgres carries a current certificate ($(wc -w <<<"$conn_serials" | tr -d ' ') open)"
 refused_at_handshake "the one-minute certificate, now expired, is refused" "$work/as-short"
 
 section "metrics"

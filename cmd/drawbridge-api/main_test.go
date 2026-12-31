@@ -1,20 +1,29 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"database/sql"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/lib/pq"
+
 	"github.com/Sujith-Taridalu/drawbridge/internal/metrics"
 	"github.com/Sujith-Taridalu/drawbridge/internal/mtls"
 	"github.com/Sujith-Taridalu/drawbridge/internal/mtls/mtlstest"
+	"github.com/Sujith-Taridalu/drawbridge/internal/store"
 )
 
 const (
@@ -152,6 +161,7 @@ func TestRunRefusesBadConfiguration(t *testing.T) {
 		"other trust domain":  {"DRAWBRIDGE_TRUST_DOMAIN", "other.internal", "not in trust domain"},
 		"no identities file":  {"DRAWBRIDGE_IDENTITIES", "", "DRAWBRIDGE_IDENTITIES"},
 		"bad identities file": {"DRAWBRIDGE_IDENTITIES", cert, "identities file"},
+		"unverified database": {"DRAWBRIDGE_DATABASE_URL", "postgres://drawbridge_api@db.invalid/db?sslmode=require", "verify-full"},
 	} {
 		for k, v := range good {
 			t.Setenv(k, v)
@@ -187,5 +197,111 @@ func TestRegisterProcessMetrics(t *testing.T) {
 		if !strings.Contains(b.String(), want) {
 			t.Errorf("missing %q in:\n%s", want, b.String())
 		}
+	}
+}
+
+// The server waits for migrations it may not run itself, and gives up only
+// when it is stopped.
+func TestWaitForSchema(t *testing.T) {
+	var logs strings.Builder
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+	answers := [][]string{{"005_runtime_role.sql"}, nil, {}}
+	errs := []error{nil, errors.New("connection refused"), nil}
+	calls := 0
+	pending := func(context.Context) ([]string, error) {
+		i := calls
+		calls++
+		return answers[i], errs[i]
+	}
+	if err := waitForSchema(context.Background(), pending, log, time.Millisecond); err != nil || calls != 3 {
+		t.Fatalf("err = %v after %d calls, want nil after 3", err, calls)
+	}
+	for _, want := range []string{"waiting for migrations", "005_runtime_role.sql", "cannot read the schema version"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("log lacks %q:\n%s", want, logs.String())
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	never := func(context.Context) ([]string, error) { return []string{"999_future.sql"}, nil }
+	if err := waitForSchema(ctx, never, log, time.Hour); !errors.Is(err, context.Canceled) {
+		t.Errorf("stopped: err = %v, want context.Canceled", err)
+	}
+}
+
+// drawbridge-api migrate applies what is pending, says what it applied,
+// and on a second run applies nothing.
+func TestMigrateAppliesWhatIsPending(t *testing.T) {
+	dsn := os.Getenv("DRAWBRIDGE_TEST_DSN")
+	if dsn == "" {
+		t.Skip("DRAWBRIDGE_TEST_DSN not set")
+	}
+	ctx := context.Background()
+	admin, err := store.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	name := fmt.Sprintf("drawbridge_cmd_migrate_%d", time.Now().UnixNano())
+	if _, err := admin.DB().ExecContext(ctx, `CREATE DATABASE `+pq.QuoteIdentifier(name)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		admin.DB().ExecContext(context.Background(), `DROP DATABASE `+pq.QuoteIdentifier(name)+` WITH (FORCE)`)
+	})
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Path = "/" + name
+	fresh, err := store.Open(ctx, u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	// The roles migration 005 grants to; made by a superuser, as everywhere.
+	roles, err := os.ReadFile("../../internal/store/roles.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fresh.DB().ExecContext(ctx, string(roles)); err != nil {
+		t.Fatal(err)
+	}
+	all, err := store.Pending(ctx, fresh.DB())
+	if err != nil || len(all) == 0 {
+		t.Fatalf("Pending = %v, %v", all, err)
+	}
+
+	t.Setenv("DRAWBRIDGE_DATABASE_URL", u.String())
+	var logs bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+	if err := migrate(log); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logs.String(), "schema is current") || !strings.Contains(logs.String(), all[len(all)-1]) {
+		t.Errorf("first run logged %q, want every migration named", logs.String())
+	}
+	if left, err := store.Pending(ctx, fresh.DB()); err != nil || len(left) != 0 {
+		t.Fatalf("after migrate: Pending = %v, %v", left, err)
+	}
+	logs.Reset()
+	if err := migrate(log); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(logs.String(), all[0]) {
+		t.Errorf("second run logged %q, want nothing applied", logs.String())
+	}
+}
+
+func TestMigrateRefusesBadConfiguration(t *testing.T) {
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	t.Setenv("DRAWBRIDGE_DATABASE_URL", "")
+	if err := migrate(quiet); err == nil || !strings.Contains(err.Error(), "not set") {
+		t.Errorf("no URL: err = %v", err)
+	}
+	t.Setenv("DRAWBRIDGE_DATABASE_URL", "postgres://drawbridge:pw@db.invalid/db?sslmode=verify-full&sslcert=/c&sslkey=/k")
+	if err := migrate(quiet); err == nil || !strings.Contains(err.Error(), "remove the password") {
+		t.Errorf("password: err = %v", err)
 	}
 }

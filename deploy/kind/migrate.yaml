@@ -1,0 +1,72 @@
+# The schema, applied by "drawbridge-api migrate" as its owner, the
+# drawbridge role. This Job's pods have their own identity
+# (spire-identities.yaml), whose CN pg_ident.conf maps to that role; nothing
+# else signs in as it, so the API cannot change the schema. scripts/gate-up.sh
+# deletes the last run, replaces DRAWBRIDGE_IMAGE, and waits for this one
+# before it waits for the API, which does not serve until the schema is
+# current.
+apiVersion: batch/v1
+kind: Job
+metadata: {name: drawbridge-migrate, namespace: drawbridge-system}
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels: {app: drawbridge-migrate}
+    spec:
+      serviceAccountName: drawbridge-migrate
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      # A native sidecar, as in the API's pod: migrate starts once an SVID
+      # is on disk, and Kubernetes stops the sidecar when migrate exits, so
+      # the Job completes. (A one-shot helper would fail the pod if SPIRE
+      # had not yet issued its identity, which takes a few seconds.)
+      initContainers:
+        - name: spiffe-helper
+          image: ghcr.io/spiffe/spiffe-helper:0.12.4@sha256:8c63bb63f61c00ab79080fd7dea80cecb47558989c2b8d84f6a6d0dc7a1fba32
+          restartPolicy: Always
+          args: [-config, /etc/helper/helper.conf]
+          startupProbe:
+            httpGet: {path: /ready, port: 8081}
+            periodSeconds: 1
+            failureThreshold: 60
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          volumeMounts:
+            - {name: workload-api, mountPath: /spiffe-workload-api, readOnly: true}
+            - {name: certs, mountPath: /certs}
+            - {name: helper-conf, mountPath: /etc/helper, readOnly: true}
+      containers:
+        - name: migrate
+          image: DRAWBRIDGE_IMAGE
+          imagePullPolicy: IfNotPresent
+          args: [migrate]
+          env:
+            - name: DRAWBRIDGE_DATABASE_URL
+              value: "postgres://drawbridge@drawbridge-db.drawbridge-system.svc:5432/drawbridge?sslmode=verify-full&sslrootcert=/certs/svid_bundle.pem&sslcert=/certs/svid.pem&sslkey=/certs/svid_key.pem"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {memory: 128Mi}
+          volumeMounts:
+            - {name: certs, mountPath: /certs, readOnly: true}
+      volumes:
+        - name: workload-api
+          csi: {driver: csi.spiffe.io, readOnly: true}
+        - name: certs
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        - name: helper-conf
+          configMap: {name: spiffe-helper}

@@ -21,7 +21,9 @@ type Postgres struct {
 	db *sql.DB
 }
 
-// Open connects to Postgres and verifies the connection works.
+// Open connects to Postgres and verifies the connection works. It refuses
+// a database beyond this machine unless the connection is verified TLS
+// with a client certificate (checkTransport).
 func Open(ctx context.Context, dsn string) (*Postgres, error) {
 	cfg, err := pq.NewConfig(dsn)
 	if err != nil {
@@ -29,6 +31,22 @@ func Open(ctx context.Context, dsn string) (*Postgres, error) {
 		// and this error is logged.
 		return nil, errors.New("the database URL does not parse")
 	}
+	if err := checkTransport(cfg); err != nil {
+		return nil, err
+	}
+	maxAge, err := connMaxAge(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return openPool(ctx, cfg, maxAge)
+}
+
+// openPool opens the pool for a checked configuration, retiring each
+// connection after maxAge.
+func openPool(ctx context.Context, cfg pq.Config, maxAge time.Duration) (*Postgres, error) {
+	// TLS 1.3 whenever TLS is used, as the cluster's Postgres requires: a
+	// server offering less is misconfigured or not ours.
+	cfg.SSLMinProtocolVersion = pq.SSLProtocolVersionTLS13
 	// No JIT compilation in this service's sessions. Postgres compiles a
 	// query to machine code when its estimated cost passes jit_above_cost;
 	// the default listing's count passed it at 200,000 findings and spent
@@ -49,7 +67,7 @@ func Open(ctx context.Context, dsn string) (*Postgres, error) {
 	// of exhausting the database's connection limit for everyone else.
 	db.SetMaxOpenConns(20)
 	db.SetMaxIdleConns(5)
-	db.SetConnMaxLifetime(30 * time.Minute)
+	db.SetConnMaxLifetime(maxAge)
 
 	if err := db.PingContext(ctx); err != nil {
 		db.Close()
