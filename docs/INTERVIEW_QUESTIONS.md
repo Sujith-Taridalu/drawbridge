@@ -244,3 +244,23 @@ and no JIT in the API's database sessions.
 5. Past capacity, success fell to 2.6%. Why does an overloaded server
    with no limits do worse than one that refuses the excess, and how do
    the next phase 5 changes address it?
+
+## Task: phase 5, e2e port-forward fix
+
+`make e2e-kind` failed on main at checks that use the test's port-forward
+to the API. The certificate probe now presents an SVID, and the forward is
+started again after each handshake the API refuses on purpose.
+
+1. The verdict response changed shape in the previous pull request, and the
+   kind test failed right after it. How did you show the failure was in
+   the test harness and not in the webhook's use of the new response?
+2. Why does a handshake that the server ends lead to a reset connection,
+   and why does a reset take down a whole `kubectl port-forward` rather
+   than one connection?
+3. The probe could not be reproduced on macOS or on Linux loopback, only
+   through the kubelet's relay. What does that tell you about testing
+   through infrastructure you do not control?
+4. The probe's SPIFFE ID has no roles. What can someone holding it do,
+   and why is it still minted for 15 minutes rather than longer?
+5. Restarting the forward after a refused handshake could hide a real
+   problem. What would it hide, and which checks still catch it?
