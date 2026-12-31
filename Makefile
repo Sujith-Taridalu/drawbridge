@@ -1,8 +1,17 @@
 # Common tasks. Run `make help` to list them.
 
-DB_URL      ?= postgres://drawbridge:drawbridge@127.0.0.1:5432/drawbridge?sslmode=disable
-TEST_DB_URL ?= postgres://drawbridge:drawbridge@127.0.0.1:5432/drawbridge_test?sslmode=disable
-LOAD_DB_URL ?= postgres://drawbridge:drawbridge@127.0.0.1:5432/drawbridge_load?sslmode=disable
+# The development database (scripts/dev-db.sh). The API and the migrations
+# sign in with .dev-pki certificates, as in the cluster. The tests sign in
+# as the superuser with this throwaway password, which works only from this
+# machine.
+DB_CONTAINER ?= drawbridge-db
+DB_PORT      ?= 5432
+DB_PASSWORD  ?= drawbridge
+DB_TLS        = sslmode=verify-full&sslrootcert=$(DEV_PKI)/bundle.pem
+DB_URL       ?= postgres://drawbridge_api@localhost:$(DB_PORT)/drawbridge?$(DB_TLS)&sslcert=$(DEV_PKI)/api.pem&sslkey=$(DEV_PKI)/api-key.pem
+MIGRATE_URL  ?= postgres://drawbridge@localhost:$(DB_PORT)/drawbridge?$(DB_TLS)&sslcert=$(DEV_PKI)/migrate.pem&sslkey=$(DEV_PKI)/migrate-key.pem
+TEST_DB_URL  ?= postgres://postgres:$(DB_PASSWORD)@127.0.0.1:$(DB_PORT)/drawbridge_test?sslmode=require
+export DB_CONTAINER DB_PORT
 
 .PHONY: help db db-stop dev-pki run prometheus prom-check test test-integration fmt image lint-ci \
 	gate-up gate-down gate-waivers gate-rescan e2e-kind loadtest
@@ -10,15 +19,11 @@ LOAD_DB_URL ?= postgres://drawbridge:drawbridge@127.0.0.1:5432/drawbridge_load?s
 help: ## List the available targets
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-18s %s\n", $$1, $$2}'
 
-db: ## Start a throwaway Postgres in Docker, with a second database for tests
-	docker run -d --name drawbridge-db -p 127.0.0.1:5432:5432 \
-		-e POSTGRES_USER=drawbridge -e POSTGRES_PASSWORD=drawbridge -e POSTGRES_DB=drawbridge postgres:16
-	@until docker exec drawbridge-db pg_isready -U drawbridge >/dev/null 2>&1; do sleep 1; done
-	docker exec -i drawbridge-db psql -q -v ON_ERROR_STOP=1 -U drawbridge -d drawbridge < internal/store/roles.sql
-	docker exec drawbridge-db createdb -U drawbridge drawbridge_test
+db: dev-pki ## Start a throwaway Postgres in Docker (TLS, certificate sign-in), with a second database for tests
+	DB_PASSWORD='$(DB_PASSWORD)' scripts/dev-db.sh start
 
 db-stop: ## Stop and delete the throwaway Postgres
-	docker rm -f drawbridge-db
+	docker rm -f $(DB_CONTAINER)
 
 # Development identities, in the trust domain policy/identities.json gives
 # the development operator's roles in.
@@ -26,10 +31,12 @@ DEV_PKI := .dev-pki
 DEV_TD  := dev.drawbridge.internal
 
 dev-pki: ## Make throwaway development certificates in .dev-pki/ (valid one day)
-	scripts/dev-pki.sh $(DEV_PKI) $(DEV_TD) api=/api@localhost operator=/operator prometheus=/prometheus
+	scripts/dev-pki.sh $(DEV_PKI) $(DEV_TD) api=/api@localhost operator=/operator prometheus=/prometheus \
+		db=/db@localhost migrate=/migrate
 
 run: dev-pki ## Run the API over mutual TLS with fresh dev certificates (then: . scripts/dev-env.sh)
-	DRAWBRIDGE_DATABASE_URL='$(DB_URL)' go run ./cmd/drawbridge-api migrate
+	scripts/dev-db.sh certs
+	DRAWBRIDGE_DATABASE_URL='$(MIGRATE_URL)' go run ./cmd/drawbridge-api migrate
 	DRAWBRIDGE_DATABASE_URL='$(DB_URL)' \
 	DRAWBRIDGE_SVID_CERT=$(DEV_PKI)/api.pem DRAWBRIDGE_SVID_KEY=$(DEV_PKI)/api-key.pem \
 	DRAWBRIDGE_SVID_BUNDLE=$(DEV_PKI)/bundle.pem DRAWBRIDGE_TRUST_DOMAIN=$(DEV_TD) \
@@ -46,7 +53,8 @@ prom-check: ## Check the Prometheus configuration and rules, and run the rules' 
 	promtool test rules deploy/prometheus/rules_test.yml
 
 loadtest: dev-pki ## Load-test a fresh API on an empty database, results in .loadtest/ (needs make db, vegeta, the venv; ~10 min)
-	LOAD_DB_URL='$(LOAD_DB_URL)' scripts/loadtest/run.sh
+	scripts/dev-db.sh certs
+	scripts/loadtest/run.sh
 
 test: ## Run Go and Python tests that need no database
 	go vet ./...

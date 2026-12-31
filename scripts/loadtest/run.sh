@@ -5,19 +5,18 @@
 # (for the drawbridge CLI). Only the drawbridge_load database is dropped
 # and recreated. Results go to .loadtest/.
 #
-#   LOAD_DB_URL=postgres://...@127.0.0.1:5432/drawbridge_load?... scripts/loadtest/run.sh
-#
-# The Makefile sets LOAD_DB_URL for "make db"'s container, next to DB_URL.
+# The API and the migrations sign in to it with the development
+# certificates, as make run's do, so there is no password here.
+# DB_CONTAINER and DB_PORT (the Makefile's) pick another dev database.
 set -euo pipefail
 
 out=.loadtest
 db=drawbridge_load
-url=${LOAD_DB_URL:?set LOAD_DB_URL (make loadtest does)}
-# The API must use the database this script empties, and nothing else.
-case $url in
-  "postgres://"*"@127.0.0.1:5432/$db?"*) ;;
-  *) echo "loadtest: LOAD_DB_URL must name $db on 127.0.0.1:5432" >&2; exit 1 ;;
-esac
+container=${DB_CONTAINER:-drawbridge-db}
+port=${DB_PORT:-5432}
+tls="sslmode=verify-full&sslrootcert=.dev-pki/bundle.pem"
+url="postgres://drawbridge_api@localhost:$port/$db?$tls&sslcert=.dev-pki/api.pem&sslkey=.dev-pki/api-key.pem"
+migrate_url="postgres://drawbridge@localhost:$port/$db?$tls&sslcert=.dev-pki/migrate.pem&sslkey=.dev-pki/migrate-key.pem"
 
 for tool in docker go vegeta drawbridge lsof; do
   command -v "$tool" >/dev/null || { echo "loadtest: $tool not found (for drawbridge: . .venv/bin/activate)" >&2; exit 1; }
@@ -28,9 +27,11 @@ if lsof -nP -iTCP:8443 -sTCP:LISTEN >/dev/null; then
 fi
 
 mkdir -p "$out"
-docker exec drawbridge-db psql -U drawbridge -q -c "DROP DATABASE IF EXISTS $db" -c "CREATE DATABASE $db"
+# Owned by drawbridge, as make db's drawbridge is, so migrate may make
+# the schema.
+docker exec -u postgres "$container" psql -q -c "DROP DATABASE IF EXISTS $db" -c "CREATE DATABASE $db OWNER drawbridge"
 go build -o "$out/drawbridge-api" ./cmd/drawbridge-api
-DRAWBRIDGE_DATABASE_URL="$url" "$out/drawbridge-api" migrate >"$out/migrate.log" 2>&1 ||
+DRAWBRIDGE_DATABASE_URL="$migrate_url" "$out/drawbridge-api" migrate >"$out/migrate.log" 2>&1 ||
   { echo "loadtest: migrate failed; see $out/migrate.log" >&2; exit 1; }
 
 # The binary itself, not "go run": $! is then the API, and the trap stops
