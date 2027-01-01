@@ -481,8 +481,9 @@ func (p *Postgres) ListFindings(ctx context.Context, flt Filter) ([]StoredFindin
 	if flt.KEVOnly {
 		conds = append(conds, "f.kev")
 	}
-	if flt.CurrentSince != nil {
-		add(currentImageCondition, *flt.CurrentSince)
+	if flt.Current != nil {
+		args = append(args, flt.Current.ScannedSince, flt.Current.ReportedSince)
+		conds = append(conds, fmt.Sprintf(currentImageCondition, len(args)-1, len(args)))
 	}
 	where := ""
 	if len(conds) > 0 {
@@ -555,11 +556,17 @@ func (p *Postgres) ApplyEnrichment(ctx context.Context, items []Enrichment, at t
 }
 
 // Summary returns the headline counts in a single pass over the table.
-// With currentSince set, findings on image digests not scanned since then
-// are left out of the counts, and counted as stale images instead.
-func (p *Postgres) Summary(ctx context.Context, now time.Time, currentSince *time.Time) (Summary, error) {
+// With cur set, findings on image digests neither scanned since then nor
+// running are left out of the counts, and counted as stale images instead;
+// the inventory's counts come with it.
+func (p *Postgres) Summary(ctx context.Context, now time.Time, cur *Current) (Summary, error) {
 	s := Summary{OpenBySeverity: make(map[string]int)}
 	var crit, high, med, low, info int
+	// NULL for both turns the current-image condition off.
+	var scannedSince, reportedSince *time.Time
+	if cur != nil {
+		scannedSince, reportedSince = &cur.ScannedSince, &cur.ReportedSince
+	}
 	err := p.db.QueryRowContext(ctx, `
 		SELECT
 			count(*) FILTER (WHERE status = 'open'),
@@ -576,7 +583,9 @@ func (p *Postgres) Summary(ctx context.Context, now time.Time, currentSince *tim
 		FROM findings f
 		WHERE $2::timestamptz IS NULL OR (f.asset_type <> 'image' OR strpos(f.asset, '@') = 0 OR EXISTS (
 			SELECT 1 FROM scan_assets sa JOIN scans s ON s.id = sa.scan_id
-			WHERE sa.asset_type = f.asset_type AND sa.asset = f.asset AND s.received_at >= $2))`, now, currentSince,
+			WHERE sa.asset_type = f.asset_type AND sa.asset = f.asset AND s.received_at >= $2) OR EXISTS (
+			SELECT 1 FROM running_images ri JOIN inventory_reports r ON r.reporter = ri.reporter
+			WHERE ri.digest = split_part(f.asset, '@', 2) AND r.reported_at >= $3))`, now, scannedSince, reportedSince,
 	).Scan(&s.Open, &s.Resolved, &crit, &high, &med, &low, &info, &s.OpenKEV, &s.Overdue, &s.Unenriched, &s.AffectedAssets)
 	if err != nil {
 		return Summary{}, fmt.Errorf("summary: %w", err)
@@ -586,8 +595,11 @@ func (p *Postgres) Summary(ctx context.Context, now time.Time, currentSince *tim
 	s.OpenBySeverity[string(finding.Medium)] = med
 	s.OpenBySeverity[string(finding.Low)] = low
 	s.OpenBySeverity[string(finding.Info)] = info
-	if currentSince != nil {
-		if s.StaleImageAssets, err = p.staleImageAssets(ctx, *currentSince); err != nil {
+	if cur != nil {
+		if s.StaleImageAssets, err = p.staleImageAssets(ctx, *cur); err != nil {
+			return Summary{}, err
+		}
+		if err := p.runningCounts(ctx, *cur, &s); err != nil {
 			return Summary{}, err
 		}
 	}

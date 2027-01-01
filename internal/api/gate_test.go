@@ -212,22 +212,24 @@ func TestRevokeWaiver(t *testing.T) {
 func TestStaleImagesAreLeftOutByDefault(t *testing.T) {
 	st := &fakeStore{}
 	h := gateServer(t, st)
-	cutoff := gateNow.Add(-policy.Default.MaxScanAge)
+	// Current: scanned within the gate's scan age, or in an inventory
+	// reported within InventoryFreshFor.
+	want := store.Current{ScannedSince: gateNow.Add(-policy.Default.MaxScanAge), ReportedSince: gateNow.Add(-InventoryFreshFor)}
 
 	do(h, "GET", "/v1/findings", nil)
-	if st.filter.CurrentSince == nil || !st.filter.CurrentSince.Equal(cutoff) {
-		t.Errorf("findings: current since %v, want %v", st.filter.CurrentSince, cutoff)
+	if st.filter.Current == nil || *st.filter.Current != want {
+		t.Errorf("findings: current = %+v, want %+v", st.filter.Current, want)
 	}
 	do(h, "GET", "/v1/findings?stale=include", nil)
-	if st.filter.CurrentSince != nil {
+	if st.filter.Current != nil {
 		t.Error("findings: ?stale=include still filtered")
 	}
 	do(h, "GET", "/v1/summary", nil)
-	if st.summarySince == nil || !st.summarySince.Equal(cutoff) {
-		t.Errorf("summary: current since %v", st.summarySince)
+	if st.summaryView == nil || *st.summaryView != want {
+		t.Errorf("summary: current = %+v", st.summaryView)
 	}
 	do(h, "GET", "/v1/summary?stale=include", nil)
-	if st.summarySince != nil {
+	if st.summaryView != nil {
 		t.Error("summary: ?stale=include still filtered")
 	}
 	for _, target := range []string{"/v1/findings?stale=yes", "/v1/summary?stale=1"} {

@@ -61,7 +61,7 @@ func testStore(t *testing.T) *Postgres {
 	t.Helper()
 	ctx := context.Background()
 	owner := ownerStore(t)
-	if _, err := owner.DB().ExecContext(ctx, `TRUNCATE scans, findings, waivers RESTART IDENTITY CASCADE`); err != nil {
+	if _, err := owner.DB().ExecContext(ctx, `TRUNCATE scans, findings, waivers, inventory_reports RESTART IDENTITY CASCADE`); err != nil {
 		t.Fatal(err)
 	}
 	p, err := Open(ctx, withParam(t, testDSN(t), "role", "drawbridge_api"))

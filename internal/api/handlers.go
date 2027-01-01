@@ -285,27 +285,34 @@ func (s *Server) parseFilter(r *http.Request) (store.Filter, error) {
 		}
 		flt.Offset = v
 	}
-	since, err := s.currentSince(r)
+	cur, err := s.currentView(r)
 	if err != nil {
 		return flt, err
 	}
-	flt.CurrentSince = since
+	flt.Current = cur
 	return flt, nil
 }
 
-// currentSince reads ?stale=. By default only current image digests count:
+// currentView reads ?stale=. By default only current image digests count:
 // those scanned within the policy's maximum scan age, the same window the
-// deploy gate accepts. ?stale=include shows every digest ever scanned.
-func (s *Server) currentSince(r *http.Request) (*time.Time, error) {
+// deploy gate accepts, and those running now, however long ago they were
+// scanned. ?stale=include shows every digest ever scanned.
+func (s *Server) currentView(r *http.Request) (*store.Current, error) {
 	switch r.URL.Query().Get("stale") {
 	case "":
-		cutoff := s.now().UTC().Add(-s.policy.MaxScanAge)
-		return &cutoff, nil
+		cur := s.current()
+		return &cur, nil
 	case "include":
 		return nil, nil
 	default:
 		return nil, errors.New("stale must be include, or absent")
 	}
+}
+
+// current is the default view's meaning of "current" at this moment.
+func (s *Server) current() store.Current {
+	now := s.now().UTC()
+	return store.Current{ScannedSince: now.Add(-s.policy.MaxScanAge), ReportedSince: now.Add(-InventoryFreshFor)}
 }
 
 // handleGetScan serves GET /v1/scans/{id}: what one upload changed and who
@@ -389,12 +396,12 @@ func (s *Server) handleEnrich(w http.ResponseWriter, r *http.Request) {
 
 // handleSummary serves GET /v1/summary.
 func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
-	since, err := s.currentSince(r)
+	cur, err := s.currentView(r)
 	if err != nil {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	sum, err := s.store.Summary(r.Context(), s.now().UTC(), since)
+	sum, err := s.store.Summary(r.Context(), s.now().UTC(), cur)
 	if err != nil {
 		s.internalError(w, r, err)
 		return

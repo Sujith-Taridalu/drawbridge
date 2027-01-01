@@ -6,6 +6,11 @@
       "why": "The deploy gate webhook. It asks for verdicts on the images a pod uses, and nothing else: it is the identity most exposed to the cluster, so it can neither upload scans nor touch waivers."
     },
     {
+      "id": "spiffe://drawbridge.internal/ns/drawbridge-system/sa/drawbridge-inventory",
+      "roles": ["inventory"],
+      "why": "The inventory reporter. It tells the API which image digests the cluster's pods run, and nothing else: its service account can read every pod spec in the cluster, so it holds no role that reads findings, verdicts or anything else here."
+    },
+    {
       "id": "spiffe://drawbridge.internal/operator/kubernetes-admin",
       "roles": ["reader", "uploader", "prioritizer", "waiver-loader", "auditor"],
       "why": "The kind cluster's admin, through scripts/gate-api.sh, which mints a one-hour certificate for it: imports and rescans images, scores findings, loads policy/waivers.json, reads, and verifies the audit log."

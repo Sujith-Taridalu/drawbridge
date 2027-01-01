@@ -32,6 +32,9 @@ type apiMetrics struct {
 	auditFailures *metrics.Counter
 	abandoned     *metrics.Counter // route: the client left before the answer
 	ingestsShed   *metrics.Counter // uploads refused for want of a slot
+	// When this replica last accepted an inventory report. Each report
+	// reaches one replica; the alert takes the latest over all of them.
+	inventoryAt *metrics.Gauge
 }
 
 func newAPIMetrics(reg *metrics.Registry) *apiMetrics {
@@ -51,6 +54,8 @@ func newAPIMetrics(reg *metrics.Registry) *apiMetrics {
 			"Requests the client gave up on before the answer (logged as 499), by route pattern. Not in drawbridge_http_requests_total, which counts answers.", "route"),
 		ingestsShed: reg.Counter("drawbridge_ingests_shed_total",
 			"Uploads refused with 503 because every ingest slot stayed busy for the queue time. Each counts against the ingest objective."),
+		inventoryAt: reg.Gauge("drawbridge_inventory_reported_timestamp_seconds",
+			"When this replica last accepted a report of the digests the cluster runs, as a Unix time. Absent until the first."),
 		auditFailures: reg.Counter("drawbridge_audit_write_failures_total",
 			"Audit events that could not be written beside an answer (a deploy denial, a refused request), by kind. Each is a denial missing from the audit chain.", "kind"),
 	}

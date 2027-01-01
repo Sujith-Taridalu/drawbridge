@@ -78,7 +78,8 @@ func TestCurrentImageFilter(t *testing.T) {
 	ingest(t, p, "trivy", t0.AddDate(0, 0, 10), cur, vuln(cur, "CVE-2023-4911", "libc6", finding.High))
 
 	cutoff := t0.AddDate(0, 0, 3)
-	fs, total, err := p.ListFindings(ctx, Filter{Status: "open", Limit: 10, CurrentSince: &cutoff})
+	view := Current{ScannedSince: cutoff, ReportedSince: cutoff}
+	fs, total, err := p.ListFindings(ctx, Filter{Status: "open", Limit: 10, Current: &view})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +95,7 @@ func TestCurrentImageFilter(t *testing.T) {
 		t.Errorf("without the filter: %d, want 4", all)
 	}
 
-	sum, err := p.Summary(ctx, t0.AddDate(0, 0, 10), &cutoff)
+	sum, err := p.Summary(ctx, t0.AddDate(0, 0, 10), &view)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +108,7 @@ func TestCurrentImageFilter(t *testing.T) {
 
 	// Rescanning the old release makes it current again.
 	ingest(t, p, "trivy", t0.AddDate(0, 0, 11), old, vuln(old, "CVE-2023-4911", "libc6", finding.High))
-	if _, total, _ := p.ListFindings(ctx, Filter{Status: "open", Limit: 10, CurrentSince: &cutoff}); total != 4 {
+	if _, total, _ := p.ListFindings(ctx, Filter{Status: "open", Limit: 10, Current: &view}); total != 4 {
 		t.Errorf("after a rescan: %d, want 4", total)
 	}
 }
