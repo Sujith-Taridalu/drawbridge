@@ -4,13 +4,16 @@ A security control plane for deployments. Drawbridge collects vulnerability
 findings from several scanners, works out which ones matter, and (in later
 phases) decides what is allowed to ship.
 
-**Status: phase 4 of 6.** Phases 1 to 4 (the findings service and CLI,
-the build pipeline, the deploy gate, and Zero Trust: no more shared token;
+**Status: phase 5 of 6.** Phases 1 to 5 are merged: the findings service
+and CLI, the build pipeline, the deploy gate, Zero Trust (no shared token;
 every caller has a SPIFFE identity, all traffic to the API is mutual TLS,
-and each identity may call only what it needs) are merged; main's CI is
-green and its images are signed. The end-to-end test runs on a local kind
-cluster; the deploy gate has not run on any cluster but kind. The Nessus parser has
-still not been checked against a real export. The rest is on the
+and each identity may call only what it needs), and hardening (metrics and
+objectives, a load test, certificate sign-in to Postgres, a hash-chained
+audit log, limits, a verdict cache with two API replicas, and an inventory
+of running digests). Main's CI is green and its images are signed. The
+end-to-end test runs on a local kind cluster; the deploy gate has not run
+on any cluster but kind. The Nessus parser has still not been checked
+against a real export. Phase 6 has not started; it and the rest are on the
 [roadmap](#roadmap).
 
 ## What phase 1 does

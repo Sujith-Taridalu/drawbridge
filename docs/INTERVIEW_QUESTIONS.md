@@ -387,3 +387,25 @@ the default view whatever its scan age; the gate does not read it.
    and how would you reduce that exposure further?
 5. How do you know the inventory is stale, what does the API do then, and
    why is it a ticket rather than a page?
+
+## Task: phase 5, closing out
+
+The end-to-end test passed on main after the inventory merged; the
+README, DESIGN.md, WALKTHROUGH.md and DEMO.md were checked against main,
+and the demo was run again and gained a "What is running" step.
+
+1. The demo's inventory lists only infrastructure, all of it never
+   scanned. Why is none of the demo's own pods in it, and why are
+   Drawbridge's own images not listed either?
+2. Every image in that list is "unscanned", yet the gate admitted all of
+   those pods. Explain why that is not a contradiction, and what you
+   would change before calling it acceptable in production.
+3. The first end-to-end run on main failed on a leftover container from
+   an earlier run kept with `KEEP=1`. How did you decide it was the
+   test run and not the product, and what would make the test immune?
+4. The threat model row "Tampering with history" said "None" after the
+   audit log was built. What does it say now, and what does the audit
+   log still not protect?
+5. Phase 5 is "hardening". Pick the one change from it you would defend
+   first in a design review, and the one gap it left that worries you
+   most.

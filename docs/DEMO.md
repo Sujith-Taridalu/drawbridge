@@ -1,14 +1,14 @@
 # Drawbridge deploy gate: a ten-minute demo
 
 Run by hand, one command at a time, on a Mac with Docker Desktop. Every
-command and output below was run and captured on 2026-12-30 (kind v0.33.0,
-Kubernetes v1.37.0, macOS, Apple silicon). Parts that change between runs
-are marked *varies*.
+command and output below was captured on 2026-12-30 and run again on
+2027-01-01 on main with phase 5 merged (kind v0.33.0, Kubernetes v1.37.0,
+macOS, Apple silicon). Parts that change between runs are marked *varies*.
 
 What you show: a tag denied, an unsigned image denied, a never-scanned
 release denied, a scanned release admitted, a policy violation denied and
-then admitted by a waiver, break-glass into audit mode and back, and the
-record of who uploaded what.
+then admitted by a waiver, break-glass into audit mode and back, what the
+cluster is running, and the record of who uploaded what.
 
 **Be clear with the audience about one thing.** The release images are
 real: signed in CI on `main`, with signed SBOM attestations, and step 5
@@ -53,6 +53,7 @@ $ make gate-up 2>&1 | grep -E "^(== |mode: |policy/waivers)"
 SVIDs for the API and the webhook live 1h
 == image
 == drawbridge-system
+== migrations
 == webhook configuration
 == policy-controller
 == namespace label policy
@@ -67,8 +68,10 @@ The commit *varies*. Drop the `grep` to show everything. Say while it
 runs: one kind node with API server audit logging; SPIRE, which gives the
 API and the webhook short-lived certificates naming who they are (there
 is no shared token: every call to the API is mutual TLS, and each
-identity may call only what `policy/identities.json` allows); Drawbridge's API and Postgres in
-`drawbridge-system`; a webhook certificate made on the spot; the
+identity may call only what `policy/identities.json` allows); in
+`drawbridge-system`, Postgres, a migrations Job (the only thing that may
+change the schema), two API replicas and the inventory reporter; a
+webhook certificate made on the spot; the
 Drawbridge webhook; sigstore policy-controller with a policy that trusts
 only `ci.yml` on `main`; the waivers loaded from `policy/waivers.json`.
 
@@ -243,10 +246,47 @@ Error from server: admission webhook "gate.drawbridge.dev" denied the request: d
 ```
 
 Say it plainly: going back to enforce does not evict what was admitted
-during audit mode. Finding those pods is a separate job (see the roadmap:
-Drawbridge knowing running digests).
+during audit mode. Finding what runs is the next step.
 
-## 9. Who did it
+## 9. What is running
+
+```console
+$ scripts/gate-api.sh inventory
+STATE      SCANNED  PODS  NAMESPACES         DIGEST               REPOSITORY
+unscanned  never    1     spire-mgmt         sha256:0228a1e2e96e  cgr.dev/chainguard/bash
+unscanned  never    1     cosign-system      sha256:0492bb264fb1  ghcr.io/sigstore/policy-controller/policy-contr…
+unscanned  never    1     spire-mgmt         sha256:4d2e7d0f4653  ghcr.io/spiffe/spire-controller-manager
+unscanned  never    1     spire-mgmt         sha256:8b10b89e4bde  ghcr.io/spiffe/spire-server
+unscanned  never    1     drawbridge-system  sha256:8c56a5f8982c  postgres
+unscanned  never    7     drawbridge-system  sha256:8c63bb63f61c  ghcr.io/spiffe/spiffe-helper
+unscanned  never    1     spire-mgmt         sha256:9b3cc5ecf69d  ghcr.io/spiffe/spire-agent
+unscanned  never    1     spire-mgmt         sha256:c8852e1fd484  ghcr.io/spiffe/spiffe-csi-driver
+unscanned  never    1     spire-mgmt         sha256:f847fb218cdf  registry.k8s.io/sig-storage/csi-node-driver-reg…
+
+9 of 9 running digests; unscanned and stale ones need a scan (scripts/import-image.sh REPOSITORY@DIGEST)
+
+$ scripts/gate-api.sh summary
+open:            2 (2 critical)
+known exploited: 1
+past deadline:   0
+not yet scored:  0
+affected assets: 1
+resolved:        0
+running images:  9, of which 9 never scanned and 0 not within the scan age (drawbridge inventory)
+```
+
+A reporter in the cluster lists the pods every 30 seconds and tells
+Drawbridge which digests they run. Nothing from the demo is in the list:
+every `kubectl run` above was a dry run. What is there is the
+infrastructure in the namespaces the gate exempts, none of it ever
+scanned; Drawbridge's own images are named by a local tag on kind, so
+they are counted, not listed. A pod admitted during audit mode would
+show here by digest, first if it was never scanned. A running digest
+stays in the default findings view whatever its scan age, and the
+gate never reads this list: it decides what is shown, not what is
+admitted.
+
+## 10. Who did it
 
 ```console
 $ scripts/gate-api.sh scan 1
@@ -266,27 +306,26 @@ hash. Check it, and save its head outside the cluster:
 ```console
 $ scripts/gate-api.sh audit events --kind admission.denied | tail -n 1 | python3 -m json.tool | head -n 6
 {
-    "seq": 19,
-    "at": "2026-12-31T05:39:18.510000Z",
+    "seq": 14,
+    "at": "2027-01-01T05:51:20.877817Z",
     "kind": "admission.denied",
     "actor": "spiffe://drawbridge.internal/ns/drawbridge-system/sa/drawbridge-webhook",
-    "request_id": "0fd4309ac78a04ff",
+    "request_id": "838a381158da4a23",
 $ scripts/gate-api.sh audit verify --anchor ~/drawbridge-anchor.json
-ok: 26 events, head seq 26 db84521740561d690d757725685fbf71e47b1360d030c95b047eda5a51ba7986
+ok: 14 events, head seq 14 5e3a7da2866a63dd5346280676e8d8df6eca50d9700c899b0ac71187de4669a5
 no anchor yet: /Users/you/drawbridge-anchor.json now holds the head; keep it outside the cluster
 $ scripts/gate-api.sh audit verify --anchor ~/drawbridge-anchor.json
-ok: 26 events, head seq 26 db84521740561d690d757725685fbf71e47b1360d030c95b047eda5a51ba7986
-the anchor at seq 26 is still in the chain
+ok: 14 events, head seq 14 5e3a7da2866a63dd5346280676e8d8df6eca50d9700c899b0ac71187de4669a5
+the anchor at seq 14 is still in the chain
 ```
 
-The numbers, times, IDs and hashes *vary* (this output is from the e2e
-test's cluster). The `details` of a denial name the pod, the namespace,
+The numbers, times, IDs and hashes *vary*. The `details` of a denial name the pod, the namespace,
 who deployed it and why it was denied. The second `verify` finds the
 anchor the first one saved still in the chain; if
 anyone with access to the database had rewritten the events up to it,
 the check would fail and name the event (docs/DESIGN.md, "Audit log").
 
-## 10. Tear down
+## 11. Tear down
 
 ```console
 $ make gate-down

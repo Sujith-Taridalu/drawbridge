@@ -90,7 +90,7 @@ Read `testdata/README.md`, then the `TestTrivyReal...` tests in
 ### 2b. Coverage: what a scan looked for
 
 Read `ScanResult.Covered` in `finding.go`, `trivyCoverage` and
-`refuseScanners` in the parser package, the coverage checks at the top of
+`refuseTrivyOptions` in the parser package, the coverage checks at the top of
 `prepareScan` in `internal/api/handlers.go`, and
 `TestResolutionIsLimitedToCoveredKinds` in `postgres_test.go`.
 
