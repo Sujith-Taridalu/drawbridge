@@ -131,7 +131,7 @@ like the waiver file. Anything not listed is refused.
 
 Decisions and trade-offs: [docs/DESIGN.md](docs/DESIGN.md), "Zero Trust".
 
-## What phase 5 adds: hardening (in progress)
+## What phase 5 adds: hardening
 
 - **Metrics.** The API serves `GET /metrics` to the `metrics` role, and
   the webhook serves metrics on its own mutual-TLS port (9443) to an
@@ -202,6 +202,18 @@ service level objectives".
   still one instance: a restart took about 13 seconds of verdicts, and
   losing its node would lose all data. Decisions and trade-offs:
   [docs/DESIGN.md](docs/DESIGN.md), "Verdict cache and two API replicas".
+- **Knowing what runs.** A reporter in the cluster,
+  `drawbridge-inventory`, lists the pods every 30 seconds through the
+  Kubernetes API (with the standard library, as a service account that may
+  only list pods) and sends the image digests they name to the API, as its
+  own SPIFFE identity. A digest that is running stays in the default view
+  whatever its scan age, which closes the current-image blind spot;
+  `drawbridge inventory` lists running digests never scanned or not
+  scanned within the scan age, the ones to rescan first, and the summary
+  counts them. The deploy gate does not read the inventory, so the
+  reporter cannot admit or deny a pod. An inventory older than 10 minutes
+  is ignored and opens a ticket. Decisions and trade-offs:
+  [docs/DESIGN.md](docs/DESIGN.md), "Inventory of running digests".
 
 ### Verify an image
 
@@ -322,10 +334,12 @@ a second, then gets 503 with `Retry-After`.
 |---|---|---|
 | `POST /v1/scans?source=trivy\|sonarqube\|nessus` | uploader | Upload a raw report. For Trivy, `scanners=` is required: the value of trivy's `--scanners` flag (`vuln`, `misconfig`, `secret`, `license`). Optional `Idempotency-Key` header makes retries safe. `asset=` names the scanned asset for reports that do not: required for a clean SonarQube export and for `trivy fs` or `trivy config` of a relative path such as `.`. |
 | `GET /v1/scans/{id}` | reader | One scan: what it found and changed, and who uploaded it. |
-| `GET /v1/findings` | reader | List findings, riskiest first. Filters: `status`, `severity`, `asset`, `source`, `cve`, `kev`, `min_risk`, `limit`, `offset`. Image digests not scanned within the scan age are left out unless `stale=include`. |
+| `GET /v1/findings` | reader | List findings, riskiest first. Filters: `status`, `severity`, `asset`, `source`, `cve`, `kev`, `min_risk`, `limit`, `offset`. Image digests neither scanned within the scan age nor running are left out unless `stale=include`. |
 | `GET /v1/findings/{id}` | reader | One finding. |
 | `POST /v1/enrichments` | prioritizer | Attach EPSS, KEV, risk score and deadline to findings. Used by the prioritizer. |
-| `GET /v1/summary` | reader | Headline counts, including `stale_image_assets`. |
+| `GET /v1/summary` | reader | Headline counts, including `stale_image_assets` and the running images never or not recently scanned. |
+| `PUT /v1/inventory` | inventory | The digests pods run now, replacing the caller's last report: at most 5,000, with repositories, namespaces and pod counts. Sent by the inventory reporter. |
+| `GET /v1/inventory?state=&limit=&offset=` | reader | Running digests with their state (`unscanned`, `stale`, `current`), the ones to rescan first, from inventories reported in the last 10 minutes. |
 | `GET /v1/verdict` | reader | CI gate: every open finding judged against the policy, with violations and waived findings. |
 | `POST /v1/verdicts` | gate, reader | Deploy gate: `{"digests": [...]}` (at most 64) judged one by one. The gate also sends `admission` (the pod, namespace, user, UID and mode), and its denials are recorded in the audit log; only the gate may send it. |
 | `GET`/`POST /v1/waivers`, `POST /v1/waivers/{id}/revoke` | reader / waiver-admin | List waivers (`?all=true` includes expired and revoked); create an ad-hoc one or revoke one (waiver-admin, held by nobody). |
@@ -381,6 +395,8 @@ internal/mtls/          SPIFFE identities from files: mutual TLS, reloads, per-r
 internal/admission/     the admission webhook: AdmissionReview, images, decision
 internal/metrics/       Prometheus text exposition: counters, gauges, histograms
 cmd/drawbridge-webhook/ the webhook binary: TLS, configuration, shutdown
+cmd/drawbridge-inventory/ the inventory reporter binary: its loop and configuration
+internal/inventory/     the reporter: pods from the Kubernetes API, their digests, the API client
 deploy/kind/            the kind cluster, Drawbridge manifests, policies
 deploy/prometheus/      alert rules for the objectives, their tests, a local config
 policy/                 waivers.json (accepted risks) and identities.json (who may call what)
@@ -389,7 +405,7 @@ python/drawbridge/      CLI, API client, threat feeds, risk scoring
 samples/                example scanner reports and feed snapshots
 docs/                   design document, code walkthrough, demo script, load test, interview questions
 .github/                CI workflow and Dependabot configuration
-Dockerfile              the image (API and webhook binaries)
+Dockerfile              the image (API, webhook and inventory reporter binaries)
 sonar-project.properties  SonarQube Cloud analysis settings
 ```
 
@@ -417,8 +433,14 @@ sonar-project.properties  SonarQube Cloud analysis settings
   image built from the checkout, because the signed releases predate the
   webhook binary and are amd64 only. Scans are imported by hand or by
   `scripts/rescan.sh`; nothing rescans in the cluster yet.
-- The default view hides an image that is still running but has not been
-  rescanned within 7 days (DESIGN.md, "The current-image blind spot").
+- A running image stays in the default view only while the inventory is
+  fresh (reported within 10 minutes); when the reporter is down, it
+  falls back to "scanned within 7 days". The inventory lists digests only,
+  so a pod that names its image by tag alone is counted, not listed; the
+  gate refuses those outside its exempt namespaces.
+- The inventory reporter may list every pod, and a pod list carries full
+  specs, environment values included. It sends only digests, repositories,
+  namespaces and counts, but a compromised reporter could read them all.
 - When both admission webhooks deny a pod, which one's message kubectl
   shows is not fixed.
 - An identity with the uploader role (the operator, CI) can upload a clean
@@ -459,21 +481,21 @@ sonar-project.properties  SonarQube Cloud analysis settings
 2. **Pipeline** (done): CI that scans Drawbridge itself with Trivy and
    SonarQube, gates on the results, builds an SBOM and signs the image.
 3. **Deploy gate** (built, on kind): a Kubernetes admission webhook that
-   blocks images that are unsigned, unscanned or over policy. Next: a
-   multi-arch release image the cluster can run, rescans inside the
-   cluster, and Drawbridge knowing which digests are running.
+   blocks images that are unsigned, unscanned or over policy; since phase
+   5 Drawbridge also knows which digests are running. Next: a multi-arch
+   release image the cluster can run, and rescans inside the cluster.
 4. **Zero Trust** (done, on kind): SPIFFE/SPIRE workload identities,
    mutual TLS to the API, deny-by-default roles, and no bearer token; the
    health check moved to TLS, and SonarQube closed `go:S5332` as fixed.
    Next: GitHub OIDC for CI calling a long-lived
    Drawbridge, and scans attested by CI so an uploader cannot vouch for
    an image alone.
-5. **Hardening** (in progress): metrics and service level objectives,
-   a load test with its fixes, and database sign-in by SPIRE certificate
-   with a runtime role that owns nothing, a tamper-evident audit log, and
-   per-identity limits with ingest slots, and a verdict cache used only
-   when the API cannot answer, with two API replicas (done); next
-   Drawbridge knowing which digests are running. Later: a limit on
+5. **Hardening** (done): metrics and service level objectives, a load
+   test with its fixes, database sign-in by SPIRE certificate with a
+   runtime role that owns nothing, a tamper-evident audit log,
+   per-identity limits with ingest slots, a verdict cache used only when
+   the API cannot answer, two API replicas, and an inventory of running
+   digests. Later: a limit on
    verdict work or a smaller verdict query (DESIGN.md section 7, item 7),
    a replicated Postgres with point-in-time recovery, rotating the
    webhook's serving certificate without a restart, and Prometheus in the

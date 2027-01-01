@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Rescans every image that pods in the cluster are running, so running
 # images stay inside the scan age and their findings stay in the default
-# view. Run it daily (the scan age is 7 days). It covers the images that
-# are running now; Drawbridge itself does not yet know which digests run.
+# view. Run it daily (the scan age is 7 days). Drawbridge also keeps
+# running digests in view from its inventory, but only while the reporter
+# reports; a rescan is what gives them fresh evidence for the gate.
 #
 #   scripts/rescan.sh
 set -euo pipefail
