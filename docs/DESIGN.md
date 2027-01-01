@@ -48,6 +48,7 @@ EPSS + KEV feeds ──> prioritizer ─┘
 | `drawbridge` CLI | Python | Upload reports, list findings, run the prioritizer, load waivers. |
 | Prioritizer | Python | Join findings with EPSS and KEV, compute score and deadline. |
 | `drawbridge-webhook` | Go | Kubernetes admission: refuse tags, ask the API about each image digest. An API client. |
+| `drawbridge-inventory` | Go | Lists the cluster's pods and tells the API which digests run, so running images stay in view. An API client; the gate does not read what it sends. |
 | policy-controller | (sigstore) | Kubernetes admission: verify each image's signature and SBOM attestation. |
 | Postgres | | All state. |
 | SPIRE | (SPIFFE) | Issues each workload an X.509-SVID: a short-lived certificate naming its SPIFFE ID. |
@@ -61,6 +62,9 @@ kubectl apply ──> kube-apiserver ──┬──> drawbridge-webhook ──m
                                    │      (signed by ci.yml on main?)
                                    └──> ValidatingAdmissionPolicy (CEL)
                                           (no label that turns checks off)
+
+drawbridge-inventory ──list pods──> kube-apiserver
+        └──────────mTLS──────────> API (which digests run)
 ```
 
 Every admission webhook must allow the pod; the API server calls them in
@@ -906,10 +910,10 @@ question ("which reviewed change granted this?") but proves nothing on
 its own; a signed commit, checked by the API, would. The CLI does not run
 git itself, so it never searches PATH for a program to run.
 
-**Still static, for phase 5.** The webhook's serving certificate, which
-the kube-apiserver checks against the caBundle, is made by `gate-up.sh`
-and lives 30 days; Postgres still has a password in a Secret. (Phase 5
-removed the password: "Database credentials" below.)
+**Still static.** The webhook's serving certificate, which the
+kube-apiserver checks against the caBundle, is made by `gate-up.sh` and
+lives 30 days; rotating it without a restart is on the roadmap. Postgres
+had a password in a Secret until phase 5 ("Database credentials" below).
 
 **The test certificate factory is test code, and a test keeps it so.**
 `internal/mtls/mtlstest` makes CAs and SVIDs for the tests of three
@@ -1740,7 +1744,9 @@ the API's role holds rows only. (4) Prioritizer to external feeds. (5) CI: pull 
 code, third-party actions and base images on one side; the registry,
 signing identity and the gate's decision on the other. (6) The cluster:
 whoever creates pods on one side; the kube-apiserver, the two admission
-webhooks and the API behind them on the other.
+webhooks and the API behind them on the other. (7) Pod specs to the
+inventory reporter: image references are whatever the pod's creator
+wrote, so the reporter bounds and checks them as the parsers do reports.
 
 | Threat | Mitigation so far | Gap, and where it closes |
 |---|---|---|
@@ -1754,13 +1760,13 @@ webhooks and the API behind them on the other.
 | Development or CI CA misused | `dev-pki.sh` deletes the CA key once it has signed; certificates live a day; each server trusts only its own trust domain, so CI's or development's identities mean nothing to the cluster | |
 | Malicious report: resource exhaustion | Body size cap; streaming parsers; cap on findings per scan; field length limits; server timeouts; at most four ingests at once, each slot taken before the body is read; a budget per identity | A holder of `uploader` can keep the four slots busy for up to the read timeout; verdicts are unaffected. |
 | Malicious report: injection | All SQL is parameterized; XML parser does not resolve external entities; strings forced to valid UTF-8 without NUL | Report text is returned as JSON. A future web UI must escape it. |
-| Malicious report: false resolution | Partial exports refused; resolution scoped to the assets the scan names and the kinds of finding it covers; Trivy uploads must declare their scanners, and a report holding an undeclared kind is refused; Trivy reports that name only a relative path (`.`) are refused unless the uploader names the asset; coverage recorded per scan | Any identity with the uploader role can resolve any asset's findings by uploading a clean scan, or by over-declaring `?scanners=`; each scan now records who did it. Phase 5: audit log. |
+| Malicious report: false resolution | Partial exports refused; resolution scoped to the assets the scan names and the kinds of finding it covers; Trivy uploads must declare their scanners, and a report holding an undeclared kind is refused; Trivy reports that name only a relative path (`.`) are refused unless the uploader names the asset; coverage recorded per scan | Any identity with the uploader role can resolve any asset's findings by uploading a clean scan, or by over-declaring `?scanners=`; each scan records who did it, and the audit log keeps that record in its chain. |
 | Secret leakage through the tool itself | Trivy's matched secret text is never decoded or stored; request bodies and headers are never logged | |
 | Information leak in errors | Internal errors are logged with a request ID and returned as a generic message | |
 | Log forging | Caller-supplied request IDs are accepted only if short and plain | |
 | Poisoned threat feed | Feeds fetched over HTTPS only; size capped; strict parsing; values range-checked again by the API | A compromised feed could still raise or lower scores within valid ranges. Offline snapshots allow pinning. |
 | Compromised database credentials | No password: the API signs in with its SVID (an hour in the cluster, renewed at half), checked by Postgres against SPIRE's bundle; the key lives in an in-memory volume; connections retire at a third of the certificate's lifetime; the API's role owns nothing | A stolen key and certificate sign in as the API until the certificate expires. |
-| Tampering with history | None | Phase 5: hash-chained audit log. |
+| Tampering with history | A hash-chained audit log of scans, scores, waivers, denials, refused calls and inventory changes (section 5, "Audit log"; the rows on it further down) | Tamper-evident, not tamper-proof; findings and scans themselves are ordinary rows the API can change. |
 | Image swapped between scan and publish | Built once as an OCI tarball; its manifest digest is recomputed and compared in every job; pushed with `--preserve-digests` and re-hashed from the registry before signing; signed by digest, never by tag | The sign job trusts the artifact store for availability, not integrity. |
 | Unscanned or rejected image published | Nothing is pushed before the gate passes; sign needs gate; at deploy time, policy-controller admits only digests signed by ci.yml on main | A person with write access can still push to the registry by hand, but the cluster will not run it. |
 | Malicious or hijacked GitHub Action | Every action pinned to a commit SHA; Dependabot updates with a 7-day cooldown; actionlint and zizmor | A pinned action can still be malicious at that SHA; review updates. |
