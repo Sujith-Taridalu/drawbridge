@@ -5,6 +5,7 @@
     drawbridge enrich
     drawbridge findings --min-risk 80
     drawbridge summary
+    drawbridge inventory [--state unscanned|stale|current]
     drawbridge gate
     drawbridge verdict sha256:...
     drawbridge waivers-load [--commit SHA] policy/waivers.json
@@ -410,6 +411,39 @@ def cmd_audit_events(args: argparse.Namespace) -> int:
     return 0
 
 
+def _age(when: str | None, now: datetime) -> str:
+    if not when:
+        return "never"
+    days = (now - datetime.fromisoformat(when)).total_seconds() / 86400
+    return "today" if days < 1 else f"{math.floor(days)}d ago"
+
+
+def cmd_inventory(args: argparse.Namespace) -> int:
+    page = _client(args).inventory_page(limit=args.limit, state=args.state)
+    if args.json:
+        json.dump(page, sys.stdout, indent=2)
+        print()
+        return 0
+    now = datetime.now(timezone.utc)
+    rows = [("STATE", "SCANNED", "PODS", "NAMESPACES", "DIGEST", "REPOSITORY")]
+    for img in page["images"]:
+        namespaces = ",".join(img["namespaces"])
+        if img["namespace_count"] > len(img["namespaces"]):
+            namespaces += f" +{img['namespace_count'] - len(img['namespaces'])}"
+        rows.append((
+            img["state"],
+            _age(img.get("scanned_at"), now),
+            str(img["pods"]),
+            _truncate(namespaces, 30),
+            img["digest"][:19],
+            _truncate(img["repositories"][0] if img["repositories"] else "-", 48),
+        ))
+    _print_table(rows)
+    print(f"\n{len(page['images'])} of {page['total']} running digests; unscanned and stale ones need a scan "
+          f"(scripts/import-image.sh REPOSITORY@DIGEST)")
+    return 0
+
+
 def cmd_summary(args: argparse.Namespace) -> int:
     s = _client(args).summary(stale="include" if args.include_stale else None)
     if args.json:
@@ -424,8 +458,14 @@ def cmd_summary(args: argparse.Namespace) -> int:
     print(f"affected assets: {s['affected_assets']}")
     print(f"resolved:        {s['resolved']}")
     if s.get("stale_image_assets"):
-        print(f"stale images:    {s['stale_image_assets']} not scanned within the scan age, left out above "
+        print(f"stale images:    {s['stale_image_assets']} not scanned within the scan age and not running, left out above "
               f"(drawbridge findings --include-stale)")
+    if "running_images" in s and not args.include_stale:
+        if s.get("inventory_reported_at") is None:
+            print("running images:  unknown: no inventory of running digests has been reported")
+        else:
+            print(f"running images:  {s['running_images']}, of which {s['running_unscanned']} never scanned and "
+                  f"{s['running_stale']} not within the scan age (drawbridge inventory)")
     return 0
 
 
@@ -493,6 +533,12 @@ def build_parser() -> argparse.ArgumentParser:
     findings.add_argument("--limit", type=int, default=25)
     findings.add_argument("--json", action="store_true")
     findings.set_defaults(func=cmd_findings)
+
+    inventory = sub.add_parser("inventory", help="list the image digests the cluster runs, the ones to rescan first")
+    inventory.add_argument("--state", choices=["unscanned", "stale", "current"])
+    inventory.add_argument("--limit", type=int, default=50)
+    inventory.add_argument("--json", action="store_true")
+    inventory.set_defaults(func=cmd_inventory)
 
     summary = sub.add_parser("summary", help="show headline counts")
     summary.add_argument("--include-stale", action="store_true",
