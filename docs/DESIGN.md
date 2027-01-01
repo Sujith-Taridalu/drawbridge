@@ -1539,6 +1539,62 @@ point-in-time recovery, or CloudNativePG with a synchronous replica and
 WAL archiving. Either way, the RTO and RPO become numbers someone
 chose.
 
+### Open: a missing would_deny event in one end-to-end run
+
+Unexplained, and recorded so the next occurrence can be read. On
+2026-12-31 one clean `make e2e-kind` run of this branch failed at "a pod
+admitted in audit mode is recorded as would_deny": the API's audit log
+had no `admission.would_deny` event at all (its kinds were 3
+`waivers.file_synced`, 8 `admission.denied`, 5 `scan.ingested`, 2
+`enrichment.applied`, 20 `authz.denied`), so it was not an event under
+another subject or with the wrong `dry_run`. Earlier in that run the pod
+had been admitted with the audit-mode warning. The cluster was deleted
+before anything else was read.
+
+**What is ruled out.** The verdict cache: switching modes replaces the
+webhook pods, so the pod that decided `breakglass` started with an
+empty cache, and in every run since it was decided with `cached: 0`.
+The gate's request budget (500 a second, 1,000 burst) against a test
+that sends a few a second. An API rollout or eviction in progress: the
+only ones are in the failure and replicas sections, which run after the
+break-glass step.
+
+**What is left.** Either the webhook's verdict call failed, and audit
+mode admitted the pod with a "could not decide" warning (the check then
+looked only for the warning's prefix), or the API answered but its side
+write failed: it waits at most 100 ms for the chain lock ("Audit log")
+and sends the answer anyway, counting and logging the failure. The first
+is the gate working as designed on a flaky call. The second is the
+accepted gap in the chain, but it would still need a cause: nothing
+else in the test writes to the log during that step.
+
+**Attempts to reproduce.** Three full runs passed right after the
+failure; then seven more in a row (79 minutes, each 79 of 79), with
+every pod's logs saved every 5 s so that replaced pods kept theirs. None
+of the seven had an ERROR line from any API pod, or a "could not decide"
+other than the one the failure section causes on purpose.
+
+**What the next occurrence will show.** The break-glass check now
+requires the KEV reason, so a failed verdict call fails there, and
+`fail()` prints the webhooks' "could not decide" lines. A new check
+right after it looks for the event while the API and webhook pods that
+decided the pod are still running. Before, the pods were replaced by the
+time the audit-log section looked, taking their logs with them. If the
+write failed, `fail()` prints the API's "audit write failed" line with
+its error. The Kubernetes audit log, which outlives the pods, has the
+admission's `gate.drawbridge.dev/` annotations either way.
+
+**Seen while looking, not changed.** The API's readiness probe runs
+`drawbridge-api healthcheck`, which calls `/healthz`: the process and its
+SVID, not the database. A replica that lost its own database connection
+(a database certificate that failed to reload, say) would stay in the
+Service and answer verdicts with 500 while the other could answer. A
+probe on `/readyz` would take it out, but would also take both out
+together when the one Postgres is down, leaving the webhook connection
+errors instead of 500s; either way the pod is decided as "could not
+decide" or from the cache. It played no part here: no database event
+comes before the break-glass step, and no API pod logged an error.
+
 ### Accepted risks
 
 Findings the owner has reviewed and accepted rather than fixed. Each has

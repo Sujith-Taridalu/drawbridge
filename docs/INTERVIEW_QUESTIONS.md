@@ -350,3 +350,22 @@ verdict load and what Postgres as one instance costs.
 5. With two API replicas and a disruption budget, what is still a single
    point of failure, what did a restart of it cost on kind, and what would
    you do about it in production?
+
+## Task: phase 5, reproducing a missing would_deny event
+
+Seven more end-to-end runs did not reproduce one run's missing audit
+event; the test now looks for it while the pods that decided it still run,
+and DESIGN.md records it as open, with what is known.
+
+1. The failed run's audit log had no `admission.would_deny` event of any
+   subject. What does that rule out, and what two causes are left?
+2. Why can the verdict cache not explain it, given what `gate-mode.sh`
+   does when the mode changes?
+3. Why would the old diagnostics in `fail()` have shown nothing useful
+   for this failure, and what did moving the check earlier change?
+4. The API's readiness probe calls `/healthz`, not `/readyz`. Which
+   replica failures does that leave in the Service, and why might a
+   database-aware probe not help when both replicas share one Postgres?
+5. After seven passing runs, what would you tell a reviewer about this
+   failure, and what evidence would make you call it a flake of the test
+   rather than a bug in the product?
