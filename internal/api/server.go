@@ -25,7 +25,7 @@ type Store interface {
 	ListFindings(ctx context.Context, f store.Filter) ([]store.StoredFinding, int, error)
 	GetFinding(ctx context.Context, id int64) (store.StoredFinding, error)
 	ApplyEnrichment(ctx context.Context, items []store.Enrichment, at time.Time, by store.Actor) (int, error)
-	Summary(ctx context.Context, now time.Time, currentSince *time.Time) (store.Summary, error)
+	Summary(ctx context.Context, now time.Time, cur *store.Current) (store.Summary, error)
 	GetScan(ctx context.Context, id int64) (store.ScanSummary, error)
 
 	OpenFindings(ctx context.Context) ([]policy.Finding, error)
@@ -41,6 +41,10 @@ type Store interface {
 	AppendAudit(ctx context.Context, ev store.Event) error
 	AuditEvents(ctx context.Context, after int64, limit int) ([]store.AuditEvent, error)
 	AuditHead(ctx context.Context) (store.AuditHead, error)
+
+	// The inventory of running digests.
+	ReplaceInventory(ctx context.Context, reporter string, rep store.InventoryReport, by store.Actor, now time.Time) (store.InventoryChange, error)
+	Inventory(ctx context.Context, cur store.Current, state string, limit, offset int) ([]store.InventoryEntry, int, error)
 }
 
 // Config holds everything the server needs besides the store.

@@ -24,7 +24,7 @@ type budget struct {
 // limit refuses the webhook is a pod denied as "could not decide", so it
 // sits above anything measured. The others are far above what their
 // callers do (CI uploads a few reports a run; Prometheus scrapes every
-// 15 s) and far below what would crowd out the gate.
+// 15 s; the inventory reporter sends one report every 30 s) and far below what would crowd out the gate.
 var roleBudgets = map[Role]budget{
 	RoleGate:         {rate: 500, burst: 1000},
 	RoleReader:       {rate: 20, burst: 40},
@@ -34,6 +34,7 @@ var roleBudgets = map[Role]budget{
 	RoleWaiverLoader: {rate: 2, burst: 10},
 	RoleWaiverAdmin:  {rate: 2, burst: 10},
 	RoleMetrics:      {rate: 2, burst: 10},
+	RoleInventory:    {rate: 1, burst: 10},
 }
 
 // strangers is the one bucket shared by every identity that is not in

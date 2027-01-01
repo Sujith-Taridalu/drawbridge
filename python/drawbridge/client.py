@@ -259,6 +259,9 @@ class Client:
         )
         return result["updated"]
 
+    def inventory_page(self, *, limit: int = 50, offset: int = 0, state: str | None = None) -> dict:
+        return self._request("GET", "/v1/inventory", params={"state": state, "limit": limit, "offset": offset})
+
     def summary(self, *, stale: str | None = None) -> dict:
         return self._request("GET", "/v1/summary", params={"stale": stale})
 

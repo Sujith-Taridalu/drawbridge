@@ -83,10 +83,11 @@ type Filter struct {
 	MinRisk    *float64
 	Limit      int
 	Offset     int
-	// CurrentSince, when set, hides findings on image digests whose latest
-	// scan is older than this. Nothing rescans a release that no longer
-	// runs, so without it every old release's findings stay open forever.
-	CurrentSince *time.Time
+	// Current, when set, hides findings on image digests that are neither
+	// scanned since Current.ScannedSince nor running. Nothing rescans a
+	// release that no longer runs, so without it every old release's
+	// findings stay open forever.
+	Current *Current
 }
 
 // Enrichment is the threat context the prioritizer attaches to one finding.
@@ -134,9 +135,18 @@ type Summary struct {
 	Overdue        int            `json:"overdue"`
 	Unenriched     int            `json:"unenriched"`
 	AffectedAssets int            `json:"affected_assets"`
-	// Image digests not scanned since the cut-off, whose findings the other
-	// counts leave out. Reported so they are never silently invisible.
+	// Image digests not scanned since the cut-off and not running, whose
+	// findings the other counts leave out. Reported so they are never
+	// silently invisible.
 	StaleImageAssets int `json:"stale_image_assets"`
+	// From the inventory of running digests: how many run, how many of
+	// those were never scanned or not since the cut-off (their findings
+	// are counted above, but they need a rescan), and when the latest
+	// inventory arrived (null if none ever did).
+	RunningImages       int        `json:"running_images"`
+	RunningUnscanned    int        `json:"running_unscanned"`
+	RunningStale        int        `json:"running_stale"`
+	InventoryReportedAt *time.Time `json:"inventory_reported_at"`
 }
 
 // WaiverInput is a waiver as a caller asks for it.

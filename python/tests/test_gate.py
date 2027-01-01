@@ -227,3 +227,32 @@ def test_findings_and_summary_can_include_stale_images(api):
     assert "stale=include" in _API.requests[-1][1]
     assert run(api, "summary", "--include-stale") == 0
     assert "stale=include" in _API.requests[-1][1]
+
+
+def test_inventory_lists_what_to_rescan(api, capsys):
+    image = {"digest": DIGEST, "repositories": ["ghcr.io/acme/web"], "namespaces": ["shop", "bank"],
+             "namespace_count": 5, "pods": 7, "reporter": "spiffe://drawbridge.internal/ns/drawbridge-system/sa/drawbridge-inventory",
+             "first_seen": "2026-12-01T09:00:00Z", "reported_at": "2026-12-29T12:00:00Z", "scanned_at": None,
+             "state": "unscanned"}
+    _API.responses[("GET", "/v1/inventory")] = (200, {"images": [image], "total": 1, "limit": 50, "offset": 0,
+                                                      "fresh_for_seconds": 600})
+    assert run(api, "inventory", "--state", "unscanned") == 0
+    assert "state=unscanned" in _API.requests[-1][1]
+    out = capsys.readouterr().out
+    assert "unscanned" in out and "never" in out and DIGEST[:19] in out and "shop,bank +3" in out
+    assert "ghcr.io/acme/web" in out and "1 of 1 running digests" in out
+    assert run(api, "inventory", "--json") == 0
+    assert json.loads(capsys.readouterr().out)["images"][0]["digest"] == DIGEST
+
+
+def test_summary_says_what_runs_and_whether_it_is_known(api, capsys):
+    base = {"open": 0, "open_by_severity": {}, "open_kev": 0, "overdue": 0, "unenriched": 0,
+            "affected_assets": 0, "resolved": 0, "stale_image_assets": 0}
+    _API.responses[("GET", "/v1/summary")] = (200, {**base, "running_images": 4, "running_unscanned": 1,
+                                                    "running_stale": 2, "inventory_reported_at": "2026-12-29T12:00:00Z"})
+    assert run(api, "summary") == 0
+    assert "running images:  4, of which 1 never scanned and 2 not within the scan age" in capsys.readouterr().out
+    _API.responses[("GET", "/v1/summary")] = (200, {**base, "running_images": 0, "running_unscanned": 0,
+                                                    "running_stale": 0, "inventory_reported_at": None})
+    assert run(api, "summary") == 0
+    assert "no inventory of running digests has been reported" in capsys.readouterr().out

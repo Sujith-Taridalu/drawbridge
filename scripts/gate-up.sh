@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Starts the deploy gate on a local kind cluster: SPIRE in spire-mgmt,
-# Drawbridge (Postgres, API, webhook) in drawbridge-system, sigstore
+# Drawbridge (Postgres, API, webhook, inventory reporter) in drawbridge-system, sigstore
 # policy-controller in cosign-system, the webhook configuration, the
 # signature policy, the namespace-label policy, and the reviewed waivers
 # from policy/waivers.json.
@@ -71,7 +71,18 @@ k create namespace drawbridge-system --dry-run=client -o yaml | k apply -f - >/d
 # The two roles, made by initdb when the data directory is new.
 k -n drawbridge-system create configmap drawbridge-db-init --from-file=roles.sql=internal/store/roles.sql \
   --dry-run=client -o yaml | k apply -f - >/dev/null
-sed "s|DRAWBRIDGE_IMAGE|$image|g" deploy/kind/drawbridge.yaml | k apply -f - >/dev/null
+# The inventory reporter's NetworkPolicy names the Kubernetes API by the
+# address behind the kubernetes Service, checked before it goes into YAML.
+# Run this again if it changes (a recreated control-plane container).
+read -r kube_endpoint_ip kube_endpoint_port <<<"$(k -n default get endpointslices -l kubernetes.io/service-name=kubernetes \
+  -o jsonpath='{.items[0].endpoints[0].addresses[0]} {.items[0].ports[0].port}')"
+ipv4='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+if ! [[ $kube_endpoint_ip =~ $ipv4 && $kube_endpoint_port =~ ^[0-9]{1,5}$ ]]; then
+  echo "gate-up: cannot tell the Kubernetes API's address ($kube_endpoint_ip:$kube_endpoint_port)" >&2
+  exit 1
+fi
+sed -e "s|DRAWBRIDGE_IMAGE|$image|g" -e "s|KUBE_API_ENDPOINT_IP|$kube_endpoint_ip|" -e "s|KUBE_API_ENDPOINT_PORT|$kube_endpoint_port|" \
+  deploy/kind/drawbridge.yaml | k apply -f - >/dev/null
 
 umask 077
 # The API token of earlier versions: nothing reads it any more.
@@ -116,6 +127,7 @@ k -n drawbridge-system logs job/drawbridge-migrate -c migrate | tail -1
 
 k -n drawbridge-system rollout status deployment/drawbridge-api --timeout=180s
 k -n drawbridge-system rollout status deployment/drawbridge-webhook --timeout=180s
+k -n drawbridge-system rollout status deployment/drawbridge-inventory --timeout=180s
 
 step "webhook configuration"
 # Applied only once the webhook answers: with failurePolicy Fail, an

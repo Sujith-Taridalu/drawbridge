@@ -587,7 +587,8 @@ digest. Scans are keyed by digest too: phase 3 names an image asset
 for vulnerabilities and secrets (a scan that did not look cannot vouch),
 and scores within the scan age, because a score carries KEV status and an
 old one misses a CVE added to KEV since. The scan age is 7 days:
-`scripts/rescan.sh` rescans what is running.
+`scripts/rescan.sh` rescans what is running, and `drawbridge inventory`
+lists the running digests that need it.
 
 **Old releases leave the default view.** With digest-keyed assets, every
 release's findings stay open forever: `findings` would list each CVE once
@@ -600,15 +601,13 @@ release's findings when a newer one is scanned. Nothing was fixed, and the
 older release may still be running. *Rejected:* keying images by
 repository, which has the same flaw.
 
-**The current-image blind spot.** "Current" means recently scanned, not
-running. An image that is still running but has not been rescanned drops
-out of the default view while its pods keep running, which is the opposite
-of what an operator needs. Today two things cover it: `scripts/rescan.sh`
-rescans every digest that pods are running, and the summary's
-`stale_image_assets` count says how many digests have fallen out of view.
-What would close it is Drawbridge knowing which digests are running (an
-inventory fed by the cluster), so "current" could mean running. It is in
-the threat model.
+**The current-image blind spot.** "Current" meant recently scanned, not
+running. An image that is still running but has not been rescanned
+dropped out of view while its pods kept running, which is the opposite
+of what an operator needs. Since phase 5 Drawbridge knows which digests
+run, and "current" means scanned within the scan age or running (section
+5, "Inventory of running digests"). `scripts/rescan.sh` still rescans what
+runs, and `drawbridge inventory` says which running digests need it.
 
 **Failure: closed, with a way around.** `failurePolicy: Fail` and a
 5-second timeout; the webhook gives the API 3 seconds, so the deployer
@@ -1539,6 +1538,105 @@ point-in-time recovery, or CloudNativePG with a synchronous replica and
 WAL archiving. Either way, the RTO and RPO become numbers someone
 chose.
 
+### Inventory of running digests (phase 5)
+
+**The problem it closes.** Listings and the summary show an image's
+findings only while its digest was scanned within the scan age. An image
+that keeps running but is not rescanned dropped out of view while its pods
+ran: the current-image blind spot (section 5, "The deploy gate"). Now
+Drawbridge knows what runs. A reporter in the cluster,
+`drawbridge-inventory`, lists the pods every 30 seconds and sends the
+digests to `PUT /v1/inventory`. "Current" now means scanned within the
+scan age *or* running in an inventory reported within the last 10 minutes.
+`drawbridge inventory` lists what runs with its state (never scanned, not
+scanned within the scan age, current), the ones to rescan first; the
+summary counts them.
+
+**The gate does not read it.** A verdict still needs a fresh scan of every
+digest; the inventory only decides what the listings and the summary
+show. So a reporter that lies, or stops, cannot admit or deny a pod. That
+is what lets the reporter be a low-trust component with broad read
+access.
+
+**Lists, with the standard library.** The reporter calls the Kubernetes
+REST API itself: `GET /api/v1/pods` with `limit` and `continue`, 250 pods
+a page, leaving out pods that have finished (`status.phase!=Succeeded,status.phase!=Failed`).
+It trusts only the cluster's CA (the `kube-root-ca.crt` ConfigMap), needs
+TLS 1.3, follows no redirects (the token must not go anywhere else), and
+reads its token from a projected volume of ten-minute tokens on every
+request. Pages, pods, and bytes per page are bounded. *Rejected:* the
+client-go library, which would add dozens of modules for one paged GET;
+the cost is about 200 lines of our own, tested against a fake API server.
+*Rejected:* a watch. It is cheaper at scale, but it needs resync and
+reconnect logic, and a missed event leaves the inventory wrong until the
+next full list anyway. A list every 30 seconds is simple, and its cost is
+in section 7.
+
+**Whole or nothing.** The pages of one listing come from one snapshot, and
+an expired snapshot (410 Gone) fails the round. Any failure, whether a
+page, a bound, or a bad namespace, means nothing is sent, so the API keeps
+the last complete list until it goes stale. *Rejected:* sending what was
+read. A partial list would drop the digests of pods that are still
+running, the same reasoning as refusing partial scan reports.
+
+**Snapshots keyed by identity.** Each report replaces the reporter's
+previous one in one transaction: the report row first, whose lock
+serializes two reports from one reporter, then the digests. The reporter
+is the caller's SPIFFE ID, so another cluster's reporter, with its own ID,
+keeps its own rows and cannot overwrite these. *Rejected:* deltas, which
+drift after one lost message. *Rejected:* a cluster name in the request
+body, which any caller with the role could set to another cluster's.
+
+**Digests from the spec, not the runtime.** An image counts as running
+when a pod that has not finished names it by digest in its spec (init,
+regular and ephemeral containers). That is the reference the gate judged.
+*Rejected:* `status.containerStatuses[].imageID`. On kind it often names
+something else: for images loaded into the node it was
+`docker.io/library/import-2027-01-01@sha256:…` or a bare config ID
+(`sha256:…`), which no scan is keyed by. Tag-only references are counted
+(`unpinned`) and not listed, since they name no digest; the gate refuses
+them outside its exempt namespaces.
+
+**Bounded, and checked twice.** At most 5,000 digests, 4 repositories and
+8 namespaces each (with the true namespace count), and 10 MB per request.
+The reporter refuses to send more, and the API refuses to store more, with
+the same constants, checked by a contract test. The largest report
+allowed is 8.6 MB, so it fits the body limit. A repository name must be
+printable, have no `@`, and be at most 255 bytes. The reporter drops a
+name that fails this and keeps the digest. Pod specs are untrusted input
+just as scanner output is: only digests, repositories, namespaces and
+counts leave the reporter, never environment values, and it logs counts
+only.
+
+**Audited when it changes.** An `inventory.changed` event records digests
+added and removed (at most 20 named each way; the counts are always
+complete), with the reporter as actor. A report that changes nothing
+writes no event. *Rejected:* an event per report: 2,880 a day per cluster
+saying "nothing changed".
+
+**Stale is loud, not silent.** The API exports the time of the last
+report it accepted, `drawbridge_inventory_reported_timestamp_seconds`.
+`DrawbridgeInventoryStale` opens a ticket when no replica has had one for
+10 minutes, or none ever has. After that, running images fall back to
+"scanned within the scan age", which is where this started; the gate is
+unaffected.
+
+**Least privilege.** The reporter has its own service account, with no
+automounted token; a ClusterRole that may list pods and do nothing else
+(the end-to-end test checks it cannot get, watch or exec into pods, or
+read secrets); a SPIFFE ID whose only role, `inventory`, may call only
+`PUT /v1/inventory`, with a budget of 1 request a second; and a
+NetworkPolicy to the API and to the Kubernetes API server and nowhere
+else. Measured on kind: the policy sees the connection after the
+`kubernetes` Service's address has been translated, so a rule for the
+Service address alone let nothing through. `scripts/gate-up.sh` therefore
+writes in the API server's own address and port from the Service's
+EndpointSlice. Listing pods is still a lot of access: a pod list carries
+full specs, including environment values. *Rejected:* a metadata-only
+list (`PartialObjectMetadataList`), which leaves out the images.
+*Rejected:* an agent on each node asking the container runtime, which
+needs host access, a far larger privilege.
+
 ### Open: a missing would_deny event in one end-to-end run
 
 Unexplained, and recorded so the next occurrence can be read. On
@@ -1684,7 +1782,10 @@ webhooks and the API behind them on the other.
 | A pod impersonates the webhook or API on the network | NetworkPolicies select pods by label; mutual TLS decides who the peer is | A pod labelled as the webhook gets through the NetworkPolicy, and then fails the handshake (the e2e test shows both). |
 | Running pods not re-evaluated | Admission judges each pod once; audit-mode admissions are marked would-deny in the audit log | A pod admitted before its image gained a KEV finding keeps running. A periodic report of running pods against current verdicts would close it. |
 | Admission during a mode switch | Webhook pods pause 5 s before stopping, so the API server never calls one that is gone; `gate-mode.sh` returns only when the old pods are deleted, so the printed mode is the mode served | Found while writing the demo: without both, a request right after a switch timed out, and in audit mode (failurePolicy Ignore) it was admitted with no warning and no would-deny record. |
-| Running image drops out of view (the current-image blind spot) | Listings default to digests scanned within the scan age; `scripts/rescan.sh` rescans what is running; the summary counts `stale_image_assets` | An image running but not rescanned disappears from the default view while its pods run. Closes when Drawbridge knows which digests are running. |
+| Running image drops out of view (the current-image blind spot) | The inventory reporter lists running digests every 30 seconds; a digest running in an inventory reported within 10 minutes stays in the default view whatever its scan age; `drawbridge inventory` lists running digests never or not recently scanned; a stale inventory opens a ticket | While the inventory is stale (reporter down, or over its bounds), running images fall back to "scanned within the scan age". Pods naming images by tag alone are counted, not listed. |
+| The inventory reporter is compromised | It can only list pods and call `PUT /v1/inventory`; the gate never reads the inventory, so it cannot admit or deny a pod; its rows are keyed by its SPIFFE ID, so it cannot replace another reporter's; changes are audited with it as actor | It can read every pod spec, environment values included, and it can lie about what runs: hide a running digest from the listings, or keep a gone one in view. |
+| A pod creator floods the inventory with digests | 5,000 digests per report at most, checked by the reporter and the API; past that the reporter sends nothing, the last complete report stands until it goes stale, and the stale alert fires | A cluster with more distinct digests than that has no inventory at all until the bound is raised. |
+| A pod copies the reporter's label to pass its NetworkPolicy | The label buys a path to the Kubernetes API, not access: without the reporter's service account token it is whatever its own account may do, and without its SVID the Drawbridge API refuses it at the handshake (the same test as the webhook's label) | |
 | Metrics read by anyone on the network | `GET /metrics` needs the `metrics` role, held only by the scraper; the webhook's metrics port speaks mutual TLS with an allowlist, and network policies open it only to Prometheus in `monitoring` | Metrics show traffic and denial rates, not findings, images or callers. |
 | Series explosion through metrics labels | Label values come from code (route patterns, status codes, fixed words), never from requests; at most 500 series per metric, the rest under `overflow` | |
 | Impostor feeds the scraper false metrics | Prometheus checks the server's chain against the SPIRE bundle and its DNS name | It cannot check a SPIFFE ID, so a workload SPIRE registers with the API's or the webhook's DNS name can pose as either to the scraper and hide an alert. Registrations need cluster-admin. |
@@ -1776,6 +1877,14 @@ webhooks and the API behind them on the other.
 
    The first protects the API, the second makes the work smaller; they
    can be combined, the second first.
+
+8. **The inventory's pod list.** Every 30 seconds the reporter lists
+   every pod with its full spec, 250 to a page. At 50,000 pods that is
+   200 requests and hundreds of megabytes every round for the API server,
+   most of it fields the reporter throws away, and the round is refused
+   past 50,000 pods or 5,000 digests. Fix: a watch with a periodic full
+   list, or a longer interval (up to 5 minutes is allowed), and one
+   reporter per cluster sending to the API rather than more often.
 
 Items 1 to 3 and 7 are measured (docs/LOADTEST.md, with the machine and
 method); the others are still predictions.

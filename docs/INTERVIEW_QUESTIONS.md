@@ -369,3 +369,21 @@ and DESIGN.md records it as open, with what is known.
 5. After seven passing runs, what would you tell a reviewer about this
    failure, and what evidence would make you call it a flake of the test
    rather than a bug in the product?
+
+## Task: phase 5, an inventory of running digests
+
+A reporter in the cluster lists pods through the Kubernetes API every 30
+seconds and sends their digests to the API, so a running image stays in
+the default view whatever its scan age; the gate does not read it.
+
+1. Why can the inventory decide what the listings show but not what the
+   deploy gate admits, and what would change in the threat model if the
+   gate read it?
+2. Why a full list every 30 seconds rather than a watch, and at what
+   cluster size would you change that?
+3. Why are partial listings never sent, and how does that mirror the
+   refusal of partial scan reports?
+4. What does the reporter's RBAC allow, what does a pod list still expose,
+   and how would you reduce that exposure further?
+5. How do you know the inventory is stale, what does the API do then, and
+   why is it a ticket rather than a page?

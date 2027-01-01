@@ -661,6 +661,10 @@ if out=$(k -n drawbridge-system exec netprobe -c nc -- nc -z -w 3 drawbridge-db 
 fi
 ok "a pod that is not the API cannot reach Postgres"
 if out=$(k -n drawbridge-system exec netprobe -c probe -- \
+  curl -sS -k --connect-timeout 3 -m 5 -o /dev/null https://kubernetes.default.svc/version 2>&1); then rc=0; else rc=$?; fi
+[[ $rc -eq 28 ]] || fail "a pod that is not the inventory reporter reached the Kubernetes API (curl exit $rc)" "$out"
+ok "a pod that is not the inventory reporter cannot reach the Kubernetes API"
+if out=$(k -n drawbridge-system exec netprobe -c probe -- \
   curl -sS -k --connect-timeout 3 -m 5 https://drawbridge-webhook-metrics:9443/metrics 2>&1); then rc=0; else rc=$?; fi
 [[ $rc -eq 28 ]] || fail "a pod outside the monitoring namespace reached the webhook's metrics port (curl exit $rc)" "$out"
 ok "a pod outside the monitoring namespace cannot reach the webhook's metrics port"
@@ -703,6 +707,20 @@ spec:
 EOF
 no_identity() { out=$(k -n drawbridge-system logs impostor -c spiffe-helper 2>&1); grep -qi "no identity issued" <<<"$out"; }
 check "a pod with the webhook's label but another service account gets no identity from SPIRE" no_identity
+# The reporter's policy lets it reach the Kubernetes API and nothing else
+# outside the namespace. The same probe, labelled as the reporter:
+k -n drawbridge-system label pod netprobe app=drawbridge-inventory --overwrite >/dev/null
+reach() { # URL: rc is curl's exit code; 28 means the policy dropped it
+  if out=$(k -n drawbridge-system exec netprobe -c probe -- curl -sS -k --connect-timeout 3 -m 5 -o /dev/null "$1" 2>&1); then rc=0; else rc=$?; fi
+}
+kube_api() { reach https://kubernetes.default.svc/version; [[ $rc -eq 0 ]]; }
+check "labelled as the inventory reporter it reaches the Kubernetes API" kube_api
+reach https://1.1.1.1/
+[[ $rc -eq 28 ]] || fail "labelled as the inventory reporter it reached the internet (curl exit $rc)" "$out"
+if out=$(k -n drawbridge-system exec netprobe -c nc -- nc -z -w 3 drawbridge-db 5432 2>&1); then
+  fail "labelled as the inventory reporter it reached Postgres" "$out"
+fi
+ok "but not the internet, or Postgres"
 # Both probes carry the webhook's label, so they are in its Service: the
 # kube-apiserver would send them admissions, which they refuse.
 k -n drawbridge-system delete pod netprobe impostor --wait=true >/dev/null
@@ -736,6 +754,60 @@ flooder_events=$(api audit events --kind authz.denied | grep -c "operator/floode
   fail "the audit log has $flooder_events refusals of the flooder, want ${by_role:-0}" "$codes"
 ok "only the requests within the budget reached the role check and the audit log ($flooder_events)"
 
+section "inventory"
+INVENTORY_ID=spiffe://$TD/ns/drawbridge-system/sa/drawbridge-inventory
+# The reporter's service account may list pods, in every namespace, and
+# do nothing else.
+inventory_sa=system:serviceaccount:drawbridge-system:drawbridge-inventory
+[[ "$(k auth can-i list pods -A --as "$inventory_sa" || true)" == yes ]] || fail "the reporter cannot list pods" ""
+for action in "get pods" "watch pods" "list secrets" "get secrets" "create pods" "delete pods" "create pods/exec" "list configmaps"; do
+  # shellcheck disable=SC2086 # a verb and a resource, two words
+  [[ "$(k auth can-i $action -A --as "$inventory_sa" 2>/dev/null || true)" == no ]] || fail "the reporter may $action" ""
+done
+ok "the reporter's service account may list pods, and none of the other actions checked"
+scripts/mint-svid.sh "$INVENTORY_ID" "$work/as-inventory" 10m
+once "the reporter's identity can read nothing from the API" refused "403" as "$work/as-inventory" summary
+
+# in_inventory DIGEST NAMESPACE: the API lists DIGEST as running in
+# NAMESPACE, as the reporter said. not_in_inventory DIGEST: it does not.
+in_inventory() {
+  out=$(api inventory --limit 500 --json) && python3 -c '
+import json, sys
+digest, namespace, reporter = sys.argv[1:]
+sys.exit(0 if any(i["digest"] == digest and namespace in i["namespaces"] and i["reporter"] == reporter
+                  for i in json.load(sys.stdin)["images"]) else 1)' "$1" "$2" "$INVENTORY_ID" <<<"$out"
+}
+not_in_inventory() { out=$(api inventory --limit 500 --json) && ! grep -qF "$1" <<<"$out"; }
+check "the inventory lists the digest the break-glass pod runs, in its namespace, from the reporter" \
+  in_inventory "$OLDER" e2e
+
+# The blind spot it closes. Every scan of that digest is made eight days
+# old, past the seven-day scan age, as if nobody had rescanned it.
+dbsql "UPDATE scans SET received_at = received_at - interval '8 days'
+  WHERE id IN (SELECT scan_id FROM scan_assets WHERE digest = '$OLDER')" >/dev/null
+# findings_total N [ARGS]: the default listing of that release has N findings (or more than 0 for +).
+findings_total() {
+  local want=$1; shift
+  out=$(api findings --asset "$REPO@$OLDER" --json "$@") && python3 -c '
+import json, sys
+total, want = json.load(sys.stdin)["total"], sys.argv[1]
+sys.exit(0 if (total > 0 if want == "+" else total == int(want)) else 1)' "$want" <<<"$out"
+}
+once "while it runs, a release not scanned within the scan age keeps its findings in view" findings_total +
+stale_running() { out=$(api inventory --state stale --json) && grep -qF "$OLDER" <<<"$out"; }
+once "and the inventory lists it as stale: one to rescan" stale_running
+summary_counts() {
+  out=$(api summary --json) && python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+sys.exit(0 if s["running_stale"] >= 1 and s["inventory_reported_at"] else 1)' <<<"$out"
+}
+once "the summary counts it among running images not scanned within the scan age" summary_counts
+k -n e2e delete pod breakglass --wait=true >/dev/null
+check "once the pod is gone, the next report drops the digest" not_in_inventory "$OLDER"
+once "and the old release's findings leave the default view" findings_total 0
+once "they are still there with --include-stale" findings_total + --include-stale
+
 section "audit log"
 # Last, because it ends by tampering with the log. Everything above was
 # recorded as it happened; these checks find a few of those events.
@@ -752,6 +824,8 @@ check_event "a refused call is recorded with the caller and the route" \
 check_event "a scan upload is recorded with its uploader" \
   "e['kind'] == 'scan.ingested' and e['actor'] == 'spiffe://$TD/operator/kubernetes-admin' and d['findings'] > 0"
 check_event "loading the waiver file is recorded" "e['kind'] == 'waivers.file_synced' and d['entries'] > 0"
+check_event "a digest that stopped running is recorded, with the reporter as actor" \
+  "e['kind'] == 'inventory.changed' and e['actor'] == '$INVENTORY_ID' and '$OLDER' in d['removed_digests']"
 
 anchor="$work/audit-anchor.json"
 out=$(api audit verify --anchor "$anchor" 2>&1) || fail "the audit log does not verify" "$out"

@@ -65,16 +65,20 @@ type fakeStore struct {
 	err         error
 	panicOnList bool
 
-	summarySince *time.Time
-	open         []policy.Finding
-	evidence     map[string]policy.ImageEvidence
-	askedFor     []string
-	waivers      []policy.Waiver
-	created      *store.WaiverInput
-	synced       []store.WaiverInput
-	syncSource   store.WaiverFileSource
-	syncErr      error
-	by           store.Actor // who the last write was recorded against
+	summaryView *store.Current
+	inventory   *store.InventoryReport // the last report, as the store received it
+	reporter    string
+	invView     store.Current
+	invState    string
+	open        []policy.Finding
+	evidence    map[string]policy.ImageEvidence
+	askedFor    []string
+	waivers     []policy.Waiver
+	created     *store.WaiverInput
+	synced      []store.WaiverInput
+	syncSource  store.WaiverFileSource
+	syncErr     error
+	by          store.Actor // who the last write was recorded against
 
 	audited    []store.Event // events recorded beside an answer
 	auditErr   error
@@ -145,11 +149,11 @@ func (f *fakeStore) ApplyEnrichment(_ context.Context, items []store.Enrichment,
 	return len(items), f.err
 }
 
-func (f *fakeStore) Summary(ctx context.Context, _ time.Time, since *time.Time) (store.Summary, error) {
+func (f *fakeStore) Summary(ctx context.Context, _ time.Time, cur *store.Current) (store.Summary, error) {
 	if err := f.wait(ctx); err != nil {
 		return store.Summary{}, err
 	}
-	f.summarySince = since
+	f.summaryView = cur
 	return store.Summary{Open: 3}, f.err
 }
 
@@ -189,6 +193,16 @@ func (f *fakeStore) SyncWaiverFile(_ context.Context, in []store.WaiverInput, sr
 	f.synced = in
 	f.syncSource = src
 	return store.WaiverSync{Created: len(in)}, f.syncErr
+}
+
+func (f *fakeStore) ReplaceInventory(_ context.Context, reporter string, rep store.InventoryReport, by store.Actor, _ time.Time) (store.InventoryChange, error) {
+	f.reporter, f.inventory, f.by = reporter, &rep, by
+	return store.InventoryChange{Running: len(rep.Images), Added: len(rep.Images)}, f.err
+}
+
+func (f *fakeStore) Inventory(_ context.Context, cur store.Current, state string, _, _ int) ([]store.InventoryEntry, int, error) {
+	f.invView, f.invState = cur, state
+	return []store.InventoryEntry{}, 0, f.err
 }
 
 func (f *fakeStore) AppendAudit(_ context.Context, ev store.Event) error {
@@ -302,6 +316,8 @@ var wantAccess = map[string][]Role{
 	"GET /metrics":                 {RoleMetrics},
 	"GET /v1/audit":                {RoleAuditor},
 	"GET /v1/audit/head":           {RoleAuditor},
+	"PUT /v1/inventory":            {RoleInventory},
+	"GET /v1/inventory":            {RoleReader},
 }
 
 func TestRouteAccess(t *testing.T) {

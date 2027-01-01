@@ -27,9 +27,10 @@ const (
 	RoleWaiverAdmin  Role = "waiver-admin"  // ad-hoc waivers, which skip review
 	RoleMetrics      Role = "metrics"       // read /metrics, and nothing else (the scraper)
 	RoleAuditor      Role = "auditor"       // read the audit log, to verify it
+	RoleInventory    Role = "inventory"     // report which digests a cluster runs, and nothing else
 )
 
-var knownRoles = []Role{RoleReader, RoleUploader, RolePrioritizer, RoleGate, RoleWaiverLoader, RoleWaiverAdmin, RoleMetrics, RoleAuditor}
+var knownRoles = []Role{RoleReader, RoleUploader, RolePrioritizer, RoleGate, RoleWaiverLoader, RoleWaiverAdmin, RoleMetrics, RoleAuditor, RoleInventory}
 
 // Identities maps a SPIFFE ID to the roles it holds. An ID that is not
 // here holds none.
@@ -163,6 +164,12 @@ func (s *Server) routes() []route {
 		{pattern: "GET /v1/findings/{id}", roles: []Role{RoleReader}, handle: s.handleGetFinding},
 		{pattern: "POST /v1/enrichments", roles: []Role{RolePrioritizer}, handle: s.handleEnrich},
 		{pattern: "GET /v1/summary", roles: []Role{RoleReader}, handle: s.handleSummary},
+
+		// What the cluster runs. Only its reporter may say; the reporter,
+		// which can read every pod spec in the cluster, can read nothing
+		// here.
+		{pattern: "PUT /v1/inventory", roles: []Role{RoleInventory}, handle: s.handleReportInventory},
+		{pattern: "GET /v1/inventory", roles: []Role{RoleReader}, handle: s.handleInventory},
 
 		// The gate: verdicts for image digests (deploy) and for everything
 		// open (CI), and the waivers both honor. POST /v1/verdicts only

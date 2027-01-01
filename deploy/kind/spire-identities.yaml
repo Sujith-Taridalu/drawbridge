@@ -42,6 +42,21 @@ spec:
   dnsNameTemplates: ["drawbridge-webhook-metrics.drawbridge-system.svc"]
   ttl: SVID_TTL
 ---
+# The inventory reporter: a client of the API only, so no DNS name.
+apiVersion: spire.spiffe.io/v1alpha1
+kind: ClusterSPIFFEID
+metadata:
+  name: drawbridge-inventory
+spec:
+  className: spire-mgmt-spire
+  spiffeIDTemplate: "spiffe://{{ .TrustDomain }}/ns/{{ .PodMeta.Namespace }}/sa/{{ .PodSpec.ServiceAccountName }}"
+  namespaceSelector:
+    matchLabels: {kubernetes.io/metadata.name: drawbridge-system}
+  podSelector:
+    matchLabels: {app: drawbridge-inventory}
+  workloadSelectorTemplates: ["k8s:sa:drawbridge-inventory"]
+  ttl: SVID_TTL
+---
 # Postgres serves this SVID; the API checks the name with verify-full.
 apiVersion: spire.spiffe.io/v1alpha1
 kind: ClusterSPIFFEID

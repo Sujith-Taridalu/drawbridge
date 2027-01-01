@@ -23,6 +23,7 @@ That shapes how you work:
 ```
 cmd/drawbridge-api/     server binary: configuration, startup, shutdown
 cmd/drawbridge-webhook/ admission webhook binary
+cmd/drawbridge-inventory/ inventory reporter binary (lists running pods)
 internal/finding/       normalized finding model and fingerprint
 internal/parser/        one file per scanner format
 internal/store/         Postgres: migrations and all SQL
@@ -30,6 +31,7 @@ internal/api/           HTTP routes, middleware, validation
 internal/policy/        the gate's rules, shared by CI and the deploy gate
 internal/mtls/          SPIFFE identities from files: mutual TLS, reload, re-check
 internal/admission/     admission webhook logic (an API client)
+internal/inventory/     running digests from the Kubernetes API (an API client)
 internal/metrics/       Prometheus text exposition (standard library only)
 deploy/kind/            kind cluster, Drawbridge manifests, admission policies
 deploy/prometheus/      SLO alert rules, their promtool tests, a local config
@@ -96,12 +98,13 @@ make e2e-kind           # deploy gate end-to-end test on a throwaway cluster
 2. Pipeline: container image, CI with Trivy and SonarQube, SBOM, signing.
    **Done.**
 3. Deploy gate: Kubernetes admission webhook that blocks images that are
-   unsigned, unscanned or over policy. **Built on kind.** Next: multi-arch
-   release image, in-cluster rescans, Drawbridge knowing running digests.
+   unsigned, unscanned or over policy. **Built on kind**, and Drawbridge
+   knows the running digests. Next: multi-arch release image, in-cluster
+   rescans.
 4. Zero Trust: SPIFFE/SPIRE identities and mutual TLS; remove the token.
    **Done** (on kind). Next: GitHub OIDC for CI, scans attested by CI.
 5. Hardening: short-lived database credentials, hash-chained audit log,
-   metrics, rate limits, load test. **In progress:** metrics, SLOs, the
-   load test, database certificate sign-in, the audit log, limits, the
-   verdict cache and two API replicas done.
+   metrics, rate limits, load test. **Done:** metrics, SLOs, the load
+   test, database certificate sign-in, the audit log, limits, the verdict
+   cache, two API replicas and the inventory of running digests.
 6. Stretch: simulated attestation check before secrets are released.

@@ -667,6 +667,53 @@ add behaviour (the cache and the instrumented client are both
   did it take the gate down for on kind, and how much data would losing
   its node lose?
 
+### 27. The inventory of running digests: `internal/inventory/`
+
+Start with `kube.go`: `InCluster` and `NewKube` (what the client trusts,
+why it follows no redirect, why the token is read on every request), then
+`Pods`: the paging loop, the bounds, and what a 410 means. Then
+`collect.go`: `Collect` and `repository`, and which references are
+counted rather than listed. `client.go` sends the report;
+`report` in `cmd/drawbridge-inventory/main.go` runs `round` every interval,
+logging counts only, and `round` sends nothing when a listing fails. On the API side, `internal/api/inventory.go`
+(`handleReportInventory` and `handleInventory`), `currentView` in
+`handlers.go`, and in the store `ReplaceInventory` and `Inventory` in
+`internal/store/inventory.go`, `007_inventory.sql`, and the running-image
+clause of `currentImageCondition` in `gate.go`. In
+`deploy/kind/drawbridge.yaml`, the reporter's ServiceAccount,
+ClusterRole, NetworkPolicy and projected token volume, and how
+`scripts/gate-up.sh` fills in the API server's address. Tests:
+`internal/inventory/*_test.go`, `internal/api/inventory_test.go`,
+`inventory_contract_test.go`, `internal/store/inventory_test.go`,
+`TestAFailedListingSendsNothing`,
+`TestTheLoopReportsEveryIntervalAndLogsCountsOnly`, the `DrawbridgeInventoryStale` cases
+in `deploy/prometheus/rules_test.yml`, and the "inventory" section of
+`scripts/e2e-kind.sh`.
+
+Go ideas: `http.Client.CheckRedirect` and `http.ErrUseLastResponse`,
+`url.Values` for a query string, `io.LimitReader` around a body,
+`x509.CertPool` with one CA, a `for` loop driven by a continue token,
+`time.Ticker` with a context, `slices.Sorted(maps.Keys(m))` (iterators), `jsonb_to_recordset` in
+Postgres with `ON CONFLICT ... DO UPDATE`.
+
+- Why can a reporter that lies about what runs not get a pod admitted?
+  What can it do?
+- The reporter reads 40 pages and the 41st fails. What does the API hold
+  afterwards, and why is that better than sending 40 pages' worth?
+- Why is a report keyed by the caller's SPIFFE ID rather than by a cluster
+  name in the body?
+- Why does the reporter take digests from the pod spec rather than
+  `containerStatuses[].imageID`? What did kind show?
+- A NetworkPolicy rule for the `kubernetes` Service's address let nothing
+  through. Why, and what does `gate-up.sh` write in instead?
+- Why is the report row upserted before the digests are replaced? What
+  happens to two concurrent reports without that?
+- What may the reporter's service account do, and what does a pod list
+  still expose that a security reviewer would ask about?
+- The reporter stops. What changes in the listings, when, and who hears
+  about it?
+- Why is there no audit event for a report that changes nothing?
+
 ## System design practice
 
 Use the project as rehearsal. Take ten minutes each, out loud:

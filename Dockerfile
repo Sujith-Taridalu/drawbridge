@@ -18,7 +18,8 @@ COPY internal ./internal
 # CGO_ENABLED=0 gives a static binary that needs no libc in the final image.
 # -trimpath keeps the build machine's paths out of the binary.
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/drawbridge-api ./cmd/drawbridge-api && \
-    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/drawbridge-webhook ./cmd/drawbridge-webhook
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/drawbridge-webhook ./cmd/drawbridge-webhook && \
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/drawbridge-inventory ./cmd/drawbridge-inventory
 
 # --- final stage -----------------------------------------------------------
 # distroless/static: CA certificates, tzdata and /etc/passwd, nothing else.
@@ -26,13 +27,15 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/drawbridge-api ./c
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 
 LABEL org.opencontainers.image.source="https://github.com/Sujith-Taridalu/drawbridge" \
-      org.opencontainers.image.description="Drawbridge findings API and deploy gate webhook" \
+      org.opencontainers.image.description="Drawbridge findings API, deploy gate webhook and inventory reporter" \
       org.opencontainers.image.licenses="NOASSERTION"
 
-# Both binaries ship in one image: one build, one scan, one signature. The
-# image runs the API; the webhook's Deployment names /drawbridge-webhook.
+# The binaries ship in one image: one build, one scan, one signature. The
+# image runs the API; the webhook's and the inventory reporter's
+# Deployments name /drawbridge-webhook and /drawbridge-inventory.
 COPY --from=build /out/drawbridge-api /drawbridge-api
 COPY --from=build /out/drawbridge-webhook /drawbridge-webhook
+COPY --from=build /out/drawbridge-inventory /drawbridge-inventory
 
 # The nonroot image already runs as 65532. Saying so numerically lets
 # Kubernetes' runAsNonRoot check it without reading /etc/passwd.

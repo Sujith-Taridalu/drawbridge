@@ -13,25 +13,34 @@ import (
 )
 
 // currentImageCondition is the "current image" filter as a WHERE fragment.
-// A finding is hidden only if it is on an image named by digest whose
-// latest scan is older than the cut-off. Other assets, and images known only
-// by name, are always current: nothing about them says "superseded".
-// %d is the cut-off's parameter number. Summary writes the same condition
-// out with $2; TestCurrentImageFilter checks that the two agree.
+// A finding is hidden only if it is on an image named by digest that was
+// not scanned since the cut-off and is not running. Other assets, and
+// images known only by name, are always current: nothing about them says
+// "superseded". %[1]d and %[2]d are the parameter numbers of
+// Current.ScannedSince and Current.ReportedSince. Summary writes the same
+// condition out with $2 and $3; TestCurrentImageFilter checks that the two
+// agree.
 const currentImageCondition = `(f.asset_type <> 'image' OR strpos(f.asset, '@') = 0 OR EXISTS (
 		SELECT 1 FROM scan_assets sa JOIN scans s ON s.id = sa.scan_id
-		WHERE sa.asset_type = f.asset_type AND sa.asset = f.asset AND s.received_at >= $%d))`
+		WHERE sa.asset_type = f.asset_type AND sa.asset = f.asset AND s.received_at >= $%[1]d) OR EXISTS (
+		SELECT 1 FROM running_images ri JOIN inventory_reports r ON r.reporter = ri.reporter
+		WHERE ri.digest = split_part(f.asset, '@', 2) AND r.reported_at >= $%[2]d))`
 
 // staleImageAssets counts images named by digest whose latest scan is older
-// than the cut-off.
-func (p *Postgres) staleImageAssets(ctx context.Context, cutoff time.Time) (int, error) {
+// than the cut-off and that are not running: the ones the current view
+// leaves out.
+func (p *Postgres) staleImageAssets(ctx context.Context, cur Current) (int, error) {
 	var n int
 	err := p.db.QueryRowContext(ctx, `
 		SELECT count(*) FROM (
 			SELECT sa.asset FROM scan_assets sa JOIN scans s ON s.id = sa.scan_id
 			WHERE sa.asset_type = 'image' AND strpos(sa.asset, '@') > 0
 			GROUP BY sa.asset
-			HAVING max(s.received_at) < $1) stale`, cutoff).Scan(&n)
+			HAVING max(s.received_at) < $1) stale
+		WHERE NOT EXISTS (
+			SELECT 1 FROM running_images ri JOIN inventory_reports r ON r.reporter = ri.reporter
+			WHERE ri.digest = split_part(stale.asset, '@', 2) AND r.reported_at >= $2)`,
+		cur.ScannedSince, cur.ReportedSince).Scan(&n)
 	if err != nil {
 		return 0, fmt.Errorf("count stale images: %w", err)
 	}
