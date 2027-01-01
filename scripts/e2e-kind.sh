@@ -6,7 +6,8 @@
 # (GHCR, Sigstore's public Fulcio, Rekor and TUF), and the CLI installed.
 # Takes about thirteen minutes, four of them watching certificates rotate
 # and one waiting for a cached verdict to expire.
-# Deletes its cluster at the end; KEEP=1 keeps it.
+# Deletes its cluster and registry at the end; KEEP=1 keeps both, and the
+# next run replaces a registry left that way.
 #
 #   scripts/e2e-kind.sh
 set -euo pipefail
@@ -296,6 +297,10 @@ grep -qF "waived: CVE-2023-38545 in libcurl4 by W-E2E-0001" <<<"$out" || fail "t
 ok "the verdict names the waiver it used"
 
 section "signature replay"
+# A registry left by an earlier run (KEEP=1, or one killed before its
+# cleanup) holds this name and port, and docker run would fail on it. The
+# name is this script's own, so removing it touches nothing else.
+docker rm -f "$REGISTRY" >/dev/null 2>&1 || true
 docker run -d --name "$REGISTRY" --network kind -p 127.0.0.1:5443:5000 -v "$work/registry:/certs:ro" \
   -e REGISTRY_HTTP_TLS_CERTIFICATE=/certs/tls.crt -e REGISTRY_HTTP_TLS_KEY=/certs/tls.key "$REGISTRY_IMAGE" >/dev/null
 for _ in $(seq 50); do curl -fsS --cacert "$work/registry/ca.crt" -o /dev/null https://127.0.0.1:5443/v2/ 2>/dev/null && break; sleep 0.2; done
