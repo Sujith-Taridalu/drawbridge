@@ -423,7 +423,12 @@ def cmd_inventory(args: argparse.Namespace) -> int:
     if args.json:
         json.dump(page, sys.stdout, indent=2)
         print()
-        return 0
+    else:
+        _print_inventory(page)
+    return 0
+
+
+def _print_inventory(page: dict) -> None:
     now = datetime.now(timezone.utc)
     rows = [("STATE", "SCANNED", "PODS", "NAMESPACES", "DIGEST", "REPOSITORY")]
     for img in page["images"]:
@@ -441,7 +446,6 @@ def cmd_inventory(args: argparse.Namespace) -> int:
     _print_table(rows)
     print(f"\n{len(page['images'])} of {page['total']} running digests; unscanned and stale ones need a scan "
           f"(scripts/import-image.sh REPOSITORY@DIGEST)")
-    return 0
 
 
 def cmd_summary(args: argparse.Namespace) -> int:

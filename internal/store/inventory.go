@@ -228,9 +228,24 @@ var InventoryStates = []string{"current", "stale", "unscanned"}
 // cur.ReportedSince, unscanned first, then stale, then current. state, if
 // set, keeps only that state. It returns one page and the total.
 func (p *Postgres) Inventory(ctx context.Context, cur Current, state string, limit, offset int) ([]InventoryEntry, int, error) {
-	// The rows once, as a constant: the page is those rows ordered and
-	// cut, and the total is a count of the same rows.
-	const rowsSQL = `
+	// The same rows twice, each query written out whole so that no SQL is
+	// put together at run time: the total counts them, the page orders and
+	// cuts them. TestTheInventoryIsPaged checks that the two agree.
+	var total int
+	if err := p.db.QueryRowContext(ctx, `
+		SELECT count(*) FROM (
+			SELECT CASE WHEN sc.scanned_at IS NULL THEN 'unscanned'
+				WHEN sc.scanned_at < $2 THEN 'stale' ELSE 'current' END AS state
+			FROM running_images ri JOIN inventory_reports r ON r.reporter = ri.reporter
+			LEFT JOIN LATERAL (
+				SELECT max(s.received_at) AS scanned_at FROM scan_assets sa JOIN scans s ON s.id = sa.scan_id
+				WHERE sa.asset_type = 'image' AND sa.digest = ri.digest) sc ON true
+			WHERE r.reported_at >= $1) inv
+		WHERE $3 = '' OR state = $3`,
+		cur.ReportedSince, cur.ScannedSince, state).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count inventory: %w", err)
+	}
+	rows, err := p.db.QueryContext(ctx, `
 		SELECT * FROM (
 			SELECT ri.digest, ri.repositories, ri.namespaces, ri.namespace_count, ri.pods, ri.reporter,
 				ri.first_seen, r.reported_at, sc.scanned_at,
@@ -241,13 +256,7 @@ func (p *Postgres) Inventory(ctx context.Context, cur Current, state string, lim
 				SELECT max(s.received_at) AS scanned_at FROM scan_assets sa JOIN scans s ON s.id = sa.scan_id
 				WHERE sa.asset_type = 'image' AND sa.digest = ri.digest) sc ON true
 			WHERE r.reported_at >= $1) inv
-		WHERE $3 = '' OR state = $3`
-	var total int
-	if err := p.db.QueryRowContext(ctx, `SELECT count(*) FROM (`+rowsSQL+`) n`,
-		cur.ReportedSince, cur.ScannedSince, state).Scan(&total); err != nil {
-		return nil, 0, fmt.Errorf("count inventory: %w", err)
-	}
-	rows, err := p.db.QueryContext(ctx, rowsSQL+`
+		WHERE $3 = '' OR state = $3
 		ORDER BY CASE state WHEN 'unscanned' THEN 0 WHEN 'stale' THEN 1 ELSE 2 END, digest, reporter
 		LIMIT $4 OFFSET $5`, cur.ReportedSince, cur.ScannedSince, state, limit, offset)
 	if err != nil {

@@ -257,6 +257,13 @@ func TestTheInventoryIsPaged(t *testing.T) {
 	if es, total, _ := p.Inventory(context.Background(), everything, "", 2, 10); total != 5 || len(es) != 0 {
 		t.Errorf("past the end: %d listed, total %d", len(es), total)
 	}
+	// The total counts what the pages list, state filter included.
+	for _, state := range InventoryStates {
+		es, total, err := p.Inventory(context.Background(), everything, state, 10, 0)
+		if err != nil || total != len(es) {
+			t.Errorf("%s: %d listed, total %d, %v", state, len(es), total, err)
+		}
+	}
 }
 
 // The table's own checks hold even if a caller skips Validate.

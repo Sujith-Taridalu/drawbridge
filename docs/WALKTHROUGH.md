@@ -674,8 +674,8 @@ why it follows no redirect, why the token is read on every request), then
 `Pods`: the paging loop, the bounds, and what a 410 means. Then
 `collect.go`: `Collect` and `repository`, and which references are
 counted rather than listed. `client.go` sends the report;
-`cmd/drawbridge-inventory/main.go` runs `round` on an interval and sends
-nothing when a listing fails. On the API side, `internal/api/inventory.go`
+`report` in `cmd/drawbridge-inventory/main.go` runs `round` every interval,
+logging counts only, and `round` sends nothing when a listing fails. On the API side, `internal/api/inventory.go`
 (`handleReportInventory` and `handleInventory`), `currentView` in
 `handlers.go`, and in the store `ReplaceInventory` and `Inventory` in
 `internal/store/inventory.go`, `007_inventory.sql`, and the running-image
@@ -685,7 +685,8 @@ ClusterRole, NetworkPolicy and projected token volume, and how
 `scripts/gate-up.sh` fills in the API server's address. Tests:
 `internal/inventory/*_test.go`, `internal/api/inventory_test.go`,
 `inventory_contract_test.go`, `internal/store/inventory_test.go`,
-`TestAFailedListingSendsNothing`, the `DrawbridgeInventoryStale` cases
+`TestAFailedListingSendsNothing`,
+`TestTheLoopReportsEveryIntervalAndLogsCountsOnly`, the `DrawbridgeInventoryStale` cases
 in `deploy/prometheus/rules_test.yml`, and the "inventory" section of
 `scripts/e2e-kind.sh`.
 

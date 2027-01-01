@@ -241,6 +241,8 @@ def test_inventory_lists_what_to_rescan(api, capsys):
     out = capsys.readouterr().out
     assert "unscanned" in out and "never" in out and DIGEST[:19] in out and "shop,bank +3" in out
     assert "ghcr.io/acme/web" in out and "1 of 1 running digests" in out
+    assert run(api, "inventory", "--json") == 0
+    assert json.loads(capsys.readouterr().out)["images"][0]["digest"] == DIGEST
 
 
 def test_summary_says_what_runs_and_whether_it_is_known(api, capsys):

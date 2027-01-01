@@ -74,14 +74,21 @@ func run(ctx context.Context, log *slog.Logger) error {
 	}
 	id.Watch(ctx, reloadEvery, log)
 	log.Info("reporting", "id", id.ID(), "every", every.String())
+	report(ctx, log, every, kube.Pods, api.Send)
+	return nil
+}
 
+// report runs a round every interval until ctx ends.
+func report(ctx context.Context, log *slog.Logger, every time.Duration,
+	pods func(context.Context) ([]inventory.Pod, error),
+	send func(context.Context, inventory.Report) (inventory.Change, error)) {
 	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
 		// Each round gets at most one interval, so a hung call cannot
 		// stack rounds up behind it.
 		roundCtx, cancel := context.WithTimeout(ctx, every)
-		ch, rep, err := round(roundCtx, kube.Pods, api.Send)
+		ch, rep, err := round(roundCtx, pods, send)
 		cancel()
 		// Counts only: image names are the deployers' text, and the
 		// inventory itself is in the API.
@@ -94,7 +101,7 @@ func run(ctx context.Context, log *slog.Logger) error {
 		select {
 		case <-ctx.Done():
 			log.Info("shutting down")
-			return nil
+			return
 		case <-tick.C:
 		}
 	}
