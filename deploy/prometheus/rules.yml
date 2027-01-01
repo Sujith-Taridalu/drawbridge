@@ -126,6 +126,22 @@ groups:
           summary: The audit log has stopped recording denials ({{ $value | humanize }} lost in 10 minutes)
           description: Writes beside an answer give up after 100 ms waiting for the chain lock, so look for a transaction holding it, or a database in trouble. Until it is fixed the Kubernetes audit log is the only record of deploy denials.
 
+      # The inventory of running digests lapses ten minutes after its last
+      # report (api.InventoryFreshFor), and from then on running images
+      # that were not rescanned drop out of the default view again, as they
+      # did before there was an inventory. Reports come every 30 seconds,
+      # each to one replica, so the latest over all replicas is the one
+      # that counts. Absent means no replica has had one since it started.
+      - alert: DrawbridgeInventoryStale
+        expr: |
+          time() - max(drawbridge_inventory_reported_timestamp_seconds) > 600
+            or absent(drawbridge_inventory_reported_timestamp_seconds)
+        for: 5m
+        labels: {severity: ticket}
+        annotations:
+          summary: The API has had no inventory of running digests for over 10 minutes
+          description: Running images are again judged by scan age alone in findings and the summary. Check the drawbridge-inventory pod's log (its Kubernetes permissions, its SVID, the API's answer). The deploy gate does not use the inventory and is unaffected.
+
       - alert: DrawbridgeDatabasePoolSaturated
         expr: drawbridge_db_connections_in_use / drawbridge_db_connections_max > 0.9
         for: 10m

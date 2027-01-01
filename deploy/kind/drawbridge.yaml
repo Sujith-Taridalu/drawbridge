@@ -88,8 +88,8 @@ spec:
       ports:
         - {protocol: TCP, port: 5432}
 ---
-# The API takes connections only from the webhook and from Prometheus in
-# the monitoring namespace (operators reach it with kubectl port-forward,
+# The API takes connections only from the webhook, the inventory reporter
+# and Prometheus in the monitoring namespace (operators reach it with kubectl port-forward,
 # which NetworkPolicy does not see), and talks only to Postgres. It needs no internet: the CLI fetches the threat feeds.
 # This policy keys on a label anyone who can create pods here can copy;
 # the API's mutual TLS is what decides who the caller is.
@@ -106,6 +106,8 @@ spec:
     - from:
         - podSelector:
             matchLabels: {app: drawbridge-webhook}
+        - podSelector:
+            matchLabels: {app: drawbridge-inventory}
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: monitoring
@@ -150,6 +152,32 @@ spec:
             matchLabels: {app: drawbridge-api}
       ports:
         - {protocol: TCP, port: 8443}
+---
+# The inventory reporter takes no connections. It talks to the API and to
+# the Kubernetes API, which a pod selector cannot name. The policy sees the
+# connection after the kubernetes Service's address has been translated to
+# the API server's own (measured on kind: a rule for the Service address
+# alone lets nothing through), so scripts/gate-up.sh fills in that one
+# address and port, and the reporter can reach nothing else on the node.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: inventory
+  namespace: drawbridge-system
+spec:
+  podSelector:
+    matchLabels: {app: drawbridge-inventory}
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: drawbridge-api}
+      ports:
+        - {protocol: TCP, port: 8443}
+    - to:
+        - ipBlock: {cidr: KUBE_API_ENDPOINT_IP/32}
+      ports:
+        - {protocol: TCP, port: KUBE_API_ENDPOINT_PORT}
 ---
 # spiffe-helper's configuration, shared by the API and the webhook. It
 # keeps the pod's SVID, key and trust bundle in /certs, and reports ready
@@ -237,6 +265,32 @@ apiVersion: v1
 kind: ServiceAccount
 metadata: {name: drawbridge-webhook, namespace: drawbridge-system}
 automountServiceAccountToken: false
+---
+# The inventory reporter's token is mounted by its Deployment, into its
+# main container only, for ten minutes at a time.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: drawbridge-inventory, namespace: drawbridge-system}
+automountServiceAccountToken: false
+---
+# List pods, in every namespace, and nothing else: not get or watch, not
+# secrets, not writes. A pod list carries each pod's whole spec, env values
+# included, so this is still a wide read; the reporter keeps only image
+# references and namespaces (docs/DESIGN.md, threat model).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: drawbridge-inventory}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: drawbridge-inventory}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: drawbridge-inventory}
+subjects:
+  - {kind: ServiceAccount, name: drawbridge-inventory, namespace: drawbridge-system}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -657,3 +711,90 @@ spec:
   minAvailable: 1
   selector:
     matchLabels: {app: drawbridge-webhook}
+---
+# Tells the API which digests the cluster's pods run. One replica: a second
+# would send the same list under the same identity. While it is down the
+# API keeps its last list for ten minutes, then falls back to scan age.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: drawbridge-inventory, namespace: drawbridge-system}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: drawbridge-inventory}
+  template:
+    metadata:
+      labels: {app: drawbridge-inventory}
+    spec:
+      serviceAccountName: drawbridge-inventory
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        - name: spiffe-helper
+          image: ghcr.io/spiffe/spiffe-helper:0.12.4@sha256:8c63bb63f61c00ab79080fd7dea80cecb47558989c2b8d84f6a6d0dc7a1fba32
+          restartPolicy: Always
+          args: [-config, /etc/helper/helper.conf]
+          startupProbe:
+            httpGet: {path: /ready, port: 8081}
+            periodSeconds: 1
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: {path: /live, port: 8081}
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          volumeMounts:
+            - {name: workload-api, mountPath: /spiffe-workload-api, readOnly: true}
+            - {name: certs, mountPath: /certs}
+            - {name: helper-conf, mountPath: /etc/helper, readOnly: true}
+      containers:
+        - name: inventory
+          image: DRAWBRIDGE_IMAGE
+          imagePullPolicy: IfNotPresent
+          command: [/drawbridge-inventory]
+          env:
+            - {name: DRAWBRIDGE_API_URL, value: "https://drawbridge-api.drawbridge-system.svc:8443"}
+            - {name: DRAWBRIDGE_API_ID, value: "spiffe://drawbridge.internal/ns/drawbridge-system/sa/drawbridge-api"}
+            - {name: DRAWBRIDGE_SVID_CERT, value: /certs/svid.pem}
+            - {name: DRAWBRIDGE_SVID_KEY, value: /certs/svid_key.pem}
+            - {name: DRAWBRIDGE_SVID_BUNDLE, value: /certs/svid_bundle.pem}
+            - {name: DRAWBRIDGE_TRUST_DOMAIN, value: drawbridge.internal}
+            - {name: DRAWBRIDGE_INVENTORY_INTERVAL, value: 30s}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            # A page of pods is read whole (at most 32 MiB) before it is
+            # parsed.
+            limits: {memory: 192Mi}
+          volumeMounts:
+            - {name: certs, mountPath: /certs, readOnly: true}
+            - {name: kube-api, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+      volumes:
+        - name: workload-api
+          csi: {driver: csi.spiffe.io, readOnly: true}
+        - name: certs
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        - name: helper-conf
+          configMap: {name: spiffe-helper}
+        # What automounting would give, but only to this container, and a
+        # token that lives ten minutes (the shortest allowed) instead of an
+        # hour. The kubelet renews it; the reporter reads it for every call.
+        - name: kube-api
+          projected:
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 600}
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{key: ca.crt, path: ca.crt}]
