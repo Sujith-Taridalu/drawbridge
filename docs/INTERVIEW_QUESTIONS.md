@@ -409,3 +409,19 @@ and the demo was run again and gained a "What is running" step.
 5. Phase 5 is "hardening". Pick the one change from it you would defend
    first in a design review, and the one gap it left that worries you
    most.
+
+## Task: the end-to-end test removes a leftover registry
+
+The e2e script removes a registry container left by an earlier run
+(`KEEP=1`, or a run killed before its cleanup) before starting its own.
+
+1. Why does the script remove the leftover by name just before `docker run`,
+   rather than only relying on the cleanup trap?
+2. Why is `docker rm -f` on a fixed name safe here, and what would make it
+   unsafe?
+3. How did you show the test fails without the change, when the change is
+   in the test itself?
+4. A kept run also leaves its kind cluster. Why is that a different problem
+   from the registry, and would you handle it the same way?
+5. The old failure happened in the middle of the run. What did that cost,
+   and how would you make such failures show up sooner?
