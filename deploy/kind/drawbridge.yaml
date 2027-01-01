@@ -399,7 +399,15 @@ apiVersion: apps/v1
 kind: Deployment
 metadata: {name: drawbridge-api, namespace: drawbridge-system}
 spec:
-  replicas: 1
+  # Two replicas and a disruption budget, so that losing one API pod (a
+  # node drained, a rollout, a crash) does not deny pods as "could not
+  # decide". The API keeps no state of its own: everything is in Postgres,
+  # which stays one instance (docs/DESIGN.md). Request budgets and ingest
+  # slots are per replica, so two replicas allow twice each.
+  replicas: 2
+  # A rollout starts the new pod before it stops an old one.
+  strategy:
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
   selector:
     matchLabels: {app: drawbridge-api}
   template:
@@ -407,6 +415,14 @@ spec:
       labels: {app: drawbridge-api}
     spec:
       serviceAccountName: drawbridge-api
+      # On a cluster with more than one node, the replicas go to different
+      # nodes when they can; kind has one node, so this is a preference.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app: drawbridge-api}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532 # distroless nonroot
@@ -442,6 +458,13 @@ spec:
         - name: api
           image: DRAWBRIDGE_IMAGE
           imagePullPolicy: IfNotPresent
+          # A terminating pod keeps answering for 5 seconds while it is
+          # taken out of the Service, as the webhook's does. SIGTERM comes
+          # after; the API then finishes what is in flight (up to 20 s,
+          # inside the default 30 s grace period).
+          lifecycle:
+            preStop:
+              sleep: {seconds: 5}
           env:
             # Inside a pod the API must listen beyond loopback; mutual TLS
             # and policy/identities.json decide who may call what.
@@ -525,6 +548,12 @@ spec:
       labels: {app: drawbridge-webhook}
     spec:
       serviceAccountName: drawbridge-webhook
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app: drawbridge-webhook}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -579,6 +608,10 @@ spec:
             - {name: DRAWBRIDGE_WEBHOOK_MODE, value: enforce}
             # Who may read the metrics port, which speaks mutual TLS.
             - {name: DRAWBRIDGE_METRICS_CLIENTS, value: "spiffe://drawbridge.internal/ns/monitoring/sa/prometheus"}
+            # How long a verdict may decide a pod when the API cannot
+            # answer; at most 1m. "0s" turns the cache off, for when a
+            # revoked waiver must take effect even during an outage.
+            - {name: DRAWBRIDGE_VERDICT_CACHE_TTL, value: 1m}
           ports:
             - containerPort: 8443
             - {name: metrics, containerPort: 9443}
@@ -608,6 +641,14 @@ spec:
           emptyDir: {medium: Memory, sizeLimit: 1Mi}
         - name: helper-conf
           configMap: {name: spiffe-helper}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: drawbridge-api, namespace: drawbridge-system}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {app: drawbridge-api}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

@@ -618,6 +618,55 @@ middleware must not replace the request the mux will record its route on.
   hidden if it were not?
 - The CLI retries a keyed upload but not a waiver. Why?
 
+### 26. The verdict cache and two API replicas: `internal/admission/cache.go`
+
+`Cache.Verdicts` first: it always asks the API, and only then decides
+whether the cache may answer. Then `keep`, `lookup` and `fresh`, and
+where `Unavailable` comes from: `unavailableError` in `client.go`,
+and which answers get it. Then how a cached verdict reaches the deployer:
+`Verdict.Cached` and `Age`, `judgement` in `podReasons`, and the end
+of `Decide` (`admission.go`), `Metrics.decided` and the handler's log
+line. In `cmd/drawbridge-webhook/main.go`, `verdictSource` (why the
+order of the two wrappers matters) and `cacheTTL`. In
+`deploy/kind/drawbridge.yaml`, the API Deployment's replicas, rollout
+strategy, spread and `preStop`, and its PodDisruptionBudget. Tests:
+`internal/admission/cache_test.go`,
+`TestAPIClientSaysWhenTheAPICouldNotAnswer`,
+`TestAFailedCallIsCountedEvenWhenTheCacheAnswers`, `TestCacheTTL`, and
+the "failure" and "replicas" sections of `scripts/e2e-kind.sh`.
+
+Go ideas: a custom error type with `Unwrap` and `errors.As`, a mutex
+around a map, a struct field with `json:"-"`, wrapping an interface to
+add behaviour (the cache and the instrumented client are both
+`Verdicts`), the built-in `max`.
+
+- The API revokes a waiver at 12:00:10. It last allowed the image at
+  12:00:00, and goes down at 12:00:20. Until when can a pod with that
+  image be admitted, and why not longer however long the outage lasts?
+- Why does a 403 from the API not fall back to the cache, while a 503
+  does? What would an operator lose if it did?
+- A pod has two images; one was judged 20 seconds ago, the other never.
+  The API is down. What happens, and why not decide the first from the
+  cache?
+- Why are denials cached, when the point was to ride out outages for
+  pods that should run?
+- The cache wraps the instrumented client, not the other way round. What
+  would the availability objective show during an outage if the order
+  were swapped?
+- A pod decided from the cache leaves no event in the API's audit log.
+  Where is it recorded, and what does that record not have?
+- Why does the e2e "failure" section scale the webhook down to one
+  replica first?
+- What stops someone who can create pods from using the cache to exhaust
+  the webhook's memory?
+- Why did the API need no code change to run two replicas? Name the state
+  that would have made it hard.
+- What does `maxUnavailable: 0` with a disruption budget of one protect
+  against, and what does neither protect against?
+- With two API replicas, what is the single point of failure, how long
+  did it take the gate down for on kind, and how much data would losing
+  its node lose?
+
 ## System design practice
 
 Use the project as rehearsal. Take ten minutes each, out loud:

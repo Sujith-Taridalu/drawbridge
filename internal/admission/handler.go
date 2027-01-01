@@ -49,7 +49,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Log.Info("admission",
 		"uid", req.UID, "namespace", req.Namespace, "name", req.Name, "operation", req.Operation,
 		"sub_resource", req.SubResource, "dry_run", req.DryRun != nil && *req.DryRun,
-		"mode", h.Mode, "allowed", d.Response.Allowed, "images", d.Checked, "reasons", d.Reasons)
+		"mode", h.Mode, "allowed", d.Response.Allowed, "images", d.Checked, "cached", d.Cached, "reasons", d.Reasons)
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(Review{APIVersion: "admission.k8s.io/v1", Kind: "AdmissionReview", Response: &d.Response})

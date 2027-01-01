@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -44,6 +45,22 @@ func NewAPIClient(base, apiID string, id *mtls.Source, timeout time.Duration) (*
 	return &APIClient{base: strings.TrimRight(base, "/"), http: id.HTTPClient(u.Hostname(), apiID, timeout)}, nil
 }
 
+// unavailableError marks a failure that says nothing about the images:
+// the API could not be reached, did not finish answering, failed (5xx) or
+// was over its budget (429). Only these may be answered from the cache.
+// Any other refusal (a 403 because the webhook lost its role, a 400) is
+// the API's deliberate answer, and the cache must not overrule it.
+type unavailableError struct{ err error }
+
+func (e unavailableError) Error() string { return e.err.Error() }
+func (e unavailableError) Unwrap() error { return e.err }
+
+// Unavailable reports whether err means the API could not answer.
+func Unavailable(err error) bool {
+	var u unavailableError
+	return errors.As(err, &u)
+}
+
 // Verdicts implements Verdicts with POST /v1/verdicts.
 func (c *APIClient) Verdicts(ctx context.Context, digests []string, about Admission) (map[string]Verdict, error) {
 	body, err := json.Marshal(struct {
@@ -60,19 +77,23 @@ func (c *APIClient) Verdicts(ctx context.Context, digests []string, about Admiss
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("Drawbridge API unreachable: %w", err)
+		return nil, unavailableError{fmt.Errorf("Drawbridge API unreachable: %w", err)}
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxVerdictResponse))
 	if err != nil {
-		return nil, fmt.Errorf("reading the Drawbridge API's answer: %w", err)
+		return nil, unavailableError{fmt.Errorf("reading the Drawbridge API's answer: %w", err)}
 	}
 	if resp.StatusCode != http.StatusOK {
 		var e struct {
 			Error string `json:"error"`
 		}
 		_ = json.Unmarshal(data, &e)
-		return nil, fmt.Errorf("Drawbridge API answered %d: %s", resp.StatusCode, truncate(e.Error, 200))
+		err := fmt.Errorf("Drawbridge API answered %d: %s", resp.StatusCode, truncate(e.Error, 200))
+		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+			return nil, unavailableError{err}
+		}
+		return nil, err
 	}
 	var out struct {
 		Verdicts []Verdict `json:"verdicts"`

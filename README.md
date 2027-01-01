@@ -190,6 +190,18 @@ service level objectives".
   whose client hangs up is logged at info as 499 and counted apart, not
   as a server error, while its time still counts towards latency.
   Decisions and trade-offs: [docs/DESIGN.md](docs/DESIGN.md), "Limits".
+- **Riding out an API outage.** The API runs two replicas with a
+  disruption budget; the e2e test evicts one while pods are admitted, and
+  every admission gets its verdict. When the API still cannot answer
+  (unreachable, timed out, 5xx or 429), the webhook decides a pod from
+  verdicts the API gave in the last minute, if it has one for every image,
+  and says so to the deployer, in the API server's audit log and in a
+  counter. A refusal from the API is never overruled. The cost is that an
+  allow can outlive a revoked waiver by up to that minute during an
+  outage; `DRAWBRIDGE_VERDICT_CACHE_TTL=0s` turns it off. Postgres is
+  still one instance: a restart took about 13 seconds of verdicts, and
+  losing its node would lose all data. Decisions and trade-offs:
+  [docs/DESIGN.md](docs/DESIGN.md), "Verdict cache and two API replicas".
 
 ### Verify an image
 
@@ -429,7 +441,13 @@ sonar-project.properties  SonarQube Cloud analysis settings
   images with 300 findings each on a laptop (docs/LOADTEST.md); past that,
   requests time out rather than being refused: the per-identity limits
   keep the gate's budget above that on purpose, and nothing sheds verdict
-  load yet. Pods of one image ran at 400 a second with p99 under 10 ms.
+  load yet (two options, with their costs, are in DESIGN.md section 7).
+  Pods of one image ran at 400 a second with p99 under 10 ms.
+- Postgres is one instance on a node-local volume, with no backups. The
+  API's second replica does not change that.
+- During an API outage a pod can be admitted on a verdict up to a minute
+  old; such an admission is in the Kubernetes audit log, not the API's
+  hash-chained one.
 - Request budgets are per API replica, and are fixed in the code, not
   configured.
 - A Windows path such as `C:\src\app` in a Trivy filesystem report is
@@ -453,8 +471,11 @@ sonar-project.properties  SonarQube Cloud analysis settings
 5. **Hardening** (in progress): metrics and service level objectives,
    a load test with its fixes, and database sign-in by SPIRE certificate
    with a runtime role that owns nothing, a tamper-evident audit log, and
-   per-identity limits with ingest slots (done); next a verdict cache
-   with two API replicas, and Drawbridge knowing which digests are
-   running. Later: rotating the webhook's serving certificate without a
-   restart, and Prometheus in the cluster.
+   per-identity limits with ingest slots, and a verdict cache used only
+   when the API cannot answer, with two API replicas (done); next
+   Drawbridge knowing which digests are running. Later: a limit on
+   verdict work or a smaller verdict query (DESIGN.md section 7, item 7),
+   a replicated Postgres with point-in-time recovery, rotating the
+   webhook's serving certificate without a restart, and Prometheus in the
+   cluster.
 6. **Stretch**: attestation checks before secrets are released (simulated).

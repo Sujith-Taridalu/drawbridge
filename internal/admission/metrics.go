@@ -12,6 +12,7 @@ import (
 // felt, rather than at the API: an API that is down records nothing.
 type Metrics struct {
 	decisions *metrics.Counter   // decision, mode
+	fromCache *metrics.Counter   // decision, mode
 	calls     *metrics.Counter   // result: ok, error
 	duration  *metrics.Histogram // of each call to the API
 }
@@ -21,6 +22,8 @@ func NewMetrics(reg *metrics.Registry) *Metrics {
 	return &Metrics{
 		decisions: reg.Counter("drawbridge_webhook_admissions_total",
 			"Admission requests answered, by decision (allow, deny, would-deny, not-judged) and mode.", "decision", "mode"),
+		fromCache: reg.Counter("drawbridge_webhook_admissions_from_cache_total",
+			"Admissions decided from cached verdicts because the Drawbridge API could not answer, by decision and mode. Also counted in drawbridge_webhook_admissions_total.", "decision", "mode"),
 		calls: reg.Counter("drawbridge_webhook_verdict_requests_total",
 			"Verdict requests to the Drawbridge API, by result (ok, error). An error is a pod the gate could not decide.", "result"),
 		duration: reg.Histogram("drawbridge_webhook_verdict_request_duration_seconds",
@@ -39,6 +42,9 @@ func (m *Metrics) decided(d Decision, mode Mode) {
 		decision = "not-judged"
 	}
 	m.decisions.Inc(decision, string(mode))
+	if d.Cached > 0 {
+		m.fromCache.Inc(decision, string(mode))
+	}
 }
 
 // Instrument wraps src so that each verdict request is timed and counted.
