@@ -81,6 +81,22 @@ check() {
   done
   fail "$desc" "$out"
 }
+# find_event PYTHON-CONDITION: the first event in $events (e, with its
+# details as d) that matches, as JSON; fails if none does.
+find_event() {
+  out=$(python3 -c '
+import json, sys
+for line in sys.stdin:
+    e = json.loads(line)
+    d = json.loads(e["details"])
+    if eval(" ".join(sys.argv[1].split())):
+        print(line, end="")
+        sys.exit(0)
+sys.exit(1)' "$1" <<<"$events")
+}
+# On failure, say which kinds there were, and how many of each.
+kinds() { python3 -c 'import collections, json, sys; print(dict(collections.Counter(json.loads(l)["kind"] for l in sys.stdin)))' <<<"$events"; }
+check_event() { if find_event "$2"; then ok "$1"; else fail "$1" "no such event among $(kinds)"; fi; }
 upload() { # REPORT ASSET DIGEST
   api upload "$1" --source trivy --asset "$2" --digest "$3" --scanners vuln,secret \
     --idempotency-key "e2e-$run-$(basename "$1" .json)-${3:7:12}" >/dev/null
@@ -323,6 +339,16 @@ create_in_audit() {
 # the new mode.
 once() { local desc=$1; shift; if "$@"; then ok "$desc"; else fail "$desc" "$out"; fi; }
 once "audit mode admits it at once, with a warning to the deployer" create_in_audit
+# Checked here as well as under "audit log": by then the API and webhook
+# pods that decided this pod have been replaced, so only here can fail()
+# show their errors. One run, never reproduced, had no such event
+# (docs/DESIGN.md, "Open: a missing would_deny event").
+would_deny_recorded() {
+  events=$(api audit events)
+  find_event "e['kind'] == 'admission.would_deny' and e['subject'] == 'pod e2e/breakglass'
+    and d['mode'] == 'audit' and not d['dry_run']" || { out="no such event among $(kinds)"; return 1; }
+}
+check "the API records it as would_deny, while the pods that decided it still run" would_deny_recorded
 scripts/gate-mode.sh enforce "e2e break-glass $run over" >/dev/null
 once "back in enforce mode it is denied again at once" denies "known exploited (KEV)" t-kev2 "$REPO@$OLDER"
 k -n e2e get pod breakglass >/dev/null || fail "the pod admitted in audit mode is gone" ""
@@ -714,22 +740,6 @@ section "audit log"
 # Last, because it ends by tampering with the log. Everything above was
 # recorded as it happened; these checks find a few of those events.
 events=$(api audit events)
-# find_event PYTHON-CONDITION: the first event (e, with its details as d)
-# that matches, as JSON; fails if none does.
-find_event() {
-  out=$(python3 -c '
-import json, sys
-for line in sys.stdin:
-    e = json.loads(line)
-    d = json.loads(e["details"])
-    if eval(" ".join(sys.argv[1].split())):
-        print(line, end="")
-        sys.exit(0)
-sys.exit(1)' "$1" <<<"$events")
-}
-# On failure, say which kinds there were, and how many of each.
-kinds() { python3 -c 'import collections, json, sys; print(dict(collections.Counter(json.loads(l)["kind"] for l in sys.stdin)))' <<<"$events"; }
-check_event() { if find_event "$2"; then ok "$1"; else fail "$1" "no such event among $(kinds)"; fi; }
 check_event "a deploy denial is recorded with the webhook as actor and the pod, deployer and admission UID" \
   "e['kind'] == 'admission.denied' and e['subject'] == 'pod e2e/t-kev' and e['actor'] == '$WEBHOOK_ID'
    and d['user'] == 'kubernetes-admin' and len(d['uid']) == 36 and d['dry_run']
